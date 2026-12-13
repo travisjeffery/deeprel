@@ -3,6 +3,8 @@ package schema
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -210,6 +212,16 @@ func TestFailClosedCassetteValidation(t *testing.T) {
 			raw:  []byte(strings.Repeat(`{"a":`, MaxJSONDepth+2) + `1` + strings.Repeat(`}`, MaxJSONDepth+2)),
 			want: "nesting depth",
 		},
+		{
+			name: "excessive_duplicate_step_count",
+			raw:  []byte(`{"schema":1,"steps":[{"op":"apply","key":"k1","value":"1"},{"op":"fault","kind":"duplicate","count":9999999}]}`),
+			want: "step count exceeds maximum",
+		},
+		{
+			name: "expanded_steps_exceed_budget",
+			raw:  []byte(`{"schema":1,"steps":[{"op":"apply","key":"k1","value":"1"},{"op":"fault","kind":"duplicate","count":600},{"op":"fault","kind":"duplicate","count":600}]}`),
+			want: "expanded step count exceeds maximum",
+		},
 	}
 
 	for _, tc := range cases {
@@ -245,5 +257,51 @@ func TestParseObservationStrict(t *testing.T) {
 		if _, err := ParseObservation(raw); err == nil {
 			t.Fatalf("case %d: expected error for malformed observation %q", i, string(raw))
 		}
+	}
+}
+
+func TestStrictReportParsersAndBoundedFileRead(t *testing.T) {
+	// Wrong-case keys and unknown fields MUST be rejected in ScanReport, Verdict, and FixReport.
+	badScans := [][]byte{
+		[]byte(`{"schema":1,"kind":"reliability-scan","Target":".","candidates":[]}`),
+		[]byte(`{"schema":1,"kind":"reliability-scan","extra":1,"candidates":[]}`),
+	}
+	for i, raw := range badScans {
+		if _, err := ParseScanReport(raw); err == nil {
+			t.Fatalf("bad scan[%d] unexpectedly accepted: %s", i, string(raw))
+		}
+	}
+
+	badVerdicts := [][]byte{
+		[]byte(`{"schema":1,"kind":"reliability-verdict","Status":"refuted","exit_code":0}`),
+		[]byte(`{"schema":1,"kind":"reliability-verdict","status":"refuted","unknown_field":true}`),
+	}
+	for i, raw := range badVerdicts {
+		if _, err := ParseVerdict(raw); err == nil {
+			t.Fatalf("bad verdict[%d] unexpectedly accepted: %s", i, string(raw))
+		}
+	}
+
+	badFixes := [][]byte{
+		[]byte(`{"schema":1,"kind":"reliability-fix-report","Succeeded":true}`),
+		[]byte(`{"schema":1,"kind":"reliability-fix-report","succeeded":true,"bogus":1}`),
+	}
+	for i, raw := range badFixes {
+		if _, err := ParseFixReport(raw); err == nil {
+			t.Fatalf("bad fix report[%d] unexpectedly accepted: %s", i, string(raw))
+		}
+	}
+
+	// ReadFileBounded must reject oversized files before decoding.
+	bigPath := filepath.Join(t.TempDir(), "big.json")
+	if err := os.WriteFile(bigPath, bytes.Repeat([]byte("a"), 128), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadFileBounded(bigPath, 64); err == nil {
+		t.Fatal("expected ReadFileBounded to fail for oversized file")
+	}
+	got, err := ReadFileBounded(bigPath, 128)
+	if err != nil || len(got) != 128 {
+		t.Fatalf("expected ReadFileBounded exact size to succeed, got len=%d err=%v", len(got), err)
 	}
 }

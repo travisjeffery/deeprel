@@ -194,8 +194,23 @@ func Execute(ctx context.Context, c *schema.Cassette, opts RunOptions) RunResult
 		faultsApplied []schema.FaultEvent
 		armed         *armedFault
 		lastWorkStep  *schema.Step
-		readOnlyOn    bool
+		readOnlySet   = make(map[string]struct{})
+		executedSteps int
 	)
+
+	armFault := func(stepIdx int, st schema.Step) {
+		if armed != nil {
+			faultsApplied = append(faultsApplied, schema.FaultEvent{
+				StepIndex: armed.stepIndex,
+				Kind:      armed.step.Kind,
+				At:        armed.step.At,
+				Path:      armed.step.Path,
+				Triggered: false,
+				Detail:    "superseded by subsequent armed fault step",
+			})
+		}
+		armed = &armedFault{stepIndex: stepIdx, step: st}
+	}
 
 	// Expand reorder steps deterministically before execution while preserving fault event records.
 	type scheduledItem struct {
@@ -232,6 +247,10 @@ func Execute(ctx context.Context, c *schema.Cassette, opts RunOptions) RunResult
 	}
 
 	runWorkloadStep := func(stepIdx int, st schema.Step, activeFault *armedFault) (schema.FaultEvent, bool, error) {
+		executedSteps++
+		if executedSteps > schema.MaxCassetteSteps {
+			return schema.FaultEvent{}, false, fmt.Errorf("expanded step count exceeds maximum (%d)", schema.MaxCassetteSteps)
+		}
 		sr, err := execSubprocess(ctx, subprocessConfig{
 			BinaryPath:      opts.Target.BinaryPath,
 			Mode:            mode,
@@ -281,7 +300,15 @@ func Execute(ctx context.Context, c *schema.Cassette, opts RunOptions) RunResult
 				}
 			case fault.KindFailpoint, fault.KindClosedPipe:
 				if sr.FaultTriggered {
-					// Target received injected error or EPIPE; non-zero exit without panic/traceback is allowed.
+					// Fatal signals and unexpected timeouts MUST still fail closed as harness errors (exit 2),
+					// NEVER proceeding to observe / confirmed!
+					if sr.TimedOut {
+						return ev, true, fmt.Errorf("step %d (%s) timed out unexpectedly after %s activation", stepIdx, st.Op, activeFault.step.Kind)
+					}
+					if sr.KilledBySIGKILL || sr.Signal != 0 {
+						return ev, true, fmt.Errorf("step %d (%s) terminated unexpectedly by signal %v after %s activation", stepIdx, st.Op, sr.Signal, activeFault.step.Kind)
+					}
+					// Clean normal exit (exit 0 or non-zero exit status without crash/signal) is allowed.
 					return ev, true, nil
 				}
 			}
@@ -294,7 +321,7 @@ func Execute(ctx context.Context, c *schema.Cassette, opts RunOptions) RunResult
 			return ev, hasEv, fmt.Errorf("step %d (%s) terminated unexpectedly by signal %v", stepIdx, st.Op, sr.Signal)
 		}
 		if sr.ExitCode != 0 {
-			if readOnlyOn && strings.Contains(strings.ToLower(sr.Stderr), "permission denied") {
+			if len(readOnlySet) > 0 && strings.Contains(strings.ToLower(sr.Stderr), "permission denied") {
 				return ev, hasEv, nil
 			}
 			return ev, hasEv, fmt.Errorf("step %d (%s) exited with code %d before oracle evaluation: %s", stepIdx, st.Op, sr.ExitCode, trimPreview(sr.Stderr))
@@ -338,7 +365,7 @@ func Execute(ctx context.Context, c *schema.Cassette, opts RunOptions) RunResult
 						Detail:    fmt.Sprintf("injected on-disk partial write (%d bytes) to %s", st.Bytes, st.Path),
 					})
 				} else {
-					armed = &armedFault{stepIndex: idx, step: st}
+					armFault(idx, st)
 				}
 
 			case fault.KindReadOnlyDir:
@@ -347,7 +374,7 @@ func Execute(ctx context.Context, c *schema.Cassette, opts RunOptions) RunResult
 					return finish(RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
 				}
 				readOnlyDirs = append(readOnlyDirs, ro)
-				readOnlyOn = true
+				readOnlySet[ro] = struct{}{}
 				faultsApplied = append(faultsApplied, schema.FaultEvent{
 					StepIndex: idx,
 					Kind:      fault.KindReadOnlyDir,
@@ -357,10 +384,14 @@ func Execute(ctx context.Context, c *schema.Cassette, opts RunOptions) RunResult
 				})
 
 			case fault.KindWritableDir:
+				resolved, err := fault.ResolveInsideDir(stateDir, st.Path)
+				if err != nil {
+					return finish(RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
+				}
 				if err := fault.RestoreWritableDir(stateDir, st.Path); err != nil {
 					return finish(RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
 				}
-				readOnlyOn = false
+				delete(readOnlySet, resolved)
 				faultsApplied = append(faultsApplied, schema.FaultEvent{
 					StepIndex: idx,
 					Kind:      fault.KindWritableDir,
@@ -406,17 +437,7 @@ func Execute(ctx context.Context, c *schema.Cassette, opts RunOptions) RunResult
 				})
 
 			case fault.KindSIGKILL, fault.KindFailpoint, fault.KindClosedPipe, fault.KindTimeout:
-				if armed != nil {
-					faultsApplied = append(faultsApplied, schema.FaultEvent{
-						StepIndex: armed.stepIndex,
-						Kind:      armed.step.Kind,
-						At:        armed.step.At,
-						Path:      armed.step.Path,
-						Triggered: false,
-						Detail:    "superseded by subsequent armed fault step",
-					})
-				}
-				armed = &armedFault{stepIndex: idx, step: st}
+				armFault(idx, st)
 			}
 			continue
 		}
@@ -478,9 +499,9 @@ func Execute(ctx context.Context, c *schema.Cassette, opts RunOptions) RunResult
 		return finish(RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
 	}
 
-	rawObs, err := os.ReadFile(obsPath)
+	rawObs, err := schema.ReadFileBounded(obsPath, schema.MaxObsBytes)
 	if err != nil {
-		err := fmt.Errorf("missing post-run observation file: %w", err)
+		err := fmt.Errorf("read post-run observation file: %w", err)
 		return finish(RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
 	}
 	obs, err := schema.ParseObservation(rawObs)
@@ -695,19 +716,26 @@ func execSubprocess(ctx context.Context, cfg subprocessConfig) (subprocessResult
 		waitCh <- cmd.Wait()
 	}()
 
-	var waitErr error
+	var (
+		waitErr        error
+		parentCanceled error
+	)
 	select {
 	case waitErr = <-waitCh:
 	case <-runCtx.Done():
-		mu.Lock()
-		timedOut = true
-		if cfg.Armed != nil && cfg.Armed.step.Kind == fault.KindTimeout && !faultTriggered {
-			faultTriggered = true
-			faultDetail = fmt.Sprintf("controlled timeout after %dms", cfg.Armed.step.TimeoutMS)
-		}
-		mu.Unlock()
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		waitErr = <-waitCh
+		if ctx.Err() != nil {
+			parentCanceled = ctx.Err()
+		} else {
+			mu.Lock()
+			timedOut = true
+			if cfg.Armed != nil && cfg.Armed.step.Kind == fault.KindTimeout && !faultTriggered {
+				faultTriggered = true
+				faultDetail = fmt.Sprintf("controlled timeout after %dms", cfg.Armed.step.TimeoutMS)
+			}
+			mu.Unlock()
+		}
 	}
 
 	if fpDone != nil {
@@ -715,6 +743,9 @@ func execSubprocess(ctx context.Context, cfg subprocessConfig) (subprocessResult
 	}
 	if ackW != nil {
 		_ = ackW.Close()
+	}
+	if parentCanceled != nil {
+		return subprocessResult{}, fmt.Errorf("subprocess canceled by parent context: %w", parentCanceled)
 	}
 
 	mu.Lock()

@@ -22,13 +22,74 @@ func TestResolveInsideDirBlocksEscape(t *testing.T) {
 		t.Fatal("expected error for absolute path")
 	}
 
-	// Symlink escape check.
+	// Symlink escape check (existing target outside root).
 	linkPath := filepath.Join(root, "escape-link")
 	if err := os.Symlink(outside, linkPath); err != nil {
 		t.Fatalf("symlink: %v", err)
 	}
 	if _, err := ResolveInsideDir(root, "escape-link/secret.txt"); err == nil {
 		t.Fatal("expected error for symlink escaping sandbox root")
+	}
+
+	// Dangling symlink escape check (non-existent target outside root).
+	danglingAbs := filepath.Join(root, "dangling-abs")
+	if err := os.Symlink(filepath.Join(outside, "nonexistent.txt"), danglingAbs); err != nil {
+		t.Fatalf("dangling abs symlink: %v", err)
+	}
+	if _, err := ResolveInsideDir(root, "dangling-abs"); err == nil {
+		t.Fatal("expected error for dangling absolute symlink pointing outside root")
+	}
+
+	// Dangling relative symlink escape check.
+	subDir := filepath.Join(root, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	danglingRel := filepath.Join(subDir, "dangling-rel")
+	if err := os.Symlink(filepath.Join("..", "..", "escaped-outside.txt"), danglingRel); err != nil {
+		t.Fatalf("dangling rel symlink: %v", err)
+	}
+	if _, err := ResolveInsideDir(root, "sub/dangling-rel"); err == nil {
+		t.Fatal("expected error for dangling relative symlink escaping root")
+	}
+
+	// Chained symlink pointing outside root.
+	chainA := filepath.Join(root, "chain-a")
+	chainB := filepath.Join(root, "chain-b")
+	if err := os.Symlink("chain-b", chainA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "chained-new.txt"), chainB); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveInsideDir(root, "chain-a"); err == nil {
+		t.Fatal("expected error for chained dangling symlink escaping root")
+	}
+
+	// Symlink loop must fail closed.
+	loopA := filepath.Join(root, "loop-a")
+	loopB := filepath.Join(root, "loop-b")
+	if err := os.Symlink("loop-b", loopA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("loop-a", loopB); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveInsideDir(root, "loop-a"); err == nil {
+		t.Fatal("expected error for symlink loop")
+	}
+
+	// Valid internal symlink stays allowed.
+	internalLink := filepath.Join(root, "internal-link")
+	if err := os.Symlink("sub/ok.txt", internalLink); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := ResolveInsideDir(root, "internal-link")
+	if err != nil {
+		t.Fatalf("expected internal symlink to resolve inside root, got %v", err)
+	}
+	if filepath.Base(resolved) != "ok.txt" {
+		t.Fatalf("unexpected resolved internal symlink path: %s", resolved)
 	}
 }
 

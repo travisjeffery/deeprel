@@ -45,6 +45,10 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		return schema.ExitPass
 	case "version", "--version":
+		if len(args) > 1 {
+			fmt.Fprintf(stderr, "deeprel version: unexpected positional arguments: %v\n", args[1:])
+			return schema.ExitError
+		}
 		if err := report.WriteAll(stdout, []byte("deeprel "+version+"\n")); err != nil {
 			fmt.Fprintf(stderr, "deeprel: output write error: %v\n", err)
 			return schema.ExitError
@@ -113,6 +117,10 @@ func cmdScan(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	asJSON := fs.Bool("json", false, "emit JSON output to stdout")
 
 	if err := fs.Parse(args); err != nil {
+		return schema.ExitError
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "deeprel scan: unexpected positional arguments: %v\n", fs.Args())
 		return schema.ExitError
 	}
 
@@ -187,6 +195,9 @@ func cmdVerify(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if err := fs.Parse(args); err != nil {
 		return schema.ExitError
 	}
+	if fs.NArg() > 0 {
+		return emitErrorVerdict(stdout, stderr, *asJSON, *outFile, fmt.Errorf("unexpected positional arguments: %v", fs.Args()))
+	}
 
 	c, err := loadCassetteOrScan(*cassettePath, *scanPath, *candidateID)
 	if err != nil {
@@ -244,6 +255,9 @@ func cmdShrink(ctx context.Context, args []string, stdout, stderr io.Writer) int
 
 	if err := fs.Parse(args); err != nil {
 		return schema.ExitError
+	}
+	if fs.NArg() > 0 {
+		return emitErrorVerdict(stdout, stderr, *asJSON, "", fmt.Errorf("unexpected positional arguments: %v", fs.Args()))
 	}
 	if *cassettePath == "" {
 		return emitErrorVerdict(stdout, stderr, *asJSON, "", errors.New("shrink requires --cassette"))
@@ -327,6 +341,9 @@ func cmdReplay(ctx context.Context, args []string, stdout, stderr io.Writer) int
 
 	if err := fs.Parse(args); err != nil {
 		return schema.ExitError
+	}
+	if fs.NArg() > 0 {
+		return emitErrorVerdict(stdout, stderr, *asJSON, *outFile, fmt.Errorf("unexpected positional arguments: %v", fs.Args()))
 	}
 	if *cassettePath == "" {
 		return emitErrorVerdict(stdout, stderr, *asJSON, *outFile, errors.New("replay requires --cassette"))
@@ -425,6 +442,10 @@ func cmdFix(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return schema.ExitError
 	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "deeprel fix: unexpected positional arguments: %v\n", fs.Args())
+		return schema.ExitError
+	}
 	if *targetDir == "" || len(cassettePaths) == 0 {
 		fmt.Fprintln(stderr, "deeprel fix: requires --target and at least one --cassette")
 		return schema.ExitError
@@ -518,6 +539,10 @@ func cmdReport(_ context.Context, args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return schema.ExitError
 	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "deeprel report: unexpected positional arguments: %v\n", fs.Args())
+		return schema.ExitError
+	}
 
 	var (
 		scanRep  *schema.ScanReport
@@ -526,57 +551,45 @@ func cmdReport(_ context.Context, args []string, stdout, stderr io.Writer) int {
 	)
 
 	if *scanPath != "" {
-		raw, err := os.ReadFile(*scanPath)
+		raw, err := schema.ReadFileBounded(*scanPath, schema.MaxCassetteBytes)
 		if err != nil {
 			fmt.Fprintf(stderr, "deeprel report: read --scan: %v\n", err)
 			return schema.ExitError
 		}
-		if _, err := schema.StrictParseObject(raw, schema.MaxCassetteBytes); err != nil {
-			fmt.Fprintf(stderr, "deeprel report: invalid --scan JSON: %v\n", err)
+		sr, err := schema.ParseScanReport(raw)
+		if err != nil {
+			fmt.Fprintf(stderr, "deeprel report: invalid --scan %q: %v\n", *scanPath, err)
 			return schema.ExitError
 		}
-		var sr schema.ScanReport
-		if err := json.Unmarshal(raw, &sr); err != nil || sr.Schema != 1 || sr.Kind != "reliability-scan" {
-			fmt.Fprintf(stderr, "deeprel report: invalid scan report %q\n", *scanPath)
-			return schema.ExitError
-		}
-		scanRep = &sr
+		scanRep = sr
 	}
 
 	for _, vp := range verdictPaths {
-		raw, err := os.ReadFile(vp)
+		raw, err := schema.ReadFileBounded(vp, schema.MaxCassetteBytes)
 		if err != nil {
 			fmt.Fprintf(stderr, "deeprel report: read --verdict %q: %v\n", vp, err)
 			return schema.ExitError
 		}
-		if _, err := schema.StrictParseObject(raw, schema.MaxCassetteBytes); err != nil {
-			fmt.Fprintf(stderr, "deeprel report: invalid --verdict %q JSON: %v\n", vp, err)
+		v, err := schema.ParseVerdict(raw)
+		if err != nil {
+			fmt.Fprintf(stderr, "deeprel report: invalid --verdict %q: %v\n", vp, err)
 			return schema.ExitError
 		}
-		var v schema.Verdict
-		if err := json.Unmarshal(raw, &v); err != nil || v.Schema != 1 || v.Kind != "reliability-verdict" {
-			fmt.Fprintf(stderr, "deeprel report: invalid verdict document %q\n", vp)
-			return schema.ExitError
-		}
-		verdicts = append(verdicts, v)
+		verdicts = append(verdicts, *v)
 	}
 
 	if *fixPath != "" {
-		raw, err := os.ReadFile(*fixPath)
+		raw, err := schema.ReadFileBounded(*fixPath, schema.MaxCassetteBytes)
 		if err != nil {
 			fmt.Fprintf(stderr, "deeprel report: read --fix: %v\n", err)
 			return schema.ExitError
 		}
-		if _, err := schema.StrictParseObject(raw, schema.MaxCassetteBytes); err != nil {
-			fmt.Fprintf(stderr, "deeprel report: invalid --fix JSON: %v\n", err)
+		fr, err := schema.ParseFixReport(raw)
+		if err != nil {
+			fmt.Fprintf(stderr, "deeprel report: invalid --fix %q: %v\n", *fixPath, err)
 			return schema.ExitError
 		}
-		var fr schema.FixReport
-		if err := json.Unmarshal(raw, &fr); err != nil || fr.Schema != 1 || fr.Kind != "reliability-fix-report" {
-			fmt.Fprintf(stderr, "deeprel report: invalid fix report %q\n", *fixPath)
-			return schema.ExitError
-		}
-		fixRep = &fr
+		fixRep = fr
 	}
 
 	agg := report.Aggregate(scanRep, verdicts, fixRep)
@@ -601,7 +614,7 @@ func cmdReport(_ context.Context, args []string, stdout, stderr io.Writer) int {
 }
 
 func loadCassetteFile(path string) (*schema.Cassette, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := schema.ReadFileBounded(path, schema.MaxCassetteBytes)
 	if err != nil {
 		return nil, fmt.Errorf("read cassette %q: %w", path, err)
 	}
@@ -615,16 +628,13 @@ func loadCassetteOrScan(cassettePath, scanPath, candidateID string) (*schema.Cas
 	if scanPath == "" {
 		return nil, errors.New("verify requires --cassette or --scan")
 	}
-	raw, err := os.ReadFile(scanPath)
+	raw, err := schema.ReadFileBounded(scanPath, schema.MaxCassetteBytes)
 	if err != nil {
 		return nil, fmt.Errorf("read scan file %q: %w", scanPath, err)
 	}
-	if _, err := schema.StrictParseObject(raw, schema.MaxCassetteBytes); err != nil {
-		return nil, fmt.Errorf("invalid scan JSON: %w", err)
-	}
-	var sr schema.ScanReport
-	if err := json.Unmarshal(raw, &sr); err != nil || sr.Schema != 1 || sr.Kind != "reliability-scan" {
-		return nil, errors.New("invalid Stage 1 scan report")
+	sr, err := schema.ParseScanReport(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid Stage 1 scan report: %w", err)
 	}
 
 	var chosen *schema.Candidate
@@ -646,7 +656,7 @@ func loadCassetteOrScan(cassettePath, scanPath, candidateID string) (*schema.Cas
 	if len(chosen.SuggestedSchedule) == 0 {
 		return nil, fmt.Errorf("candidate %q has no suggested_schedule", chosen.ID)
 	}
-	return &schema.Cassette{
+	c := &schema.Cassette{
 		Schema:      schema.SchemaVersion1,
 		ID:          "cas-" + chosen.ID,
 		CandidateID: chosen.ID,
@@ -654,7 +664,11 @@ func loadCassetteOrScan(cassettePath, scanPath, candidateID string) (*schema.Cas
 			Invariant: chosen.Invariant,
 		},
 		Steps: chosen.SuggestedSchedule,
-	}, nil
+	}
+	if err := schema.ValidateCassette(c); err != nil {
+		return nil, fmt.Errorf("invalid candidate schedule: %w", err)
+	}
+	return c, nil
 }
 
 func resolveTargetPath(flagPath string, c *schema.Cassette) string {

@@ -74,7 +74,7 @@ func Evaluate(c *schema.Cassette, obs *schema.Observation, faults []schema.Fault
 		return v
 	}
 
-	if invariant == "" && (c == nil || c.Oracle == nil || len(c.Oracle.Assertions) == 0) {
+	if (invariant == "" || invariant == InvariantCustomAssertions) && (c == nil || c.Oracle == nil || len(c.Oracle.Assertions) == 0) {
 		v.Status = schema.StatusInconclusive
 		v.ExitCode = schema.ExitInconclusive
 		v.Summary = "inconclusive: no invariant or assertions configured for evaluation"
@@ -296,7 +296,13 @@ func evalCustomAssertions(invariant string, assertions []schema.Assertion, obs *
 		if inv == "" {
 			inv = InvariantCustomAssertions
 		}
-		if a.Op == "bool_eq" {
+		// Validate operator BEFORE inspecting observation metrics/facts so unknown ops
+		// always fail closed with StatusError (exit 2), even if the metric/fact is absent.
+		switch a.Op {
+		case "bool_eq":
+			if a.Fact == "" {
+				return nil, false, fmt.Errorf("assertion %q with op %q requires non-empty fact name", a.Name, a.Op)
+			}
 			got, ok := boolFact(obs, a.Fact)
 			if !ok {
 				missing = true
@@ -311,37 +317,39 @@ func evalCustomAssertions(invariant string, assertions []schema.Assertion, obs *
 					Message:   fmt.Sprintf("fact %q was %v, expected %v", a.Fact, got, a.Bool),
 				})
 			}
-			continue
-		}
-
-		got, ok := metricVal(obs, a.Metric)
-		if !ok {
-			missing = true
-			continue
-		}
-		passed := false
-		switch a.Op {
-		case "eq":
-			passed = math.Abs(got-a.Value) <= 1e-9
-		case "lte":
-			passed = got <= a.Value
-		case "gte":
-			passed = got >= a.Value
-		case "lt":
-			passed = got < a.Value
-		case "gt":
-			passed = got > a.Value
+		case "eq", "lte", "gte", "lt", "gt":
+			if a.Metric == "" {
+				return nil, false, fmt.Errorf("assertion %q with op %q requires non-empty metric name", a.Name, a.Op)
+			}
+			got, ok := metricVal(obs, a.Metric)
+			if !ok {
+				missing = true
+				continue
+			}
+			passed := false
+			switch a.Op {
+			case "eq":
+				passed = math.Abs(got-a.Value) <= 1e-9
+			case "lte":
+				passed = got <= a.Value
+			case "gte":
+				passed = got >= a.Value
+			case "lt":
+				passed = got < a.Value
+			case "gt":
+				passed = got > a.Value
+			}
+			if !passed {
+				violations = append(violations, schema.Violation{
+					Invariant: inv,
+					Rule:      a.Name,
+					Expected:  fmt.Sprintf("%s %.6g", a.Op, a.Value),
+					Actual:    fmt.Sprintf("%.6g", got),
+					Message:   fmt.Sprintf("metric %q=%.6g failed %s %.6g", a.Metric, got, a.Op, a.Value),
+				})
+			}
 		default:
 			return nil, false, fmt.Errorf("unknown assertion operator %q", a.Op)
-		}
-		if !passed {
-			violations = append(violations, schema.Violation{
-				Invariant: inv,
-				Rule:      a.Name,
-				Expected:  fmt.Sprintf("%s %.6g", a.Op, a.Value),
-				Actual:    fmt.Sprintf("%.6g", got),
-				Message:   fmt.Sprintf("metric %q=%.6g failed %s %.6g", a.Metric, got, a.Op, a.Value),
-			})
 		}
 	}
 	return violations, missing, nil

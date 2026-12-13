@@ -111,10 +111,66 @@ func Run(ctx context.Context, opts Options) (*schema.FixReport, error) {
 		MaxIters: maxIters,
 	}
 
-	// Baseline snapshot of isolated target directory.
-	baselineSnap, err := captureSnapshot(workTarget)
-	if err != nil {
-		return nil, fmt.Errorf("capture baseline snapshot: %w", err)
+	// Baseline verification before iteration 1:
+	// - Fail closed immediately on harness/pre-oracle errors (exit 2) or inconclusive cassettes (exit 3).
+	// - Short-circuit cleanly (exit 0, applied=false) if baseline already passes all cassettes and tests.
+	basePrepared, basePrepErr := sandbox.PrepareTarget(ctx, workTarget)
+	if basePrepErr != nil {
+		report.Succeeded = false
+		report.ExitCode = schema.ExitError
+		report.Summary = fmt.Sprintf("baseline target build failed: %v", basePrepErr)
+		return report, nil
+	}
+	baseAllRefuted := true
+	baseSawConfirmed := false
+	baseSawInconclusive := false
+	var baseErrSummary string
+	for _, c := range opts.Cassettes {
+		res := sandbox.Execute(ctx, c, sandbox.RunOptions{
+			Target:      basePrepared,
+			Mode:        opts.Mode,
+			StepTimeout: opts.StepTimeout,
+		})
+		v := oracle.Evaluate(c, res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+		switch v.Status {
+		case schema.StatusRefuted:
+		case schema.StatusConfirmed:
+			baseAllRefuted = false
+			baseSawConfirmed = true
+		case schema.StatusInconclusive:
+			baseAllRefuted = false
+			baseSawInconclusive = true
+			if baseErrSummary == "" {
+				baseErrSummary = v.Summary
+			}
+		default:
+			baseAllRefuted = false
+			if baseErrSummary == "" {
+				baseErrSummary = v.Summary
+			}
+			_ = basePrepared.Close()
+			report.Succeeded = false
+			report.ExitCode = schema.ExitError
+			report.Summary = "baseline cassette verification errored: " + baseErrSummary
+			return report, nil
+		}
+	}
+	_ = basePrepared.Close()
+
+	if baseAllRefuted {
+		if testsOK, _ := runTargetTests(ctx, workTarget, opts.TestCmd); testsOK {
+			report.Succeeded = true
+			report.Applied = false
+			report.ExitCode = schema.ExitPass
+			report.Summary = "baseline already passes all cassettes and target tests; no changes needed"
+			return report, nil
+		}
+	}
+	if !baseSawConfirmed && baseSawInconclusive {
+		report.Succeeded = false
+		report.ExitCode = schema.ExitInconclusive
+		report.Summary = "baseline cassette verification inconclusive: " + baseErrSummary
+		return report, nil
 	}
 
 	for iter := 1; iter <= maxIters; iter++ {
@@ -162,7 +218,8 @@ func Run(ctx context.Context, opts Options) (*schema.FixReport, error) {
 			continue
 		}
 
-		if err := applyPatch(workTarget, patch); err != nil {
+		patchedPaths, err := applyPatch(absTarget, workTarget, patch)
+		if err != nil {
 			if rErr := restoreSnapshot(workTarget, preSnap); rErr != nil {
 				return nil, fmt.Errorf("revert failed after patch error (%v): %w", err, rErr)
 			}
@@ -239,7 +296,7 @@ func Run(ctx context.Context, opts Options) (*schema.FixReport, error) {
 			return report, nil
 		}
 
-		if err := syncModifiedFiles(absTarget, workTarget, baselineSnap); err != nil {
+		if err := syncPatchedFiles(absTarget, workTarget, patchedPaths); err != nil {
 			return nil, fmt.Errorf("apply verified patch to target workspace: %w", err)
 		}
 		it.Action = "kept"
@@ -254,9 +311,57 @@ func Run(ctx context.Context, opts Options) (*schema.FixReport, error) {
 
 	report.Succeeded = false
 	report.Applied = false
-	report.ExitCode = schema.ExitConfirmed
-	report.Summary = fmt.Sprintf("hardening exhausted %d iteration(s); reliability failure remains unresolved", maxIters)
+	report.ExitCode = exhaustedExitCode(report.Iterations, baseSawConfirmed)
+	switch report.ExitCode {
+	case schema.ExitError:
+		report.Summary = fmt.Sprintf("hardening exhausted %d iteration(s) due to provider or harness error", maxIters)
+	case schema.ExitInconclusive:
+		report.Summary = fmt.Sprintf("hardening exhausted %d iteration(s) with inconclusive verification", maxIters)
+	default:
+		report.Summary = fmt.Sprintf("hardening exhausted %d iteration(s); reliability failure remains unresolved", maxIters)
+	}
 	return report, nil
+}
+
+func exhaustedExitCode(iters []schema.FixIteration, baseSawConfirmed bool) int {
+	if len(iters) == 0 {
+		if baseSawConfirmed {
+			return schema.ExitConfirmed
+		}
+		return schema.ExitError
+	}
+	allProviderErrors := true
+	sawConfirmed := false
+	sawVerdictError := false
+	sawInconclusive := false
+	for _, it := range iters {
+		if it.Action != "error" {
+			allProviderErrors = false
+		}
+		for _, v := range it.Verdicts {
+			switch v.Status {
+			case schema.StatusConfirmed:
+				sawConfirmed = true
+			case schema.StatusInconclusive:
+				sawInconclusive = true
+			case schema.StatusError:
+				sawVerdictError = true
+			}
+		}
+	}
+	if allProviderErrors {
+		return schema.ExitError
+	}
+	if sawVerdictError && !sawConfirmed {
+		return schema.ExitError
+	}
+	if sawInconclusive && !sawConfirmed {
+		return schema.ExitInconclusive
+	}
+	if sawConfirmed || baseSawConfirmed {
+		return schema.ExitConfirmed
+	}
+	return schema.ExitError
 }
 
 type fileSnapshot struct {
@@ -330,56 +435,90 @@ func restoreSnapshot(dir string, snap map[string]fileSnapshot) error {
 	return nil
 }
 
-func applyPatch(workTarget string, patch schema.Patch) error {
+func applyPatch(origTarget, workTarget string, patch schema.Patch) (map[string]struct{}, error) {
+	patched := make(map[string]struct{}, len(patch.Edits))
 	for i, edit := range patch.Edits {
 		if err := schema.ValidateRelativePath(edit.Path); err != nil {
-			return fmt.Errorf("edit[%d]: %w", i, err)
+			return nil, fmt.Errorf("edit[%d]: %w", i, err)
+		}
+		if hasGitPathSegment(edit.Path) {
+			return nil, fmt.Errorf("edit[%d] (%s): refusing to modify .git metadata path", i, edit.Path)
+		}
+		if _, err := fault.ResolveInsideDir(origTarget, edit.Path); err != nil {
+			return nil, fmt.Errorf("edit[%d]: %w", i, err)
 		}
 		full, err := fault.ResolveInsideDir(workTarget, edit.Path)
 		if err != nil {
-			return fmt.Errorf("edit[%d]: %w", i, err)
+			return nil, fmt.Errorf("edit[%d]: %w", i, err)
 		}
 		if edit.FullContent != "" {
 			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-				return err
+				return nil, err
 			}
 			if err := os.WriteFile(full, []byte(edit.FullContent), 0o644); err != nil {
-				return err
+				return nil, err
 			}
+			patched[filepath.ToSlash(filepath.Clean(edit.Path))] = struct{}{}
 			continue
 		}
 		if edit.OldText == "" {
-			return fmt.Errorf("edit[%d] (%s): must specify either old_text or full_content", i, edit.Path)
+			return nil, fmt.Errorf("edit[%d] (%s): must specify either old_text or full_content", i, edit.Path)
 		}
 		raw, err := os.ReadFile(full)
 		if err != nil {
-			return fmt.Errorf("edit[%d] read %s: %w", i, edit.Path, err)
+			return nil, fmt.Errorf("edit[%d] read %s: %w", i, edit.Path, err)
 		}
 		src := string(raw)
 		count := strings.Count(src, edit.OldText)
 		if count == 0 {
-			return fmt.Errorf("edit[%d] (%s): old_text not found", i, edit.Path)
+			return nil, fmt.Errorf("edit[%d] (%s): old_text not found", i, edit.Path)
 		}
 		if count > 1 {
-			return fmt.Errorf("edit[%d] (%s): old_text matched %d times (must be unique)", i, edit.Path, count)
+			return nil, fmt.Errorf("edit[%d] (%s): old_text matched %d times (must be unique)", i, edit.Path, count)
 		}
 		updated := strings.Replace(src, edit.OldText, edit.NewText, 1)
 		if err := os.WriteFile(full, []byte(updated), 0o644); err != nil {
-			return err
+			return nil, err
 		}
+		patched[filepath.ToSlash(filepath.Clean(edit.Path))] = struct{}{}
 	}
-	return nil
+	return patched, nil
 }
 
-func syncModifiedFiles(origTarget, workTarget string, baseline map[string]fileSnapshot) error {
-	after, err := captureSnapshot(workTarget)
-	if err != nil {
-		return err
+func hasGitPathSegment(p string) bool {
+	norm := strings.ReplaceAll(p, `\`, "/")
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".git" {
+			return true
+		}
 	}
-	for rel, entry := range after {
-		prev, existed := baseline[rel]
-		if existed && bytes.Equal(prev.data, entry.data) {
-			continue
+	return false
+}
+
+// syncPatchedFiles copies ONLY explicitly patched paths from workTarget back to origTarget,
+// ensuring test-generated scratch files inside workTarget are never synced back.
+func syncPatchedFiles(origTarget, workTarget string, patchedPaths map[string]struct{}) error {
+	paths := make([]string, 0, len(patchedPaths))
+	for rel := range patchedPaths {
+		paths = append(paths, rel)
+	}
+	sort.Strings(paths)
+
+	for _, rel := range paths {
+		if hasGitPathSegment(rel) {
+			return fmt.Errorf("refusing to sync .git path %q", rel)
+		}
+		src, err := fault.ResolveInsideDir(workTarget, rel)
+		if err != nil {
+			return err
+		}
+		info, err := os.Stat(src)
+		if err != nil {
+			return err
+		}
+		data, err := os.ReadFile(src)
+		if err != nil {
+			return err
 		}
 		dst, err := fault.ResolveInsideDir(origTarget, rel)
 		if err != nil {
@@ -393,7 +532,7 @@ func syncModifiedFiles(origTarget, workTarget string, baseline map[string]fileSn
 			return err
 		}
 		tmpName := tmp.Name()
-		if _, err := tmp.Write(entry.data); err != nil {
+		if _, err := tmp.Write(data); err != nil {
 			_ = tmp.Close()
 			_ = os.Remove(tmpName)
 			return err
@@ -407,7 +546,7 @@ func syncModifiedFiles(origTarget, workTarget string, baseline map[string]fileSn
 			_ = os.Remove(tmpName)
 			return err
 		}
-		if err := os.Chmod(tmpName, entry.mode); err != nil {
+		if err := os.Chmod(tmpName, info.Mode().Perm()); err != nil {
 			_ = os.Remove(tmpName)
 			return err
 		}

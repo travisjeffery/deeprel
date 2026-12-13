@@ -191,6 +191,9 @@ func parseCassetteInternal(raw []byte, strictSchema1Only bool) (*Cassette, error
 	}
 
 	if strictSchema1Only {
+		if err := ValidateCassette(c); err != nil {
+			return nil, err
+		}
 		return c, nil
 	}
 
@@ -415,6 +418,9 @@ func ValidateStep(st Step) error {
 	if st.Count < 0 {
 		return fmt.Errorf("step count must be >= 0 (got %d)", st.Count)
 	}
+	if st.Count > MaxCassetteSteps {
+		return fmt.Errorf("step count exceeds maximum (%d > %d)", st.Count, MaxCassetteSteps)
+	}
 	if st.TimeoutMS < 0 {
 		return fmt.Errorf("step timeout_ms must be >= 0 (got %d)", st.TimeoutMS)
 	}
@@ -535,9 +541,22 @@ func ValidateCassette(c *Cassette) error {
 	if len(c.Steps) > MaxCassetteSteps {
 		return fmt.Errorf("cassette exceeds maximum step count (%d > %d)", len(c.Steps), MaxCassetteSteps)
 	}
+	expandedSteps := 0
 	for i, st := range c.Steps {
 		if err := ValidateStep(st); err != nil {
 			return fmt.Errorf("steps[%d]: %w", i, err)
+		}
+		if st.Op == "fault" && st.Kind == "duplicate" {
+			reps := st.Count
+			if reps <= 0 {
+				reps = 1
+			}
+			expandedSteps += reps
+		} else {
+			expandedSteps++
+		}
+		if expandedSteps > MaxCassetteSteps {
+			return fmt.Errorf("expanded step count exceeds maximum (%d > %d)", expandedSteps, MaxCassetteSteps)
 		}
 	}
 	if c.Target != nil && c.Target.Path != "" {
@@ -581,63 +600,7 @@ func ParseObservation(raw []byte) (*Observation, error) {
 	if err != nil {
 		return nil, fmt.Errorf("observation parse error: %w", err)
 	}
-	if err := checkAllowedKeys(obj, allowedObservationKeys, "observation"); err != nil {
-		return nil, err
-	}
-	ver, err := requireExactInt(obj, "schema")
-	if err != nil {
-		return nil, err
-	}
-	if ver != SchemaVersion1 {
-		return nil, fmt.Errorf("unsupported observation schema %d (expected %d)", ver, SchemaVersion1)
-	}
-	kind, ok, err := optionalString(obj, "kind")
-	if err != nil {
-		return nil, err
-	}
-	if !ok || kind != "deeprel-observation" {
-		return nil, fmt.Errorf("invalid observation kind %q (expected \"deeprel-observation\")", kind)
-	}
-	exercised, ok, err := optionalBool(obj, "exercised")
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, errors.New("observation missing required boolean field \"exercised\"")
-	}
-	obs := &Observation{
-		Schema:    ver,
-		Kind:      kind,
-		Exercised: exercised,
-	}
-	if obs.Fixture, _, err = optionalString(obj, "fixture"); err != nil {
-		return nil, err
-	}
-	if obs.Invariant, _, err = optionalString(obj, "invariant"); err != nil {
-		return nil, err
-	}
-	if rawMetrics, exists := obj["metrics"]; exists && rawMetrics != nil {
-		mObj, ok := rawMetrics.(map[string]any)
-		if !ok {
-			return nil, fmt.Errorf("observation.metrics must be an object, got %T", rawMetrics)
-		}
-		obs.Metrics = make(map[string]float64, len(mObj))
-		for k, v := range mObj {
-			f, err := parseStrictFloat(v, "metrics."+k)
-			if err != nil {
-				return nil, err
-			}
-			obs.Metrics[k] = f
-		}
-	}
-	if rawFacts, exists := obj["facts"]; exists && rawFacts != nil {
-		fObj, ok := rawFacts.(map[string]any)
-		if !ok {
-			return nil, fmt.Errorf("observation.facts must be an object, got %T", rawFacts)
-		}
-		obs.Facts = normalizeNumbers(fObj).(map[string]any)
-	}
-	return obs, nil
+	return parseObservationObject(obj)
 }
 
 // normalizeNumbers converts json.Number values inside generic Facts maps into float64

@@ -39,15 +39,7 @@ func GenerateGoRegressionTest(c *schema.Cassette, opts TestGenOptions) ([]byte, 
 	if defaultTestBase == "" {
 		defaultTestBase = "Cassette"
 	}
-	testName := opts.TestName
-	if testName == "" {
-		testName = "TestDeeprelRegression" + toExportedCamel(defaultTestBase)
-	} else {
-		testName = sanitizeIdent(testName, "TestDeeprelRegression")
-		if !strings.HasPrefix(testName, "Test") {
-			testName = "Test" + testName
-		}
-	}
+	testName := normalizeTestName(opts.TestName, defaultTestBase)
 
 	defaultTarget := opts.DefaultTarget
 	if defaultTarget == "" && c.Target != nil {
@@ -122,6 +114,25 @@ func GenerateGoRegressionTest(c *schema.Cassette, opts TestGenOptions) ([]byte, 
 		return nil, fmt.Errorf("format generated regression test: %w", err)
 	}
 	return formatted, nil
+}
+
+func normalizeTestName(raw, fallbackBase string) string {
+	if strings.TrimSpace(raw) == "" {
+		return "TestDeeprelRegression" + toExportedCamel(fallbackBase)
+	}
+	cleaned := sanitizeIdent(raw, "TestDeeprelRegression")
+	suffix := cleaned
+	if strings.HasPrefix(cleaned, "Test") {
+		suffix = cleaned[len("Test"):]
+		if suffix == "" {
+			return "TestDeeprelRegression"
+		}
+	}
+	runes := []rune(suffix)
+	if unicode.IsLower(runes[0]) {
+		runes[0] = unicode.ToUpper(runes[0])
+	}
+	return "Test" + string(runes)
 }
 
 func sanitizeIdent(raw, fallback string) string {

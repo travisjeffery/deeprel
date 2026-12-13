@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/travisjeffery/deeprel/internal/oracle"
@@ -137,9 +138,12 @@ func (o *OpenAIScanner) Scan(ctx context.Context, req Request) ([]schema.Candida
 	}
 	defer resp.Body.Close()
 
-	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxProviderResponse))
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxProviderResponse+1))
 	if err != nil {
 		return nil, fmt.Errorf("read openai response: %w", err)
+	}
+	if len(rawResp) > maxProviderResponse {
+		return nil, fmt.Errorf("openai response exceeds maximum size (%d bytes)", maxProviderResponse)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("openai endpoint returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rawResp)))
@@ -189,19 +193,54 @@ func (c *CLIScanner) Scan(ctx context.Context, req Request) ([]schema.Candidate,
 
 	cmd := exec.CommandContext(runCtx, c.Command[0], c.Command[1:]...)
 	cmd.Stdin = bytes.NewReader(inBytes)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
 	cmd.Env = []string{
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + os.TempDir(),
 		"TMPDIR=" + os.TempDir(),
 	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := &cappedBuffer{max: maxProviderResponse}
+	stderr := &cappedBuffer{max: 256 << 10}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
 		return nil, fmt.Errorf("cli scanner command failed: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
+	if stdout.overflow {
+		return nil, fmt.Errorf("cli scanner stdout exceeds maximum size (%d bytes)", maxProviderResponse)
+	}
 	return parseCandidateResponse(stdout.Bytes(), "llm:cli")
 }
+
+type cappedBuffer struct {
+	buf      bytes.Buffer
+	max      int
+	overflow bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	rem := c.max - c.buf.Len()
+	if rem <= 0 {
+		c.overflow = true
+		return len(p), nil
+	}
+	if len(p) > rem {
+		_, _ = c.buf.Write(p[:rem])
+		c.overflow = true
+		return len(p), nil
+	}
+	_, _ = c.buf.Write(p)
+	return len(p), nil
+}
+
+func (c *cappedBuffer) Bytes() []byte  { return c.buf.Bytes() }
+func (c *cappedBuffer) String() string { return c.buf.String() }
 
 func parseCandidateResponse(raw []byte, defaultSource string) ([]schema.Candidate, error) {
 	trimmed := bytes.TrimSpace(raw)

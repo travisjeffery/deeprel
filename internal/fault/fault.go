@@ -44,7 +44,10 @@ func ValidKind(kind string) bool {
 	}
 }
 
-// ResolveInsideDir resolves relPath strictly inside rootDir, rejecting path traversal and symlink escapes.
+const maxSymlinkHops = 40
+
+// ResolveInsideDir resolves relPath strictly inside rootDir, rejecting path traversal,
+// existing symlinks, dangling symlinks, chained symlinks, and symlink loops that escape rootDir.
 func ResolveInsideDir(rootDir, relPath string) (string, error) {
 	if rootDir == "" {
 		return "", errors.New("root directory must not be empty")
@@ -65,31 +68,85 @@ func ResolveInsideDir(rootDir, relPath string) (string, error) {
 		return "", err
 	}
 
-	candidate := filepath.Join(realRoot, filepath.FromSlash(relPath))
-	if !isWithin(realRoot, candidate) {
-		return "", fmt.Errorf("path %q escapes sandbox root", relPath)
-	}
+	return resolveWithinRoot(realRoot, relPath)
+}
 
-	// Verify existing file or nearest existing ancestor does not escape via symlinks.
-	checkPath := candidate
-	for {
-		realPath, err := filepath.EvalSymlinks(checkPath)
-		if err == nil {
-			if !isWithin(realRoot, realPath) {
-				return "", fmt.Errorf("symlink %q escapes sandbox root", relPath)
-			}
-			break
+func resolveWithinRoot(realRoot, relPath string) (string, error) {
+	queue := splitNonEmpty(filepath.ToSlash(filepath.Clean(relPath)))
+	cur := realRoot
+	hops := 0
+
+	for len(queue) > 0 {
+		seg := queue[0]
+		queue = queue[1:]
+		if seg == "" || seg == "." {
+			continue
 		}
-		if !errors.Is(err, fs.ErrNotExist) {
+		if seg == ".." {
+			return "", fmt.Errorf("path %q escapes sandbox root", relPath)
+		}
+
+		next := filepath.Join(cur, seg)
+		if !isWithin(realRoot, next) {
+			return "", fmt.Errorf("path %q escapes sandbox root", relPath)
+		}
+
+		fi, err := os.Lstat(next)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				cur = next
+				continue
+			}
 			return "", fmt.Errorf("inspect path %q: %w", relPath, err)
 		}
-		parent := filepath.Dir(checkPath)
-		if parent == checkPath {
-			break
+
+		if fi.Mode()&os.ModeSymlink != 0 {
+			hops++
+			if hops > maxSymlinkHops {
+				return "", fmt.Errorf("symlink loop detected while resolving %q", relPath)
+			}
+			linkTarget, err := os.Readlink(next)
+			if err != nil {
+				return "", fmt.Errorf("readlink %q: %w", relPath, err)
+			}
+			var targetPath string
+			if filepath.IsAbs(linkTarget) {
+				targetPath = filepath.Clean(linkTarget)
+			} else {
+				targetPath = filepath.Clean(filepath.Join(cur, linkTarget))
+			}
+			if !isWithin(realRoot, targetPath) {
+				return "", fmt.Errorf("symlink %q escapes sandbox root", relPath)
+			}
+			relFromRoot, err := filepath.Rel(realRoot, targetPath)
+			if err != nil || relFromRoot == ".." || strings.HasPrefix(relFromRoot, ".."+string(filepath.Separator)) {
+				return "", fmt.Errorf("symlink %q escapes sandbox root", relPath)
+			}
+			cur = realRoot
+			if relFromRoot != "." {
+				queue = append(splitNonEmpty(filepath.ToSlash(relFromRoot)), queue...)
+			}
+			continue
 		}
-		checkPath = parent
+
+		cur = next
 	}
-	return candidate, nil
+
+	if !isWithin(realRoot, cur) {
+		return "", fmt.Errorf("path %q escapes sandbox root", relPath)
+	}
+	return cur, nil
+}
+
+func splitNonEmpty(s string) []string {
+	raw := strings.Split(s, "/")
+	out := make([]string, 0, len(raw))
+	for _, p := range raw {
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func isWithin(root, target string) bool {

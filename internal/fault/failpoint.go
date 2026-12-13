@@ -1,7 +1,6 @@
 package fault
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -48,31 +47,19 @@ func Hit(name string) error {
 	ackFD, hasAck := parseFDEnv(EnvAckFD)
 
 	if hasNotify {
-		notifyFile := os.NewFile(uintptr(notifyFD), "deeprel-fp-notify")
-		if notifyFile != nil {
-			_, _ = fmt.Fprintf(notifyFile, "HIT:%s\n", name)
-			// Do not close notifyFile abruptly if still needed; flush is immediate on pipe write.
-		}
+		_ = writeAllFD(notifyFD, []byte("HIT:"+name+"\n"))
 	}
 
 	switch action {
 	case KindSIGKILL, KindPartialWrite, KindTimeout:
 		if hasAck {
-			ackFile := os.NewFile(uintptr(ackFD), "deeprel-fp-ack")
-			if ackFile != nil {
-				// Block deterministically until harness delivers SIGKILL or releases the pipe.
-				buf := make([]byte, 64)
-				_, _ = ackFile.Read(buf)
-			}
+			// Block deterministically using raw syscall.Read (no os.NewFile GC finalizer closing inherited FDs).
+			_ = readAckFD(ackFD)
 		}
 		return nil
 	case "error", KindFailpoint:
 		if hasAck {
-			ackFile := os.NewFile(uintptr(ackFD), "deeprel-fp-ack")
-			if ackFile != nil {
-				reader := bufio.NewReader(ackFile)
-				_, _ = reader.ReadString('\n')
-			}
+			_ = readAckFD(ackFD)
 		}
 		return fmt.Errorf("%w: %s", ErrInjectedFailpoint, name)
 	case KindClosedPipe:
@@ -103,21 +90,50 @@ func PartialWriteBytes(name string) (int, bool) {
 }
 
 // WriteBrokenPipe writes payload to DEEPREL_BROKEN_PIPE_FD (with SIGPIPE ignored so Go returns EPIPE).
+// Uses raw syscall.Write so inherited FDs are never closed by os.NewFile GC finalizers.
 func WriteBrokenPipe(payload []byte) error {
 	fd, ok := parseFDEnv(EnvBrokenPipeFD)
 	if !ok {
 		return errors.New("deeprel: broken pipe fd not configured")
 	}
 	signal.Ignore(syscall.SIGPIPE)
-	f := os.NewFile(uintptr(fd), "deeprel-broken-pipe")
-	if f == nil {
-		return errors.New("deeprel: invalid broken pipe fd")
-	}
-	_, err := f.Write(payload)
-	if err != nil {
+	if err := writeAllFD(fd, payload); err != nil {
 		return err
 	}
 	return io.ErrClosedPipe
+}
+
+func writeAllFD(fd int, p []byte) error {
+	for len(p) > 0 {
+		n, err := syscall.Write(fd, p)
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+		p = p[n:]
+	}
+	return nil
+}
+
+func readAckFD(fd int) error {
+	var b [1]byte
+	for {
+		n, err := syscall.Read(fd, b[:])
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 || b[0] == '\n' {
+			return nil
+		}
+	}
 }
 
 func parseFDEnv(env string) (int, bool) {

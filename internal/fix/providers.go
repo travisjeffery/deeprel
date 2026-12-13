@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/travisjeffery/deeprel/internal/schema"
@@ -163,9 +164,12 @@ func (o *OpenAIFixer) Propose(ctx context.Context, req Request) (schema.Patch, e
 	}
 	defer resp.Body.Close()
 
-	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxFixerResponse))
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxFixerResponse+1))
 	if err != nil {
 		return schema.Patch{}, fmt.Errorf("read openai fixer response: %w", err)
+	}
+	if len(rawResp) > maxFixerResponse {
+		return schema.Patch{}, fmt.Errorf("openai fixer response exceeds maximum size (%d bytes)", maxFixerResponse)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return schema.Patch{}, fmt.Errorf("openai fixer returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rawResp)))
@@ -219,16 +223,27 @@ func (c *CLIFixer) Propose(ctx context.Context, req Request) (schema.Patch, erro
 
 	cmd := exec.CommandContext(runCtx, c.Command[0], c.Command[1:]...)
 	cmd.Stdin = bytes.NewReader(inBytes)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
 	cmd.Env = []string{
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + os.TempDir(),
 		"TMPDIR=" + os.TempDir(),
 	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := &cappedBuffer{max: maxFixerResponse}
+	stderr := &cappedBuffer{max: 256 << 10}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
 		return schema.Patch{}, fmt.Errorf("cli fixer command failed: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	if stdout.overflow {
+		return schema.Patch{}, fmt.Errorf("cli fixer stdout exceeds maximum size (%d bytes)", maxFixerResponse)
 	}
 	var patch schema.Patch
 	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &patch); err != nil {
@@ -236,3 +251,27 @@ func (c *CLIFixer) Propose(ctx context.Context, req Request) (schema.Patch, erro
 	}
 	return patch, nil
 }
+
+type cappedBuffer struct {
+	buf      bytes.Buffer
+	max      int
+	overflow bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	rem := c.max - c.buf.Len()
+	if rem <= 0 {
+		c.overflow = true
+		return len(p), nil
+	}
+	if len(p) > rem {
+		_, _ = c.buf.Write(p[:rem])
+		c.overflow = true
+		return len(p), nil
+	}
+	_, _ = c.buf.Write(p)
+	return len(p), nil
+}
+
+func (c *cappedBuffer) Bytes() []byte  { return c.buf.Bytes() }
+func (c *cappedBuffer) String() string { return c.buf.String() }

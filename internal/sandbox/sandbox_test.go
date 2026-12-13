@@ -251,6 +251,16 @@ func main() {
 	case "hang":
 		_ = hitFailpoint("slow_fp")
 		time.Sleep(5 * time.Second)
+	case "failpoint-sigterm":
+		// Simulate violating state written BEFORE fatal SIGTERM with NO stderr traceback.
+		_ = os.WriteFile(filepath.Join(stateDir, "violated"), []byte("1"), 0o644)
+		_ = hitFailpoint("fp_sig")
+		_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+		time.Sleep(2 * time.Second)
+	case "failpoint-hang":
+		_ = os.WriteFile(filepath.Join(stateDir, "violated"), []byte("1"), 0o644)
+		_ = hitFailpoint("fp_hang")
+		time.Sleep(5 * time.Second)
 	case "record":
 		f, err := os.OpenFile(filepath.Join(stateDir, "order.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 		if err != nil {
@@ -276,6 +286,9 @@ func main() {
 		}
 		metrics := map[string]float64{"ok": 1}
 		facts := map[string]any{}
+		if _, err := os.Stat(filepath.Join(stateDir, "violated")); err == nil {
+			metrics["ok"] = 0
+		}
 		if raw, err := os.ReadFile(filepath.Join(stateDir, "env.json")); err == nil {
 			var m map[string]bool
 			_ = json.Unmarshal(raw, &m)
@@ -435,6 +448,117 @@ func main() {
 		orderVal, _ := v.Observation.Facts["order"].(string)
 		if !strings.HasPrefix(orderVal, "second") {
 			t.Fatalf("expected reordered truncated log starting with \"second\", got %q", orderVal)
+		}
+	})
+
+	// Blocker 1 regression: fatal signal (SIGTERM without traceback) or unexpected timeout
+	// AFTER failpoint / closed_pipe triggers MUST return StatusError (exit 2), NEVER StatusConfirmed (exit 1)!
+	t.Run("fatal_signal_after_failpoint_is_error_never_confirmed", func(t *testing.T) {
+		for _, kind := range []string{"failpoint", "closed_pipe"} {
+			t.Run(kind, func(t *testing.T) {
+				c := &schema.Cassette{
+					Schema: 1,
+					Oracle: &schema.OracleSpec{
+						Invariant: oracle.InvariantCustomAssertions,
+						Assertions: []schema.Assertion{
+							{Name: "ok_must_be_1", Metric: "ok", Op: "eq", Value: 1},
+						},
+					},
+					Steps: []schema.Step{
+						{Op: "fault", Kind: kind, At: "fp_sig"},
+						{Op: "failpoint-sigterm"},
+					},
+				}
+				v := runAndEval(t, target, c, "buggy")
+				if v.Status != schema.StatusError || v.ExitCode != schema.ExitError {
+					t.Fatalf("SIGTERM after %s must be error/2 (NEVER confirmed), got %s/%d: %s", kind, v.Status, v.ExitCode, v.Summary)
+				}
+			})
+		}
+	})
+
+	t.Run("unexpected_timeout_after_failpoint_is_error_never_confirmed", func(t *testing.T) {
+		c := &schema.Cassette{
+			Schema: 1,
+			Oracle: &schema.OracleSpec{
+				Invariant: oracle.InvariantCustomAssertions,
+				Assertions: []schema.Assertion{
+					{Name: "ok_must_be_1", Metric: "ok", Op: "eq", Value: 1},
+				},
+			},
+			Steps: []schema.Step{
+				{Op: "fault", Kind: "failpoint", At: "fp_hang"},
+				{Op: "failpoint-hang"},
+			},
+		}
+		res := sandbox.Execute(context.Background(), c, sandbox.RunOptions{
+			Target:      target,
+			Mode:        "buggy",
+			StepTimeout: 150 * time.Millisecond,
+		})
+		v := oracle.Evaluate(c, res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+		if v.Status != schema.StatusError || v.ExitCode != schema.ExitError {
+			t.Fatalf("unexpected timeout after failpoint must be error/2, got %s/%d: %s", v.Status, v.ExitCode, v.Summary)
+		}
+	})
+
+	// Later 1 regression: parent context cancellation must NOT be attributed to controlled timeout.
+	t.Run("parent_cancel_is_error_not_controlled_timeout", func(t *testing.T) {
+		parentCtx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		defer cancel()
+		c := &schema.Cassette{
+			Schema: 1,
+			Oracle: &schema.OracleSpec{
+				Invariant:             oracle.InvariantCustomAssertions,
+				RequireFaultTriggered: true,
+				Assertions:            []schema.Assertion{{Name: "ok", Metric: "ok", Op: "eq", Value: 1}},
+			},
+			Steps: []schema.Step{
+				{Op: "fault", Kind: "timeout", At: "slow_fp", TimeoutMS: 5000},
+				{Op: "hang"},
+			},
+		}
+		res := sandbox.Execute(parentCtx, c, sandbox.RunOptions{
+			Target:      target,
+			Mode:        "buggy",
+			StepTimeout: 10 * time.Second,
+		})
+		v := oracle.Evaluate(c, res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+		if v.Status != schema.StatusError || v.ExitCode != schema.ExitError {
+			t.Fatalf("parent ctx cancellation must be error/2, got %s/%d: %s", v.Status, v.ExitCode, v.Summary)
+		}
+	})
+
+	// Later 2 regression: partial_write overwriting prior armed fault records superseded event.
+	t.Run("superseded_armed_fault_recorded_on_partial_write", func(t *testing.T) {
+		c := &schema.Cassette{
+			Schema: 1,
+			Oracle: &schema.OracleSpec{
+				Invariant:  oracle.InvariantCustomAssertions,
+				Assertions: []schema.Assertion{{Name: "ok", Metric: "ok", Op: "eq", Value: 1}},
+			},
+			Steps: []schema.Step{
+				{Op: "fault", Kind: "sigkill", At: "never_used"},
+				{Op: "fault", Kind: "partial_write", At: "also_unused", Bytes: 8},
+				{Op: "record", Key: "done"},
+			},
+		}
+		res := sandbox.Execute(context.Background(), c, sandbox.RunOptions{
+			Target:      target,
+			Mode:        "buggy",
+			StepTimeout: 5 * time.Second,
+		})
+		if res.HarnessErr != nil {
+			t.Fatalf("unexpected harness err: %v", res.HarnessErr)
+		}
+		foundSuperseded := false
+		for _, ev := range res.FaultsApplied {
+			if ev.Kind == "sigkill" && !ev.Triggered && strings.Contains(ev.Detail, "superseded") {
+				foundSuperseded = true
+			}
+		}
+		if !foundSuperseded {
+			t.Fatalf("expected superseded sigkill fault event, got %+v", res.FaultsApplied)
 		}
 	})
 }

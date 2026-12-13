@@ -110,4 +110,49 @@ func TestEvaluateStrictVerdictClassification(t *testing.T) {
 			t.Fatalf("expected 2 custom assertion violations, got %s (%d)", v.Status, len(v.Violations))
 		}
 	})
+
+	t.Run("custom_assertions_empty_is_inconclusive", func(t *testing.T) {
+		cc := &schema.Cassette{
+			Schema: 1,
+			Oracle: &schema.OracleSpec{
+				Invariant: InvariantCustomAssertions,
+			},
+			Steps: []schema.Step{{Op: "run"}},
+		}
+		obs := &schema.Observation{
+			Schema:    1,
+			Kind:      "deeprel-observation",
+			Invariant: InvariantCustomAssertions,
+			Exercised: true,
+			Metrics:   map[string]float64{"ok": 1},
+		}
+		v := Evaluate(cc, obs, nil, nil, "", 3)
+		if v.Status != schema.StatusInconclusive || v.ExitCode != schema.ExitInconclusive {
+			t.Fatalf("expected inconclusive/3 for custom_assertions with 0 assertions, got %s/%d", v.Status, v.ExitCode)
+		}
+	})
+
+	t.Run("unknown_assertion_op_fails_closed_even_when_metric_missing", func(t *testing.T) {
+		cc := &schema.Cassette{
+			Schema: 1,
+			Oracle: &schema.OracleSpec{
+				Invariant: InvariantCustomAssertions,
+				Assertions: []schema.Assertion{
+					{Name: "bad_op", Metric: "nonexistent_metric", Op: "not_a_real_op", Value: 0},
+				},
+			},
+			Steps: []schema.Step{{Op: "run"}},
+		}
+		obs := &schema.Observation{
+			Schema:    1,
+			Kind:      "deeprel-observation",
+			Invariant: InvariantCustomAssertions,
+			Exercised: true,
+			Metrics:   map[string]float64{},
+		}
+		v := Evaluate(cc, obs, nil, nil, "", 3)
+		if v.Status != schema.StatusError || v.ExitCode != schema.ExitError {
+			t.Fatalf("expected error/2 for unknown assertion op with missing metric, got %s/%d: %s", v.Status, v.ExitCode, v.Summary)
+		}
+	})
 }

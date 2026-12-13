@@ -464,3 +464,146 @@ func TestOutputWriteErrorsReturnExit2(t *testing.T) {
 		})
 	}
 }
+
+func TestReviewRegressionControlsCLI(t *testing.T) {
+	bin := buildDeeprelBinary(t)
+	root := repoRoot(t)
+	work := t.TempDir()
+	outboxDir := filepath.Join(root, "fixtures", "outbox-crash")
+
+	validCasPath := filepath.Join(work, "valid.json")
+	rawValid, _ := schema.MarshalCassette(&schema.Cassette{
+		Schema: 1,
+		Oracle: &schema.OracleSpec{Invariant: "at_most_once_delivery"},
+		Steps: []schema.Step{
+			{Op: "enqueue", Key: "m1", Value: "v1"},
+			{Op: "fault", Kind: "sigkill", At: "after_deliver_before_commit"},
+			{Op: "deliver"},
+			{Op: "restart"},
+			{Op: "deliver"},
+		},
+	})
+	if err := os.WriteFile(validCasPath, rawValid, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Blocker 5(b): extra positional args MUST fail closed with exit 2 across ALL 6 subcommands.
+	refutedPath := filepath.Join(work, "refuted.json")
+	confirmedPath := filepath.Join(work, "confirmed.json")
+	if err := os.WriteFile(refutedPath, []byte(`{"schema":1,"kind":"reliability-verdict","status":"refuted","exit_code":0,"summary":"ok"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(confirmedPath, []byte(`{"schema":1,"kind":"reliability-verdict","status":"confirmed","exit_code":1,"summary":"fail"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	extraArgCases := [][]string{
+		{"scan", outboxDir, "--provider", "mock"},
+		{"verify", "--cassette", validCasPath, "--target", outboxDir, "extra-arg"},
+		{"shrink", "--cassette", validCasPath, "--target", outboxDir, "extra-arg"},
+		{"replay", "--cassette", validCasPath, "--target", outboxDir, "extra-arg"},
+		{"fix", "--target", outboxDir, "--cassette", validCasPath, "extra-arg"},
+		{"report", "--verdict", refutedPath, confirmedPath},
+	}
+	for _, args := range extraArgCases {
+		t.Run("extra_positional_"+args[0], func(t *testing.T) {
+			_, _, code := runBin(t, bin, args...)
+			if code != schema.ExitError {
+				t.Fatalf("expected exit 2 for extra positional args %v, got %d", args, code)
+			}
+		})
+	}
+
+	// Blocker 5(a): wrong-case keys and unknown fields in --scan, --verdict, --fix MUST exit 2.
+	strictDocCases := []struct {
+		name string
+		flag string
+		body string
+		cmd  string
+	}{
+		{"report_verdict_wrong_case", "--verdict", `{"schema":1,"kind":"reliability-verdict","Status":"refuted","exit_code":0}`, "report"},
+		{"report_verdict_unknown_field", "--verdict", `{"schema":1,"kind":"reliability-verdict","status":"refuted","extra":1}`, "report"},
+		{"report_scan_unknown_field", "--scan", `{"schema":1,"kind":"reliability-scan","extra":1,"candidates":[]}`, "report"},
+		{"report_fix_wrong_case", "--fix", `{"schema":1,"kind":"reliability-fix-report","Succeeded":true}`, "report"},
+		{"verify_scan_unknown_field", "--scan", `{"schema":1,"kind":"reliability-scan","extra":1,"candidates":[]}`, "verify"},
+	}
+	for _, tc := range strictDocCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(work, tc.name+".json")
+			if err := os.WriteFile(p, []byte(tc.body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			args := []string{tc.cmd, tc.flag, p}
+			if tc.cmd == "verify" {
+				args = append(args, "--target", outboxDir)
+			}
+			_, _, code := runBin(t, bin, args...)
+			if code != schema.ExitError {
+				t.Fatalf("%s expected exit 2, got %d", tc.name, code)
+			}
+		})
+	}
+
+	// Blocker 6: compact cassette with excessive duplicate step.count MUST fail closed with exit 2.
+	t.Run("excessive_duplicate_count_fails_closed", func(t *testing.T) {
+		p := filepath.Join(work, "dup-bomb.json")
+		if err := os.WriteFile(p, []byte(`{"schema":1,"steps":[{"op":"enqueue","key":"k1","value":"v"},{"op":"fault","kind":"duplicate","count":9999999}]}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, _, code := runBin(t, bin, "verify", "--cassette", p, "--target", outboxDir, "--json")
+		if code != schema.ExitError {
+			t.Fatalf("duplicate bomb expected exit 2, got %d", code)
+		}
+	})
+
+	// Blocker 7: lowercase --test-name foo emits valid func TestFoo(t *testing.T) and passes go test on fixed.
+	t.Run("lowercase_test_name_runs_go_test", func(t *testing.T) {
+		modDir := filepath.Join(work, "lowercase-test-mod")
+		if err := os.MkdirAll(modDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/lowername\n\ngo 1.24\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		testPath := filepath.Join(modDir, "foo_test.go")
+		_, stderr, code := runBin(t, bin, "replay", "--cassette", validCasPath, "--target", outboxDir, "--mode", "fixed",
+			"--emit-test", testPath, "--test-pkg", "lower_test", "--test-name", "foo", "--json")
+		if code != schema.ExitPass {
+			t.Fatalf("replay --emit-test --test-name foo expected exit 0, got %d (stderr=%s)", code, stderr)
+		}
+		cmd := exec.Command("go", "test", "-count=1", "-v", "./...")
+		cmd.Dir = modDir
+		cmd.Env = append(os.Environ(), "GOPROXY=off", "GOSUMDB=off", "DEEPREL_BIN="+bin, "DEEPREL_TARGET="+outboxDir, "DEEPREL_MODE=fixed")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("emitted test for --test-name foo failed go test: %v\n%s", err, string(out))
+		}
+	})
+
+	// Blocker 4 via CLI: failing CLI fixer returns exit 2; inconclusive cassette returns exit 3.
+	t.Run("fix_cli_exit_codes", func(t *testing.T) {
+		badFixer := filepath.Join(work, "bad-fixer.sh")
+		if err := os.WriteFile(badFixer, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_, _, code := runBin(t, bin, "fix", "--target", outboxDir, "--cassette", validCasPath,
+			"--provider", "cli", "--cli-cmd", badFixer, "--max-iters", "1", "--dry-run", "--json")
+		if code != schema.ExitError {
+			t.Fatalf("failing CLI fixer expected exit 2, got %d", code)
+		}
+
+		noopCasPath := filepath.Join(work, "noop.json")
+		rawNoop, _ := schema.MarshalCassette(&schema.Cassette{
+			Schema: 1,
+			Oracle: &schema.OracleSpec{Invariant: "at_most_once_delivery"},
+			Steps:  []schema.Step{{Op: "noop"}},
+		})
+		if err := os.WriteFile(noopCasPath, rawNoop, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, _, code = runBin(t, bin, "fix", "--target", outboxDir, "--cassette", noopCasPath,
+			"--provider", "mock", "--max-iters", "1", "--dry-run", "--json")
+		if code != schema.ExitInconclusive {
+			t.Fatalf("inconclusive cassette in fix expected exit 3, got %d", code)
+		}
+	})
+}

@@ -3,7 +3,9 @@ package shrink_test
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -181,5 +183,57 @@ func TestShrinkAllThreeFixturesToMinimalReproducer(t *testing.T) {
 				t.Fatal("empty generated regression test")
 			}
 		})
+	}
+}
+
+func TestGenerateGoRegressionTestCapitalizesTestName(t *testing.T) {
+	c := &schema.Cassette{
+		Schema:  1,
+		Fixture: "outbox-crash",
+		Steps:   []schema.Step{{Op: "deliver"}},
+	}
+
+	cases := []struct {
+		input string
+		want  string
+	}{
+		{"foo", "func TestFoo(t *testing.T)"},
+		{"Testfoo", "func TestFoo(t *testing.T)"},
+		{"TestMyBug", "func TestMyBug(t *testing.T)"},
+		{"Test", "func TestDeeprelRegression(t *testing.T)"},
+		{"my-bug", "func TestMybug(t *testing.T)"},
+		{"123", "func Test_123(t *testing.T)"},
+	}
+
+	modDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module example.com/testnamecheck\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for i, tc := range cases {
+		code, err := shrink.GenerateGoRegressionTest(c, shrink.TestGenOptions{
+			PackageName: "repro_test",
+			TestName:    tc.input,
+		})
+		if err != nil {
+			t.Fatalf("case %q: GenerateGoRegressionTest: %v", tc.input, err)
+		}
+		if !strings.Contains(string(code), tc.want) {
+			t.Fatalf("case %q: expected %q in generated test:\n%s", tc.input, tc.want, string(code))
+		}
+		// Ensure every emitted test actually compiles cleanly under `go test -c` (no invalid Testfoo error).
+		subDir := filepath.Join(modDir, "case_"+string(rune('a'+i)))
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(subDir, "repro_test.go"), code, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("go", "test", "-c", "-o", filepath.Join(subDir, "repro.test"), ".")
+		cmd.Dir = subDir
+		cmd.Env = append(os.Environ(), "GOPROXY=off", "GOSUMDB=off")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("case %q failed go test -c: %v\n%s", tc.input, err, string(out))
+		}
 	}
 }

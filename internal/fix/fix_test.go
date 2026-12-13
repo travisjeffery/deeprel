@@ -328,3 +328,160 @@ printf '%s' '{"summary":"cli monotonic fence fix","edits":[{"path":"main.go","ol
 		t.Fatalf("expected CLIFixer to succeed, got %+v", cliRep)
 	}
 }
+
+func TestFixPreservesTrueExitCodesAndSafetyGuards(t *testing.T) {
+	workDir := copyFixtureWorkspace(t, "outbox-crash")
+
+	// 1. Failing provider on every iteration -> ExitCode MUST be 2 (ExitError), NOT 1.
+	badScript := filepath.Join(t.TempDir(), "broken-fixer.sh")
+	if err := os.WriteFile(badScript, []byte("#!/bin/sh\necho boom >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	errRep, err := fix.Run(context.Background(), fix.Options{
+		TargetDir: workDir,
+		Cassettes: []*schema.Cassette{outboxCassette()},
+		Provider:  &fix.CLIFixer{Command: []string{badScript}},
+		MaxIters:  2,
+		DryRun:    true,
+	})
+	if err != nil {
+		t.Fatalf("failing provider fix.Run: %v", err)
+	}
+	if errRep.Succeeded || errRep.ExitCode != schema.ExitError {
+		t.Fatalf("failing fixer provider must return exit 2, got %+v", errRep)
+	}
+
+	// 2. Pre-oracle erroring cassette (unknown op causes pre-oracle exit 1 -> StatusError) -> ExitCode MUST be 2!
+	crashCas := &schema.Cassette{
+		Schema:  1,
+		ID:      "cas-pre-oracle-err",
+		Fixture: "outbox-crash",
+		Target:  &schema.TargetSpec{Mode: "buggy"},
+		Oracle:  &schema.OracleSpec{Invariant: oracle.InvariantAtMostOnceDelivery},
+		Steps:   []schema.Step{{Op: "unknown-pre-oracle-crash"}},
+	}
+	crashRep, err := fix.Run(context.Background(), fix.Options{
+		TargetDir: workDir,
+		Cassettes: []*schema.Cassette{crashCas},
+		Provider:  &fix.MockFixer{},
+		MaxIters:  2,
+		DryRun:    true,
+	})
+	if err != nil {
+		t.Fatalf("crash cassette fix.Run: %v", err)
+	}
+	if crashRep.Succeeded || crashRep.ExitCode != schema.ExitError {
+		t.Fatalf("pre-oracle error cassette must return exit 2, got %+v", crashRep)
+	}
+
+	// 3. Inconclusive cassette (noop -> exercised=false) -> ExitCode MUST be 3 (ExitInconclusive)!
+	incCas := &schema.Cassette{
+		Schema:  1,
+		ID:      "cas-inconclusive",
+		Fixture: "outbox-crash",
+		Target:  &schema.TargetSpec{Mode: "buggy"},
+		Oracle:  &schema.OracleSpec{Invariant: oracle.InvariantAtMostOnceDelivery},
+		Steps:   []schema.Step{{Op: "noop"}},
+	}
+	incRep, err := fix.Run(context.Background(), fix.Options{
+		TargetDir: workDir,
+		Cassettes: []*schema.Cassette{incCas},
+		Provider:  &fix.MockFixer{},
+		MaxIters:  2,
+		DryRun:    true,
+	})
+	if err != nil {
+		t.Fatalf("inconclusive cassette fix.Run: %v", err)
+	}
+	if incRep.Succeeded || incRep.ExitCode != schema.ExitInconclusive {
+		t.Fatalf("inconclusive cassette must return exit 3, got %+v", incRep)
+	}
+
+	// 4. Baseline already refuted -> short-circuit exit 0 with Applied=false and 0 iterations!
+	fixedCas := outboxCassette()
+	fixedCas.Target = &schema.TargetSpec{Mode: "fixed"}
+	baseOKRep, err := fix.Run(context.Background(), fix.Options{
+		TargetDir: workDir,
+		Cassettes: []*schema.Cassette{fixedCas},
+		Provider:  &fix.CLIFixer{Command: []string{badScript}}, // would fail if invoked
+		MaxIters:  2,
+		DryRun:    false,
+	})
+	if err != nil {
+		t.Fatalf("baseline-passing fix.Run: %v", err)
+	}
+	if !baseOKRep.Succeeded || baseOKRep.Applied || baseOKRep.ExitCode != schema.ExitPass || len(baseOKRep.Iterations) != 0 {
+		t.Fatalf("expected baseline short-circuit (succeeded=true, applied=false, 0 iters), got %+v", baseOKRep)
+	}
+
+	// 5. Reject .git path edits and refuse dangling symlinks pointing outside workspace.
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "escaped.txt")
+	if err := os.Symlink(outsideFile, filepath.Join(workDir, "dangling.go")); err != nil {
+		t.Fatal(err)
+	}
+	guardRep, err := fix.Run(context.Background(), fix.Options{
+		TargetDir: workDir,
+		Cassettes: []*schema.Cassette{outboxCassette()},
+		Provider: &fix.MockFixer{
+			Scripted: []schema.Patch{
+				{
+					Summary: "attempt .git edit",
+					Edits:   []schema.FileEdit{{Path: ".git/config", FullContent: "bad"}},
+				},
+				{
+					Summary: "attempt dangling symlink escape",
+					Edits:   []schema.FileEdit{{Path: "dangling.go", FullContent: "escaped"}},
+				},
+			},
+		},
+		MaxIters: 2,
+		DryRun:   true,
+	})
+	if err != nil {
+		t.Fatalf("guard fix.Run: %v", err)
+	}
+	if guardRep.Succeeded || len(guardRep.Iterations) != 2 ||
+		!strings.Contains(guardRep.Iterations[0].Reason, ".git") ||
+		!strings.Contains(guardRep.Iterations[1].Reason, "escapes") {
+		t.Fatalf("expected .git and dangling symlink edits rejected, got %+v", guardRep)
+	}
+	if _, err := os.Stat(outsideFile); !os.IsNotExist(err) {
+		t.Fatalf("dangling symlink allowed write outside workspace: %s", outsideFile)
+	}
+
+	// 6. Verify syncPatchedFiles copies ONLY patched files and NEVER syncs test-created scratch files.
+	scratchWork := copyFixtureWorkspace(t, "outbox-crash")
+	scratchTest := `package main
+
+import (
+	"os"
+	"testing"
+)
+
+func TestCreatesScratchFile(t *testing.T) {
+	if err := os.WriteFile("test_scratch_artifact.tmp", []byte("temp"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(scratchWork, "scratch_test.go"), []byte(scratchTest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	syncRep, err := fix.Run(context.Background(), fix.Options{
+		TargetDir: scratchWork,
+		Cassettes: []*schema.Cassette{outboxCassette()},
+		Provider:  &fix.MockFixer{},
+		MaxIters:  1,
+		DryRun:    false,
+	})
+	if err != nil {
+		t.Fatalf("syncPatchedFiles fix.Run: %v", err)
+	}
+	if !syncRep.Succeeded || !syncRep.Applied {
+		t.Fatalf("expected mock fix to succeed and apply, got %+v", syncRep)
+	}
+	if _, err := os.Stat(filepath.Join(scratchWork, "test_scratch_artifact.tmp")); !os.IsNotExist(err) {
+		t.Fatal("test-created scratch file leaked back into target workspace")
+	}
+}
