@@ -1,0 +1,249 @@
+package schema
+
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+func TestCassetteAndSchema1RoundTrip(t *testing.T) {
+	orig := &Cassette{
+		Schema:      1,
+		ID:          "cas-001",
+		Seed:        42,
+		CandidateID: "cand-abcdef012345",
+		Fixture:     "outbox-crash",
+		Target: &TargetSpec{
+			Path: "fixtures/outbox-crash",
+			Mode: "buggy",
+		},
+		Oracle: &OracleSpec{
+			Invariant:             "at_most_once_delivery",
+			RequireFaultTriggered: true,
+		},
+		Steps: []Step{
+			{Op: "enqueue", Key: "msg-1", Value: "order-100"},
+			{Op: "fault", Kind: "sigkill", At: "after_deliver_before_commit"},
+			{Op: "deliver"},
+			{Op: "restart"},
+			{Op: "deliver"},
+		},
+		Metadata: map[string]string{"class": string(ClassCrashAfterSideEffect)},
+	}
+
+	rawV1, err := MarshalCassette(orig)
+	if err != nil {
+		t.Fatalf("MarshalCassette: %v", err)
+	}
+	parsedV1, err := ParseCassette(rawV1)
+	if err != nil {
+		t.Fatalf("ParseCassette(v1): %v", err)
+	}
+	if parsedV1.ID != orig.ID || parsedV1.Seed != orig.Seed || len(parsedV1.Steps) != len(orig.Steps) {
+		t.Fatalf("parsed v1 mismatch: got %+v", parsedV1)
+	}
+
+	// Export to minimal fault-cassette Schema 1: strictly {"schema":1,"steps":[...]}.
+	rawS1, err := ExportSchema1(parsedV1)
+	if err != nil {
+		t.Fatalf("ExportSchema1: %v", err)
+	}
+	var top map[string]any
+	if err := json.Unmarshal(rawS1, &top); err != nil {
+		t.Fatalf("unmarshal Schema 1: %v", err)
+	}
+	if len(top) != 2 {
+		t.Fatalf("Schema 1 must contain strictly 2 top-level keys, got %d: %v", len(top), top)
+	}
+	if _, ok := top["schema"]; !ok {
+		t.Fatal("Schema 1 missing schema key")
+	}
+	if _, ok := top["steps"]; !ok {
+		t.Fatal("Schema 1 missing steps key")
+	}
+
+	// Parse back via both ParseSchema1 and ParseCassette.
+	fromS1Strict, err := ParseSchema1(rawS1)
+	if err != nil {
+		t.Fatalf("ParseSchema1: %v", err)
+	}
+	fromS1General, err := ParseCassette(rawS1)
+	if err != nil {
+		t.Fatalf("ParseCassette(Schema 1): %v", err)
+	}
+	if len(fromS1Strict.Steps) != len(orig.Steps) || len(fromS1General.Steps) != len(orig.Steps) {
+		t.Fatalf("step count mismatch after Schema 1 round-trip")
+	}
+	for i := range orig.Steps {
+		if fromS1Strict.Steps[i].Op != orig.Steps[i].Op ||
+			fromS1Strict.Steps[i].Kind != orig.Steps[i].Kind ||
+			fromS1Strict.Steps[i].At != orig.Steps[i].At ||
+			fromS1Strict.Steps[i].Key != orig.Steps[i].Key ||
+			fromS1Strict.Steps[i].Value != orig.Steps[i].Value {
+			t.Fatalf("step[%d] mismatch: got %+v want %+v", i, fromS1Strict.Steps[i], orig.Steps[i])
+		}
+	}
+
+	// Also verify compact string-step Schema 1 import -> ExportSchema1 -> ParseSchema1 round-trip.
+	compact := []byte(`{"schema":1,"steps":["enqueue:msg-1:order-100","fault:sigkill:after_deliver_before_commit","deliver","restart","deliver"]}`)
+	parsedCompact, err := ParseSchema1(compact)
+	if err != nil {
+		t.Fatalf("ParseSchema1(compact): %v", err)
+	}
+	if len(parsedCompact.Steps) != 5 || parsedCompact.Steps[1].Kind != "sigkill" || parsedCompact.Steps[1].At != "after_deliver_before_commit" {
+		t.Fatalf("unexpected compact parse result: %+v", parsedCompact.Steps)
+	}
+	reexported, err := ExportSchema1(parsedCompact)
+	if err != nil {
+		t.Fatalf("ExportSchema1(compact): %v", err)
+	}
+	if _, err := ParseSchema1(reexported); err != nil {
+		t.Fatalf("re-parse exported compact Schema 1: %v", err)
+	}
+}
+
+func TestFailClosedCassetteValidation(t *testing.T) {
+	tooManySteps := func() []byte {
+		var buf bytes.Buffer
+		buf.WriteString(`{"schema":1,"steps":[`)
+		for i := 0; i < MaxCassetteSteps+1; i++ {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			buf.WriteString(`{"op":"noop"}`)
+		}
+		buf.WriteString(`]}`)
+		return buf.Bytes()
+	}()
+
+	oversized := append([]byte(`{"schema":1,"steps":[{"op":"x","value":"`), bytes.Repeat([]byte("a"), MaxCassetteBytes)...)
+	oversized = append(oversized, []byte(`"}]}`)...)
+
+	cases := []struct {
+		name string
+		raw  []byte
+		want string
+	}{
+		{
+			name: "empty",
+			raw:  []byte(""),
+			want: "empty",
+		},
+		{
+			name: "invalid_utf8",
+			raw:  []byte{'{', '"', 's', 'c', 'h', 'e', 'm', 'a', '"', ':', '1', ',', '"', 's', 't', 'e', 'p', 's', '"', ':', '[', '"', 0xff, 0xfe, '"', ']', '}'},
+			want: "UTF-8",
+		},
+		{
+			name: "duplicate_top_key",
+			raw:  []byte(`{"schema":1,"schema":1,"steps":[{"op":"deliver"}]}`),
+			want: "duplicate JSON key",
+		},
+		{
+			name: "duplicate_nested_key",
+			raw:  []byte(`{"schema":1,"steps":[{"op":"deliver","op":"restart"}]}`),
+			want: "duplicate JSON key",
+		},
+		{
+			name: "wrong_case_key",
+			raw:  []byte(`{"Schema":1,"steps":[{"op":"deliver"}]}`),
+			want: "unknown field",
+		},
+		{
+			name: "unknown_top_field",
+			raw:  []byte(`{"schema":1,"steps":[{"op":"deliver"}],"extra":true}`),
+			want: "unknown field",
+		},
+		{
+			name: "unknown_schema_version",
+			raw:  []byte(`{"schema":2,"steps":[{"op":"deliver"}]}`),
+			want: "unsupported cassette schema",
+		},
+		{
+			name: "float_schema_version",
+			raw:  []byte(`{"schema":1.0,"steps":[{"op":"deliver"}]}`),
+			want: "exact integer",
+		},
+		{
+			name: "empty_steps",
+			raw:  []byte(`{"schema":1,"steps":[]}`),
+			want: "at least 1 step",
+		},
+		{
+			name: "too_many_steps",
+			raw:  tooManySteps,
+			want: "maximum step count",
+		},
+		{
+			name: "oversized_payload",
+			raw:  oversized,
+			want: "exceeds maximum size",
+		},
+		{
+			name: "trailing_garbage",
+			raw:  []byte(`{"schema":1,"steps":[{"op":"deliver"}]} {"extra":1}`),
+			want: "trailing",
+		},
+		{
+			name: "path_traversal_dotdot",
+			raw:  []byte(`{"schema":1,"steps":[{"op":"fault","kind":"truncate","path":"../etc/passwd","bytes":4}]}`),
+			want: "parent traversal",
+		},
+		{
+			name: "path_traversal_backslash",
+			raw:  []byte(`{"schema":1,"steps":[{"op":"fault","kind":"truncate","path":"a\\..\\..\\secret","bytes":4}]}`),
+			want: "parent traversal",
+		},
+		{
+			name: "path_absolute",
+			raw:  []byte(`{"schema":1,"steps":[{"op":"fault","kind":"truncate","path":"/etc/passwd","bytes":4}]}`),
+			want: "relative",
+		},
+		{
+			name: "target_path_traversal",
+			raw:  []byte(`{"schema":1,"target":{"path":"../../outside"},"steps":[{"op":"deliver"}]}`),
+			want: "parent traversal",
+		},
+		{
+			name: "deep_nesting",
+			raw:  []byte(strings.Repeat(`{"a":`, MaxJSONDepth+2) + `1` + strings.Repeat(`}`, MaxJSONDepth+2)),
+			want: "nesting depth",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseCassette(tc.raw)
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.want)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected error containing %q, got %q", tc.want, err.Error())
+			}
+		})
+	}
+}
+
+func TestParseObservationStrict(t *testing.T) {
+	valid := []byte(`{"schema":1,"kind":"deeprel-observation","fixture":"outbox-crash","invariant":"at_most_once_delivery","exercised":true,"metrics":{"duplicate_deliveries":1},"facts":{"state_corrupted":false}}`)
+	obs, err := ParseObservation(valid)
+	if err != nil {
+		t.Fatalf("ParseObservation valid: %v", err)
+	}
+	if !obs.Exercised || obs.Metrics["duplicate_deliveries"] != 1 {
+		t.Fatalf("unexpected observation: %+v", obs)
+	}
+
+	invalid := [][]byte{
+		[]byte(`{"schema":1,"kind":"wrong","exercised":true}`),
+		[]byte(`{"schema":1,"kind":"deeprel-observation"}`), // missing exercised
+		[]byte(`{"schema":1,"kind":"deeprel-observation","exercised":true,"exercised":false}`),
+		[]byte(`not json`),
+	}
+	for i, raw := range invalid {
+		if _, err := ParseObservation(raw); err == nil {
+			t.Fatalf("case %d: expected error for malformed observation %q", i, string(raw))
+		}
+	}
+}

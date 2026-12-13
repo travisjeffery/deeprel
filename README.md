@@ -1,0 +1,104 @@
+# deeprel
+
+`deeprel` is a standalone, zero-dependency Go harness for **agentic reliability discovery**, **deterministic sandboxed fault verification**, **automatic schedule shrinking**, **replayable cassettes**, and **opt-in bounded hardening**.
+
+Probabilistic analyzers may propose where a system might fail and propose patches to fix it, but **never render verdicts**. Every confirmation, refutation, shrink step, and patch keep/revert decision is proved by a pure deterministic binary oracle over real isolated subprocess execution.
+
+See [docs/architecture.md](docs/architecture.md) for the full design specification.
+
+## Architecture Overview
+
+1. **Stage 1 — Reliability Discovery (`deeprel scan`)**
+   Static Go AST/repository hazard scanner + pluggable `Scanner` interface (`mock`, OpenAI-compatible HTTP, or external CLI) targeting six failure classes (`crash-after-side-effect`, `non-idempotent-retry`, `lease-fence-regression`, `stale-restore-reopen`, `partial-write-io-timeout`, `state-machine-race`), clustered and deduplicated into **Reliability Candidate v1 JSON**.
+2. **Stage 2 — Deterministic Fault Verification, Shrinking & Replay (`deeprel verify | shrink | replay`)**
+   Isolated per-run temporary sandboxes with scrubbed environments, bounded timeouts, and real fault primitives (`SIGKILL` + restart via deterministic failpoint pipes, retry/duplicate/reorder schedules, partial writes, file truncation, broken pipes / `EPIPE`, read-only directories, and controlled timeouts). Evaluated by a strict deterministic binary oracle (**zero LLM-as-verdict**) into **Reliability Verdict v1 JSON** and delta-shrunk into minimal **Cassette v1 JSON** (bidirectionally interoperable with `fault-cassette` Schema 1: `{"schema":1,"steps":[...]}`) plus generated Go regression tests (`--emit-test`).
+3. **Stage 3 — Opt-In Hardening Loop (`deeprel fix`)**
+   Bounded iterative repair (`--max-iters`, `--dry-run`) running on an isolated workspace copy with per-iteration snapshots. A pluggable `Fixer` proposes patches; the target test suite plus every confirmed cassette act as the sole deterministic keep/revert gate.
+
+## Requirements
+
+- Go 1.24+ (standard library only — zero external dependencies, 100% offline buildable)
+- Linux / POSIX subprocess environment
+
+## Quickstart
+
+Build the CLI and run the full offline race-enabled test suite:
+
+```bash
+go build -o deeprel ./cmd/deeprel
+go test -race -count=1 ./...
+```
+
+Run an end-to-end offline workflow against the bundled `fixtures/outbox-crash` target:
+
+```bash
+# 1. Stage 1: discover reliability candidates
+./deeprel scan --target fixtures/outbox-crash --provider mock --out /tmp/scan.json --json
+
+# 2. Stage 2: verify a discovered candidate against buggy (exit 1: confirmed) vs fixed (exit 0: refuted)
+./deeprel verify --scan /tmp/scan.json --target fixtures/outbox-crash --mode buggy --out /tmp/verdict-buggy.json --json
+./deeprel verify --scan /tmp/scan.json --target fixtures/outbox-crash --mode fixed --json
+
+# 3. Stage 2: shrink a failing cassette, export fault-cassette Schema 1, and emit a Go regression test
+cat <<'EOF' > /tmp/outbox-bloated.json
+{
+  "schema": 1,
+  "id": "outbox-demo",
+  "fixture": "outbox-crash",
+  "oracle": { "invariant": "at_most_once_delivery", "require_fault_triggered": true },
+  "steps": [
+    { "op": "noop" },
+    { "op": "enqueue", "key": "msg-1", "value": "order-100" },
+    { "op": "fault", "kind": "sigkill", "at": "after_deliver_before_commit" },
+    { "op": "deliver" },
+    { "op": "noop" },
+    { "op": "restart" },
+    { "op": "deliver" }
+  ]
+}
+EOF
+
+./deeprel shrink --cassette /tmp/outbox-bloated.json --target fixtures/outbox-crash --mode buggy \
+  --out /tmp/outbox-shrunk.json --export-schema1 /tmp/outbox-schema1.json --json
+
+./deeprel replay --cassette /tmp/outbox-shrunk.json --target fixtures/outbox-crash --mode buggy \
+  --emit-test /tmp/outbox_regression_test.go --json
+
+# 4. Stage 3: opt-in hardening dry-run (leaves workspace untouched)
+./deeprel fix --target fixtures/outbox-crash --cassette /tmp/outbox-shrunk.json \
+  --provider mock --max-iters 3 --dry-run --out /tmp/fix.json --json
+
+# 5. Aggregate report across stages
+./deeprel report --scan /tmp/scan.json --verdict /tmp/verdict-buggy.json --fix /tmp/fix.json --json
+```
+
+## CLI Contract & Exit Codes
+
+| Exit Code | Meaning |
+|---|---|
+| `0` | Pass / refuted / clean |
+| `1` | Confirmed reliability failure (deterministic oracle proved an invariant violation) |
+| `2` | Usage error, malformed/unsafe input, sandbox error, pre-oracle crash/panic/traceback, malformed observation, or stdout/file I/O error |
+| `3` | Inconclusive (clean run with well-formed observation, but invariant/fault not exercised or insufficient evidence) |
+
+A pre-oracle crash, panic, stderr traceback, or malformed observation **never** counts as `confirmed` (exit `1`); it always fails closed as exit `2`.
+
+## Bundled Fixtures
+
+Each fixture is a real executable Go subprocess operating on real durable files in `DEEPREL_STATE_DIR` with `--mode buggy` and `--mode fixed` implementations:
+
+- `fixtures/outbox-crash`: crash (`SIGKILL`) between external delivery and durable local commit; fixed with staged intent + receiver-side `effect_id` receipt reconciliation.
+- `fixtures/retry-store`: non-idempotent duplicate retries and torn in-place state writes on crash; fixed with an idempotency key ledger and atomic temp-file + `fsync` + `rename` persistence.
+- `fixtures/restore-fence`: stale snapshot restore regressing active generation and reopening old leases; fixed with a durable monotonic generation/epoch witness fence.
+
+## Cassette v1 & `fault-cassette` Schema 1 Interoperability
+
+Cassette v1 JSON is a strict superset of `fault-cassette` Schema 1 (`{"schema":1,"steps":[...]}`):
+
+- Minimal Schema 1 files (`{"schema":1,"steps":[...]}` with structured step objects or compact string tokens) replay directly in `deeprel verify`, `deeprel shrink`, and `deeprel replay`.
+- `--export-schema1` exports any Cassette v1 into minimal `{"schema":1,"steps":[...]}` JSON.
+- Input parsing fails closed on invalid UTF-8, duplicate case-sensitive JSON keys, wrong-case or unknown fields, unknown schema versions, oversized payloads (`> 1 MiB`), excessive step counts (`> 1024`), deep nesting (`> 16`), and path traversal (`..`, absolute sandbox-relative paths, or symlink escapes).
+
+## License
+
+MIT — see [LICENSE](LICENSE).
