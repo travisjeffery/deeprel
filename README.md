@@ -10,8 +10,8 @@ See [docs/architecture.md](docs/architecture.md) for the full design specificati
 
 1. **Stage 1 — Reliability Discovery (`deeprel scan`)**
    Polyglot static repository hazard scanner (`.go` AST, `.js`/`.mjs`/`.ts`, systemd `.service`/`.timer`/`.socket`, and `.toml`/`.yaml`/`.yml`/`.json`/`.conf`/`.ini` config files, with repeatable `--include` filtering) + pluggable `Scanner` interface (`mock`, OpenAI-compatible HTTP, or external CLI via `--scanner-cmd`) targeting six failure classes (`crash-after-side-effect`, `non-idempotent-retry`, `lease-fence-regression`, `stale-restore-reopen`, `partial-write-io-timeout`, `state-machine-race`), clustered and deduplicated into **Reliability Candidate v1 JSON**.
-2. **Stage 2 — Deterministic Fault Verification, Shrinking & Replay (`deeprel verify | shrink | replay`)**
-   Isolated per-run temporary sandboxes with scrubbed environments, bounded timeouts, and real fault primitives (`SIGKILL` + restart via deterministic failpoint pipes, retry/duplicate/reorder schedules, partial writes, file truncation, broken pipes / `EPIPE`, read-only directories, and controlled timeouts). Evaluated by a strict deterministic binary oracle (**zero LLM-as-verdict**) into **Reliability Verdict v1 JSON** and delta-shrunk into minimal **Cassette v1 JSON** (bidirectionally interoperable with `fault-cassette` Schema 1: `{"schema":1,"steps":[...]}`) plus generated Go regression tests (`--emit-test`).
+2. **Stage 2 — Low-Friction Target Onboarding, Deterministic Fault Verification, Shrinking & Replay (`deeprel init-target | verify | shrink | replay`)**
+   Inspects repositories offline with `deeprel init-target` to scaffold declarative Target Manifests (`deeprel-target.json`) and starter cassettes for arbitrary `cli`, `http`, or `go-test` targets (in addition to direct Stage 2 Go/binary targets). Runs isolated per-run temporary sandboxes with scrubbed environments, bounded timeouts, process-group reaping, and real fault primitives (`SIGKILL` + restart, retry/duplicate/reorder schedules, partial writes/torn appends, file truncation, broken pipes / `EPIPE`, stale Unix sockets and lockfiles, read-only directories, and controlled timeouts). Evaluated by a strict deterministic binary oracle (**zero LLM-as-verdict**) into **Reliability Verdict v1 JSON** and delta-shrunk into minimal **Cassette v1 JSON** (bidirectionally interoperable with `fault-cassette` Schema 1: `{"schema":1,"steps":[...]}`) plus generated Go regression tests (`--emit-test`). See [docs/onboarding.md](docs/onboarding.md).
 3. **Stage 3 — Opt-In Hardening Loop (`deeprel fix`)**
    Bounded iterative repair (`--max-iters`, `--dry-run`) running on an isolated workspace copy with per-iteration snapshots. A pluggable `Fixer` proposes patches; the target test suite plus every confirmed cassette act as the sole deterministic keep/revert gate.
 
@@ -71,6 +71,24 @@ EOF
 # 5. Aggregate report across stages
 ./deeprel report --scan /tmp/scan.json --verdict /tmp/verdict-buggy.json --fix /tmp/fix.json --json
 ```
+
+### Onboarding a New Repository (Generic CLI / HTTP / Go-Test Targets)
+
+Scaffold a declarative `deeprel-target.json` manifest and starter fault cassettes in one command:
+
+```bash
+# Inspect repo offline and scaffold .deeprel/deeprel-target.json + starter cassettes
+./deeprel init-target --repo /path/to/repo --kind auto --state-files events.jsonl:jsonl:id --json
+
+# Verify, shrink to 1-minimal Schema 1, and emit a Go regression test
+./deeprel verify --target /path/to/repo/.deeprel/deeprel-target.json \
+  --cassette /path/to/repo/.deeprel/cassettes/duplicate-retry.json --json
+./deeprel shrink --target /path/to/repo/.deeprel/deeprel-target.json \
+  --cassette /path/to/repo/.deeprel/cassettes/partial-write.json \
+  --out /tmp/shrunk.json --export-schema1 /tmp/shrunk.schema1.json --json
+```
+
+See [docs/onboarding.md](docs/onboarding.md) for `cli`, `http` (loopback TCP and Unix sockets), and `go-test` adapter options.
 
 ## CLI Contract & Exit Codes
 

@@ -353,9 +353,12 @@ func ParseStepToken(token string) (Step, error) {
 				}
 				st.Bytes = n
 			}
-		case "readonly_dir":
+		case "readonly_dir", "writable_dir", "stale_socket", "stale_lock":
 			if len(parts) >= 3 {
 				st.Path = parts[2]
+			}
+			if st.Kind == "stale_lock" && len(parts) >= 4 {
+				st.Value = strings.Join(parts[3:], ":")
 			}
 		case "timeout":
 			if len(parts) >= 3 {

@@ -13,6 +13,7 @@ const (
 	InvariantAtMostOnceDelivery       = "at_most_once_delivery"
 	InvariantIdempotentApplyAndState  = "idempotent_apply_and_durable_state"
 	InvariantMonotonicGenerationFence = "monotonic_generation_fence"
+	InvariantTargetContract           = "target_contract"
 	InvariantCustomAssertions         = "custom_assertions"
 )
 
@@ -91,6 +92,8 @@ func Evaluate(c *schema.Cassette, obs *schema.Observation, faults []schema.Fault
 		violations, missingEvidence = evalIdempotentApplyAndState(obs)
 	case InvariantMonotonicGenerationFence:
 		violations, missingEvidence = evalMonotonicGenerationFence(obs)
+	case InvariantTargetContract:
+		violations, missingEvidence = evalTargetContract(obs)
 	case "", InvariantCustomAssertions:
 		// Evaluated via explicit custom assertions below.
 	default:
@@ -283,6 +286,122 @@ func evalMonotonicGenerationFence(obs *schema.Observation) ([]schema.Violation, 
 			Expected:  "0",
 			Actual:    fmt.Sprintf("%.0f", staleAccepted),
 			Message:   fmt.Sprintf("accepted %.0f stale-generation write(s) after restore/fence regression", staleAccepted),
+		})
+	}
+	return violations, false
+}
+
+func evalTargetContract(obs *schema.Observation) ([]schema.Violation, bool) {
+	var violations []schema.Violation
+
+	corrupted, hasCorrupt := boolFact(obs, "state_corrupted")
+	corruptedCount, hasCorruptCount := metricVal(obs, "corrupted_state_files")
+	missingReq, hasMissingReq := metricVal(obs, "missing_required_state_files")
+	dupApplies, hasDup := metricVal(obs, "duplicate_applies")
+	actualTotal, hasActual := metricVal(obs, "actual_total")
+	expectedTotal, hasExpected := metricVal(obs, "expected_unique_total")
+	recoveryFailed, hasRecoveryFailed := boolFact(obs, "recovery_failed")
+	postFaultFails, hasPostFaultFails := metricVal(obs, "post_fault_failures")
+	http5xx, hasHTTP5xx := metricVal(obs, "http_5xx_count")
+	httpMismatch, hasHTTPMismatch := metricVal(obs, "http_status_mismatches")
+	testsFailed, hasTestsFailed := metricVal(obs, "tests_failed")
+	leakedProcs, hasLeaked := metricVal(obs, "leaked_processes")
+
+	if !hasCorrupt && !hasCorruptCount && !hasMissingReq && !hasDup &&
+		!(hasActual && hasExpected) && !hasRecoveryFailed && !hasPostFaultFails &&
+		!hasHTTP5xx && !hasHTTPMismatch && !hasTestsFailed && !hasLeaked {
+		return nil, true
+	}
+
+	if (hasCorrupt && corrupted) || (hasCorruptCount && corruptedCount > 0) {
+		reason, _ := obs.Facts["corrupt_reason"].(string)
+		msg := "durable state corrupted after fault injection"
+		if reason != "" {
+			msg = fmt.Sprintf("durable state corrupted after fault injection (%s)", reason)
+		}
+		violations = append(violations, schema.Violation{
+			Invariant: InvariantTargetContract,
+			Rule:      "state_corrupted == false",
+			Expected:  "false",
+			Actual:    "true",
+			Message:   msg,
+		})
+	}
+	if hasMissingReq && missingReq > 0 {
+		violations = append(violations, schema.Violation{
+			Invariant: InvariantTargetContract,
+			Rule:      "missing_required_state_files == 0",
+			Expected:  "0",
+			Actual:    fmt.Sprintf("%.0f", missingReq),
+			Message:   fmt.Sprintf("%.0f required durable state file(s) missing after run", missingReq),
+		})
+	}
+	if hasDup && dupApplies > 0 {
+		violations = append(violations, schema.Violation{
+			Invariant: InvariantTargetContract,
+			Rule:      "duplicate_applies == 0",
+			Expected:  "0",
+			Actual:    fmt.Sprintf("%.0f", dupApplies),
+			Message:   fmt.Sprintf("observed %.0f duplicate non-idempotent state record(s)", dupApplies),
+		})
+	}
+	if hasActual && hasExpected && math.Abs(actualTotal-expectedTotal) > 1e-9 {
+		violations = append(violations, schema.Violation{
+			Invariant: InvariantTargetContract,
+			Rule:      "actual_total == expected_unique_total",
+			Expected:  fmt.Sprintf("%.6g", expectedTotal),
+			Actual:    fmt.Sprintf("%.6g", actualTotal),
+			Message:   fmt.Sprintf("observed total %.6g diverges from expected unique total %.6g", actualTotal, expectedTotal),
+		})
+	}
+	if (hasRecoveryFailed && recoveryFailed) || (hasPostFaultFails && postFaultFails > 0) {
+		reason, _ := obs.Facts["recovery_reason"].(string)
+		msg := "target failed to recover cleanly after fault injection"
+		if reason != "" {
+			msg = fmt.Sprintf("target failed to recover cleanly after fault injection (%s)", reason)
+		}
+		violations = append(violations, schema.Violation{
+			Invariant: InvariantTargetContract,
+			Rule:      "recovery_failed == false",
+			Expected:  "false",
+			Actual:    "true",
+			Message:   msg,
+		})
+	}
+	if hasHTTP5xx && http5xx > 0 {
+		violations = append(violations, schema.Violation{
+			Invariant: InvariantTargetContract,
+			Rule:      "http_5xx_count == 0",
+			Expected:  "0",
+			Actual:    fmt.Sprintf("%.0f", http5xx),
+			Message:   fmt.Sprintf("observed %.0f HTTP 5xx server error response(s)", http5xx),
+		})
+	}
+	if hasHTTPMismatch && httpMismatch > 0 {
+		violations = append(violations, schema.Violation{
+			Invariant: InvariantTargetContract,
+			Rule:      "http_status_mismatches == 0",
+			Expected:  "0",
+			Actual:    fmt.Sprintf("%.0f", httpMismatch),
+			Message:   fmt.Sprintf("observed %.0f unexpected HTTP response status code(s)", httpMismatch),
+		})
+	}
+	if hasTestsFailed && testsFailed > 0 {
+		violations = append(violations, schema.Violation{
+			Invariant: InvariantTargetContract,
+			Rule:      "tests_failed == 0",
+			Expected:  "0",
+			Actual:    fmt.Sprintf("%.0f", testsFailed),
+			Message:   fmt.Sprintf("%.0f Go target test(s) failed under fault injection", testsFailed),
+		})
+	}
+	if hasLeaked && leakedProcs > 0 {
+		violations = append(violations, schema.Violation{
+			Invariant: InvariantTargetContract,
+			Rule:      "leaked_processes == 0",
+			Expected:  "0",
+			Actual:    fmt.Sprintf("%.0f", leakedProcs),
+			Message:   fmt.Sprintf("detected %.0f leaked child process(es) after teardown", leakedProcs),
 		})
 	}
 	return violations, false
