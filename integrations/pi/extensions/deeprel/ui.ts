@@ -13,6 +13,7 @@ import type {
   PiKeybindingsManager,
   PiTheme,
   PiThemeColor,
+  PiToolRenderContext,
   PiToolRenderOptions,
   PiToolResult,
   PiTUI,
@@ -517,6 +518,7 @@ export function renderToolResultComponent(
   result: PiToolResult<Record<string, unknown>>,
   options: PiToolRenderOptions,
   theme: PiTheme,
+  context?: PiToolRenderContext,
 ): PiComponent {
   return createLinesComponent((width) => {
     if (options.isPartial) {
@@ -524,7 +526,8 @@ export function renderToolResultComponent(
     }
     const text = result.content[0]?.text ?? "";
     const firstLine = text.split("\n")[0] || `${toolName} complete`;
-    const color: PiThemeColor = result.isError ? "error" : "success";
+    const isErr = context?.isError ?? result.isError ?? false;
+    const color: PiThemeColor = isErr ? "error" : "success";
     if (!options.expanded) {
       return [truncateAnsi(theme.fg(color, firstLine), width)];
     }

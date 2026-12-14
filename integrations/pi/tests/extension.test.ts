@@ -19,7 +19,7 @@ import type {
 } from "../extensions/deeprel/types.ts";
 
 const mockTheme: PiTheme = {
-  fg: (_color, text) => `\x1b[36m${text}\x1b[0m`,
+  fg: (color, text) => `\x1b[${color === "error" ? "31" : "36"}m${text}\x1b[0m`,
   bold: (text) => `\x1b[1m${text}\x1b[0m`,
 };
 
@@ -212,9 +212,16 @@ describe("Pi extension wiring, UI rendering, commands, and hooks", () => {
       assert.equal(initResult.isError, undefined);
       assert.match(initResult.content[0].text, /Initialized deeprel campaign/);
 
-      // Tool call & result renderers stay within narrow widths
+      // Tool call & result renderers stay within narrow widths and respect context.isError
       const callComp = initTool.renderCall!({ name: "Harden demo service", max_iterations: 4 }, mockTheme);
       const resComp = initTool.renderResult!(initResult, { expanded: true, isPartial: false }, mockTheme);
+      const ctxErrComp = initTool.renderResult!(
+        { content: [{ type: "text", text: "Blocked error" }], details: {} },
+        { expanded: false, isPartial: false },
+        mockTheme,
+        { isError: true },
+      );
+      assert.match(ctxErrComp.render(80)[0], /\x1b\[31m/);
       const partialComp = initTool.renderResult!(initResult, { expanded: false, isPartial: true }, mockTheme);
       for (const width of [28, 60, 120]) {
         for (const l of callComp.render(width)) assert.ok(visibleWidth(l) <= width);
@@ -278,6 +285,13 @@ describe("Pi extension wiring, UI rendering, commands, and hooks", () => {
 
       // /deeprel reset archives ledger and clears UI widget/status
       await h.commands.get("deeprel")!.handler("reset", h.ctx);
+      assert.equal(h.statuses.get("deeprel"), undefined);
+      assert.equal(h.widgets.get("deeprel"), undefined);
+
+      // session_start and session_tree after reset must NOT resurrect archived campaign from session entries
+      for (const fn of h.handlers.get("session_tree") ?? []) {
+        await fn({}, h.ctx);
+      }
       assert.equal(h.statuses.get("deeprel"), undefined);
       assert.equal(h.widgets.get("deeprel"), undefined);
     } finally {

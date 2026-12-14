@@ -12,12 +12,16 @@
 
 import {
   appendFileSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   renameSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   runDeeprelFix,
@@ -41,6 +45,7 @@ import {
   DEFAULT_MAX_ITERATIONS,
   DEFAULT_STATE_DIR,
   DEFAULT_STEP_TIMEOUT_SECONDS,
+  isWithinDir,
   MAX_ALLOWED_ITERATIONS,
   MAX_ALLOWED_STEP_TIMEOUT_SECONDS,
   MAX_ALLOWED_STEPS,
@@ -48,6 +53,7 @@ import {
   matchProtectedTarget,
   pinFrozenFile,
   pinFrozenPatterns,
+  realpathIfPossible,
   resolveManifestIfPresent,
   resolveSafeWritePath,
   resolveWorkspacePath,
@@ -149,7 +155,11 @@ function collectProtectedPaths(state: CampaignState): string[] {
 }
 
 function hasUncommittedKeptIteration(state: CampaignState): boolean {
-  return state.iterations.some((it) => it.action === "kept" && !it.commit);
+  return state.iterations.some(
+    (it) =>
+      (it.action === "kept" && !it.commit) ||
+      (it.action === "fix_cli" && it.appliedUncommitted === true && !it.commit),
+  );
 }
 
 /**
@@ -198,7 +208,9 @@ export function applyLedgerEntry(state: CampaignState, entry: CampaignLedgerEntr
       addFrozenRecords(state, entry.frozenFiles);
       if (
         entry.finding.status === "confirmed" &&
-        (state.phase === "initialized" || state.phase === "scanned")
+        (state.phase === "initialized" ||
+          state.phase === "scanned" ||
+          state.phase === "completed")
       ) {
         state.phase = "verified";
       }
@@ -216,7 +228,12 @@ export function applyLedgerEntry(state: CampaignState, entry: CampaignLedgerEntr
       state.stepsUsed += 1;
       state.findings[entry.finding.id] = entry.finding;
       addFrozenRecords(state, entry.frozenFiles);
-      if (state.phase === "initialized" || state.phase === "scanned" || state.phase === "verified") {
+      if (
+        state.phase === "initialized" ||
+        state.phase === "scanned" ||
+        state.phase === "verified" ||
+        state.phase === "completed"
+      ) {
         state.phase = "shrunk";
       }
       if (
@@ -252,6 +269,9 @@ export function applyLedgerEntry(state: CampaignState, entry: CampaignLedgerEntr
         if (vp && !state.verdictPaths.includes(vp)) state.verdictPaths.push(vp);
       }
       addFrozenRecords(state, entry.frozenFiles);
+      if (entry.protectedUntracked && entry.protectedUntracked.length > 0) {
+        addProtectedUntracked(state, entry.protectedUntracked);
+      }
       for (const fid of entry.fixedFindingIds) {
         if (state.findings[fid]) {
           state.findings[fid] = {
@@ -280,6 +300,9 @@ export function applyLedgerEntry(state: CampaignState, entry: CampaignLedgerEntr
             updatedAt: entry.timestamp,
           };
         }
+      }
+      if (entry.record.commit && state.git) {
+        state.git = { ...state.git, headSha: entry.record.commit };
       }
       state.phase = entry.nextPhase;
       break;
@@ -659,13 +682,33 @@ export async function runCampaignInitTarget(
   const safeOut = resolveSafeWritePath(outRelInput, cwd);
   if (!safeOut.ok) return { ok: false, error: safeOut.error, state };
 
-  const repoInput = (params.repo || ".").trim() || ".";
-  const resolvedRepo = resolveWorkspacePath(repoInput, cwd);
-  const wsReal = resolveWorkspacePath(".", cwd).real;
+  // Block writing init-target outputs inside campaign stateDir or protected/frozen paths.
+  const protectedOutReason = matchProtectedTarget(safeOut.relPath, cwd, state);
+  if (protectedOutReason) {
+    return {
+      ok: false,
+      state,
+      error: `init-target blocked: ${protectedOutReason}`,
+    };
+  }
+  const stateDirNorm = toPosixRel(cfg.stateDir).replace(/\/+$/, "");
   if (
-    resolvedRepo.real !== wsReal &&
-    resolvedRepo.relInsideWorkspace === null
+    safeOut.relPath === stateDirNorm ||
+    safeOut.relPath.startsWith(stateDirNorm + "/") ||
+    stateDirNorm.startsWith(safeOut.relPath + "/")
   ) {
+    return {
+      ok: false,
+      state,
+      error: `init-target blocked: output directory ${safeOut.relPath} overlaps campaign state directory ${stateDirNorm}`,
+    };
+  }
+
+  const repoInput = (params.repo || ".").trim() || ".";
+  const rootLogical = path.resolve(cwd);
+  const rootReal = realpathIfPossible(rootLogical);
+  const resolvedRepo = resolveWorkspacePath(repoInput, rootLogical);
+  if (!isWithinDir(resolvedRepo.logical, rootLogical) || !isWithinDir(resolvedRepo.real, rootReal)) {
     return {
       ok: false,
       state,
@@ -740,10 +783,15 @@ export async function runCampaignInitTarget(
   }
 
   const resolvedManifest = resolveWorkspacePath(res.report.manifest_path, cwd);
-  const updatedTarget =
-    cfg.target === "." || !resolveManifestIfPresent(cwd, cfg.target)
-      ? (resolvedManifest.relInsideWorkspace ?? res.report.manifest_path)
-      : undefined;
+  // Only bind cfg.target when the campaign started with the generic "." workspace target
+  // and has no prior init-target or findings; never silently rebind an explicit locked target.
+  const canBindTarget =
+    cfg.target === "." &&
+    !state.initTargetReport &&
+    Object.keys(state.findings).length === 0;
+  const updatedTarget = canBindTarget
+    ? (resolvedManifest.relInsideWorkspace ?? res.report.manifest_path)
+    : undefined;
 
   const entry: CampaignLedgerEntry = {
     type: "init_target",
@@ -858,7 +906,7 @@ export async function runCampaignVerify(
   const targetArg = params.target?.trim() || cfg.target;
   const modeArg = params.mode?.trim() || cfg.mode;
 
-  const { verdict } = await runDeeprelVerify(cfg.deeprelBin, {
+  const { verdict, raw } = await runDeeprelVerify(cfg.deeprelBin, {
     cwd,
     timeoutSeconds: clampTimeout(params.timeout_seconds, cfg),
     signal,
@@ -869,6 +917,10 @@ export async function runCampaignVerify(
     mode: modeArg,
     outFile: verdictAbs,
   });
+
+  if (signal?.aborted || raw.aborted) {
+    return { ok: false, state, error: "deeprel verify cancelled (aborted)" };
+  }
 
   // Always ensure verdict file exists even on synthetic error verdicts
   if (!existsSync(verdictAbs)) {
@@ -916,12 +968,17 @@ export async function runCampaignVerify(
   }
 
   const existingFinding = state.findings[findingId];
-  // Never let deeprel_verify silently clear an already-proved confirmed/fixed finding;
+  // Never let deeprel_verify silently clear an already-proved confirmed finding;
   // only the full keep/revert gate (deeprel_evaluate_fix) transitions confirmed -> fixed.
+  // If a previously fixed finding re-confirms, reopen it as confirmed.
   const preservedStatus =
-    existingFinding?.status === "confirmed" || existingFinding?.status === "fixed"
-      ? existingFinding.status
-      : verdict.status;
+    existingFinding?.status === "confirmed"
+      ? "confirmed"
+      : existingFinding?.status === "fixed"
+        ? verdict.status === "confirmed"
+          ? "confirmed"
+          : "fixed"
+        : verdict.status;
   const finding: FindingRecord = {
     id: findingId,
     candidateId: verdict.candidate_id || params.candidate || existingFinding?.candidateId,
@@ -1025,98 +1082,133 @@ export async function runCampaignShrink(
     : undefined;
   const schema1Abs = schema1Rel ? path.resolve(cwd, schema1Rel) : undefined;
 
-  const { verdict } = await runDeeprelShrink(cfg.deeprelBin, {
-    cwd,
-    timeoutSeconds: clampTimeout(params.timeout_seconds, cfg),
-    signal,
-    cassette: resolved.cassettePath,
-    target: params.target?.trim() || cfg.target,
-    mode: params.mode?.trim() || cfg.mode,
-    maxIters: params.max_iters,
-    outFile: shrunkAbs,
-    exportSchema1: schema1Abs,
-  });
-
-  if (verdict.status !== "confirmed" || verdict.exit_code !== DEEPREL_EXIT.CONFIRMED) {
+  // Never overwrite an already-frozen shrunk reproducer or Schema 1 export in place.
+  if (
+    (resolved.finding?.shrunkCassettePath && state.frozenFiles[resolved.finding.shrunkCassettePath]) ||
+    state.frozenFiles[shrunkRel] ||
+    (schema1Rel && state.frozenFiles[schema1Rel])
+  ) {
     return {
       ok: false,
       state,
-      error: `shrink did not confirm failure (status=${verdict.status}, exit=${verdict.exit_code}): ${verdict.summary}`,
+      error:
+        `finding ${findingId} already has a frozen shrunk reproducer (${resolved.finding?.shrunkCassettePath ?? shrunkRel}); ` +
+        "frozen shrunk artifacts are immutable during the campaign",
     };
   }
 
-  // Enforce invariant preservation: shrinking must not silently change the oracle invariant.
-  const expectedInv = origMeta.invariant || resolved.finding?.invariant;
-  if (expectedInv && verdict.invariant && expectedInv !== verdict.invariant) {
-    return {
-      ok: false,
-      state,
-      error: `shrink invariant drift detected (expected ${expectedInv}, got ${verdict.invariant}); rejecting shrunk artifact`,
-    };
-  }
+  // Stage shrink outputs in an isolated temporary directory so failed, drifted, or aborted
+  // shrink attempts never touch or leave partial artifacts in .deeprel-pi/artifacts/.
+  const stageDir = mkdtempSync(path.join(os.tmpdir(), "deeprel-pi-shrink-"));
+  const stageShrunkAbs = path.join(stageDir, "shrunk.json");
+  const stageSchema1Abs = exportS1 ? path.join(stageDir, "shrunk.schema1.json") : undefined;
 
-  if (!existsSync(shrunkAbs)) {
-    return { ok: false, state, error: `deeprel shrink succeeded but did not write ${shrunkRel}` };
-  }
+  try {
+    const { verdict, raw } = await runDeeprelShrink(cfg.deeprelBin, {
+      cwd,
+      timeoutSeconds: clampTimeout(params.timeout_seconds, cfg),
+      signal,
+      cassette: resolved.cassettePath,
+      target: params.target?.trim() || cfg.target,
+      mode: params.mode?.trim() || cfg.mode,
+      maxIters: params.max_iters,
+      outFile: stageShrunkAbs,
+      exportSchema1: stageSchema1Abs,
+    });
 
-  const nowISO = new Date().toISOString();
-  const newPins: FrozenFileRecord[] = [];
-  const origPin = pinFrozenFile(cwd, resolved.cassettePath, "cassette", nowISO);
-  if (origPin.ok && !state.frozenFiles[origPin.record.key]) {
-    newPins.push(origPin.record);
-  }
-  const manifestAbs = resolveManifestIfPresent(cwd, params.target?.trim() || cfg.target);
-  if (manifestAbs) {
-    const mPin = pinFrozenFile(cwd, manifestAbs, "manifest", nowISO);
-    if (mPin.ok && !state.frozenFiles[mPin.record.key]) {
-      newPins.push(mPin.record);
+    if (signal?.aborted || raw.aborted) {
+      return { ok: false, state, error: "deeprel shrink cancelled (aborted)" };
     }
+
+    if (verdict.status !== "confirmed" || verdict.exit_code !== DEEPREL_EXIT.CONFIRMED) {
+      return {
+        ok: false,
+        state,
+        error: `shrink did not confirm failure (status=${verdict.status}, exit=${verdict.exit_code}): ${verdict.summary}`,
+      };
+    }
+
+    // Enforce invariant preservation: shrinking must not silently change the oracle invariant.
+    const expectedInv = origMeta.invariant || resolved.finding?.invariant;
+    if (expectedInv && verdict.invariant && expectedInv !== verdict.invariant) {
+      return {
+        ok: false,
+        state,
+        error: `shrink invariant drift detected (expected ${expectedInv}, got ${verdict.invariant}); rejecting shrunk artifact`,
+      };
+    }
+
+    if (!existsSync(stageShrunkAbs)) {
+      return { ok: false, state, error: `deeprel shrink succeeded but did not write ${shrunkRel}` };
+    }
+
+    // Commit staged files atomically only after every verification gate passed.
+    copyFileSync(stageShrunkAbs, shrunkAbs);
+    if (stageSchema1Abs && schema1Abs && existsSync(stageSchema1Abs)) {
+      copyFileSync(stageSchema1Abs, schema1Abs);
+    }
+
+    const nowISO = new Date().toISOString();
+    const newPins: FrozenFileRecord[] = [];
+    const origPin = pinFrozenFile(cwd, resolved.cassettePath, "cassette", nowISO);
+    if (origPin.ok && !state.frozenFiles[origPin.record.key]) {
+      newPins.push(origPin.record);
+    }
+    const manifestAbs = resolveManifestIfPresent(cwd, params.target?.trim() || cfg.target);
+    if (manifestAbs) {
+      const mPin = pinFrozenFile(cwd, manifestAbs, "manifest", nowISO);
+      if (mPin.ok && !state.frozenFiles[mPin.record.key]) {
+        newPins.push(mPin.record);
+      }
+    }
+    const shrunkPin = pinFrozenFile(cwd, shrunkAbs, "shrunk_cassette", nowISO);
+    if (!shrunkPin.ok) return { ok: false, state, error: shrunkPin.error };
+    newPins.push(shrunkPin.record);
+
+    if (schema1Abs && existsSync(schema1Abs)) {
+      const s1Pin = pinFrozenFile(cwd, schema1Abs, "schema1", nowISO);
+      if (s1Pin.ok) newPins.push(s1Pin.record);
+    }
+
+    const prev = resolved.finding;
+    const finding: FindingRecord = {
+      id: findingId,
+      candidateId: verdict.candidate_id || prev?.candidateId,
+      cassettePath: prev?.cassettePath || resolved.cassettePath,
+      shrunkCassettePath: shrunkRel,
+      schema1Path: schema1Rel && existsSync(schema1Abs!) ? schema1Rel : prev?.schema1Path,
+      invariant: verdict.invariant || expectedInv,
+      fixture: verdict.fixture || prev?.fixture,
+      status: "confirmed",
+      originalSteps: verdict.shrink?.original_steps ?? origMeta.stepsCount ?? prev?.originalSteps,
+      shrunkSteps: verdict.shrink?.shrunk_steps ?? readCassetteMeta(cwd, shrunkRel).stepsCount,
+      oneMinimal: verdict.shrink?.one_minimal ?? false,
+      lastVerdictPath: prev?.lastVerdictPath,
+      lastSummary: verdict.summary,
+      violations: verdict.violations ?? prev?.violations ?? [],
+      updatedAt: nowISO,
+    };
+
+    const entry: CampaignLedgerEntry = {
+      type: "shrink",
+      timestamp: nowISO,
+      finding,
+      frozenFiles: newPins,
+    };
+    appendLedger(cwd, cfg.stateDir, entry);
+    applyLedgerEntry(state, entry);
+
+    return {
+      ok: true,
+      state,
+      verdict,
+      finding,
+      shrunkPath: shrunkRel,
+      schema1Path: finding.schema1Path,
+    };
+  } finally {
+    rmSync(stageDir, { recursive: true, force: true });
   }
-  const shrunkPin = pinFrozenFile(cwd, shrunkAbs, "shrunk_cassette", nowISO);
-  if (!shrunkPin.ok) return { ok: false, state, error: shrunkPin.error };
-  newPins.push(shrunkPin.record);
-
-  if (schema1Abs && existsSync(schema1Abs)) {
-    const s1Pin = pinFrozenFile(cwd, schema1Abs, "schema1", nowISO);
-    if (s1Pin.ok) newPins.push(s1Pin.record);
-  }
-
-  const prev = resolved.finding;
-  const finding: FindingRecord = {
-    id: findingId,
-    candidateId: verdict.candidate_id || prev?.candidateId,
-    cassettePath: prev?.cassettePath || resolved.cassettePath,
-    shrunkCassettePath: shrunkRel,
-    schema1Path: schema1Rel && existsSync(schema1Abs!) ? schema1Rel : prev?.schema1Path,
-    invariant: verdict.invariant || expectedInv,
-    fixture: verdict.fixture || prev?.fixture,
-    status: "confirmed",
-    originalSteps: verdict.shrink?.original_steps ?? origMeta.stepsCount ?? prev?.originalSteps,
-    shrunkSteps: verdict.shrink?.shrunk_steps ?? readCassetteMeta(cwd, shrunkRel).stepsCount,
-    oneMinimal: verdict.shrink?.one_minimal ?? false,
-    lastVerdictPath: prev?.lastVerdictPath,
-    lastSummary: verdict.summary,
-    violations: verdict.violations ?? prev?.violations ?? [],
-    updatedAt: nowISO,
-  };
-
-  const entry: CampaignLedgerEntry = {
-    type: "shrink",
-    timestamp: nowISO,
-    finding,
-    frozenFiles: newPins,
-  };
-  appendLedger(cwd, cfg.stateDir, entry);
-  applyLedgerEntry(state, entry);
-
-  return {
-    ok: true,
-    state,
-    verdict,
-    finding,
-    shrunkPath: shrunkRel,
-    schema1Path: finding.schema1Path,
-  };
 }
 
 export interface ReplayParams {
@@ -1177,7 +1269,7 @@ export async function runCampaignReplay(
   const verdictRel = toPosixRel(path.join(cfg.stateDir, "artifacts", `replay-${verdictIdx}.json`));
   const verdictAbs = path.resolve(cwd, verdictRel);
 
-  const { verdict } = await runDeeprelReplay(cfg.deeprelBin, {
+  const { verdict, raw } = await runDeeprelReplay(cfg.deeprelBin, {
     cwd,
     timeoutSeconds: clampTimeout(params.timeout_seconds, cfg),
     signal,
@@ -1190,6 +1282,10 @@ export async function runCampaignReplay(
     exportSchema1: exportS1Abs,
     outFile: verdictAbs,
   });
+
+  if (signal?.aborted || raw.aborted) {
+    return { ok: false, state, error: "deeprel replay cancelled (aborted)" };
+  }
 
   if (!existsSync(verdictAbs)) {
     writeFileSync(verdictAbs, JSON.stringify(verdict, null, 2) + "\n", "utf8");
@@ -1243,20 +1339,29 @@ export async function evaluateFixIteration(
     return { ok: false, state, error: "description must summarize the fix being evaluated" };
   }
 
+  if (signal?.aborted) {
+    return {
+      ok: false,
+      state,
+      error: "evaluate_fix cancelled (aborted); working tree untouched and no iteration consumed",
+    };
+  }
+
   const startedAt = Date.now();
   const iterNum = state.iterationsUsed + 1;
   const dryRun = params.dry_run === true;
-  const protectedPaths = collectProtectedPaths(state);
+  const protectedPathSet = new Set<string>(collectProtectedPaths(state));
   const canRevertNow = Boolean(
     state.git?.canRevert && !hasUncommittedKeptIteration(state) && !dryRun,
   );
-  const changedFiles = state.git?.isGitRepo
-    ? listChangedTargetFiles(cwd, cfg.stateDir, protectedPaths)
-    : [];
 
   // 1. Pre-run cryptographic frozen-file check (catches out-of-band tampering!)
   const preFrozen = verifyAllFrozenFiles(cwd, state);
   if (!preFrozen.ok) {
+    const protectedPaths = [...protectedPathSet];
+    const changedFiles = state.git?.isGitRepo
+      ? listChangedTargetFiles(cwd, cfg.stateDir, protectedPaths)
+      : [];
     let revertNote = "";
     if (canRevertNow) {
       const rev = revertFailedIteration(cwd, cfg.stateDir, protectedPaths);
@@ -1310,6 +1415,7 @@ export async function evaluateFixIteration(
   }
 
   const newlyPinned: FrozenFileRecord[] = [];
+  const newlyProtectedUntracked: string[] = [];
   const nowISO = new Date().toISOString();
   for (const extraRaw of params.cassettes ?? []) {
     const resolved = resolveFindingOrCassette(state, extraRaw);
@@ -1322,6 +1428,12 @@ export async function evaluateFixIteration(
       return { ok: false, state, error: `invalid cassette ${extraRaw}: ${pin.error}` };
     }
     newlyPinned.push(pin.record);
+    if (pin.record.insideWorkspace) {
+      // Protect newly pinned workspace cassettes BEFORE any revert/commit so untracked
+      // extra cassettes are never deleted on iteration failure or swept into fix commits.
+      protectedPathSet.add(pin.record.key);
+      newlyProtectedUntracked.push(pin.record.key);
+    }
     const fid = resolved.finding?.id ?? slugify(path.basename(norm, path.extname(norm)));
     cassetteQueue.push({ findingId: fid, cassettePath: pin.record.insideWorkspace ? pin.record.key : pin.record.absPath });
   }
@@ -1335,6 +1447,11 @@ export async function evaluateFixIteration(
     };
   }
 
+  const protectedPaths = [...protectedPathSet];
+  const changedFiles = state.git?.isGitRepo
+    ? listChangedTargetFiles(cwd, cfg.stateDir, protectedPaths)
+    : [];
+
   const timeoutSec = clampTimeout(params.timeout_seconds, cfg);
   // Always lock target, mode, and test_cmd to campaign config so the gate cannot be weakened or bypassed.
   const targetArg = cfg.target;
@@ -1347,6 +1464,13 @@ export async function evaluateFixIteration(
 
   if (cfg.testCmd && cfg.testCmd.length > 0) {
     const testRes = await runTestCommand(cfg.testCmd, cwd, timeoutSec, signal);
+    if (signal?.aborted || testRes.raw.aborted) {
+      return {
+        ok: false,
+        state,
+        error: "evaluate_fix cancelled during test_cmd (aborted); working tree untouched and no iteration consumed",
+      };
+    }
     testsPassed = testRes.passed;
     testExitCode = testRes.exitCode;
     if (!testRes.passed) {
@@ -1363,12 +1487,19 @@ export async function evaluateFixIteration(
 
   if (testsPassed !== false) {
     for (let i = 0; i < cassetteQueue.length; i++) {
+      if (signal?.aborted) {
+        return {
+          ok: false,
+          state,
+          error: "evaluate_fix cancelled before cassette replay (aborted); working tree untouched and no iteration consumed",
+        };
+      }
       const item = cassetteQueue[i];
       const vRel = toPosixRel(
         path.join(cfg.stateDir, "artifacts", `iter-${iterNum}-replay-${i + 1}-${slugify(item.findingId)}.json`),
       );
       const vAbs = path.resolve(cwd, vRel);
-      const { verdict } = await runDeeprelReplay(cfg.deeprelBin, {
+      const { verdict, raw } = await runDeeprelReplay(cfg.deeprelBin, {
         cwd,
         timeoutSeconds: timeoutSec,
         signal,
@@ -1377,6 +1508,13 @@ export async function evaluateFixIteration(
         mode: modeArg,
         outFile: vAbs,
       });
+      if (signal?.aborted || raw.aborted) {
+        return {
+          ok: false,
+          state,
+          error: "evaluate_fix cancelled during cassette replay (aborted); working tree untouched and no iteration consumed",
+        };
+      }
       if (!existsSync(vAbs)) {
         writeFileSync(vAbs, JSON.stringify(verdict, null, 2) + "\n", "utf8");
       }
@@ -1509,6 +1647,7 @@ export async function evaluateFixIteration(
     fixedFindingIds,
     verdictPaths: savedVerdictPaths,
     frozenFiles: newlyPinned,
+    ...(newlyProtectedUntracked.length > 0 ? { protectedUntracked: newlyProtectedUntracked } : {}),
     nextPhase,
   };
   appendLedger(cwd, cfg.stateDir, entry);
@@ -1614,14 +1753,53 @@ export async function runCampaignFixCli(
     };
   }
 
-  const consumed = Math.max(1, res.report.iterations.length);
+  const iterations = Array.isArray(res.report.iterations) ? res.report.iterations : [];
+  const consumed = Math.max(1, iterations.length);
   const fixedIds = !dryRun && res.report.applied && res.report.succeeded ? coveredFindings : [];
+
+  const protectedPaths = collectProtectedPaths(state);
+  const changedFiles = state.git?.isGitRepo
+    ? listChangedTargetFiles(cwd, cfg.stateDir, protectedPaths)
+    : [];
+  let commitSha: string | undefined;
+  let appliedUncommitted = false;
+  let reason = res.report.summary;
+
+  if (!dryRun && res.report.applied) {
+    if (
+      res.report.succeeded &&
+      cfg.autoCommit &&
+      state.git?.canCommit &&
+      !hasUncommittedKeptIteration(state)
+    ) {
+      const commitRes = commitKeptChanges(
+        cwd,
+        `Apply deeprel fix (${res.report.provider})`,
+        {
+          "Deeprel-Campaign": cfg.name,
+          "Deeprel-Fix-Provider": res.report.provider,
+          "Deeprel-Cassettes": `${cassettePaths.size} verified`,
+        },
+        cfg.stateDir,
+        protectedPaths,
+      );
+      commitSha = commitRes.commitSha;
+      reason = `${res.report.summary}; ${commitRes.reason}`;
+      if (!commitRes.committed && changedFiles.length > 0) {
+        appliedUncommitted = true;
+      }
+    } else {
+      appliedUncommitted = true;
+      reason = `${res.report.summary}; applied to working tree (uncommitted — auto-revert disabled for subsequent failures)`;
+    }
+  }
+
   const nextUsed = state.iterationsUsed + consumed;
   const openAfter = Object.values(state.findings).filter(
     (f) => f.status === "confirmed" && !fixedIds.includes(f.id),
   ).length;
   const nextPhase: CampaignPhase =
-    fixedIds.length > 0 && openAfter === 0
+    (fixedIds.length > 0 || (dryRun && state.phase === "completed")) && openAfter === 0
       ? "completed"
       : nextUsed >= cfg.maxIterations || state.stepsUsed + 1 >= cfg.maxSteps
         ? "budget_exhausted"
@@ -1631,11 +1809,13 @@ export async function runCampaignFixCli(
     iteration: state.iterationsUsed + 1,
     description: `deeprel fix (${res.report.provider}, dry_run=${dryRun})`,
     action: "fix_cli",
-    changedFiles: [],
+    commit: commitSha,
+    ...(appliedUncommitted ? { appliedUncommitted: true } : {}),
+    changedFiles,
     cassettesChecked: cassettePaths.size,
     cassettesPassed: res.report.succeeded ? cassettePaths.size : 0,
     verdicts: [],
-    reason: res.report.summary,
+    reason,
     durationMs: Date.now() - startedAt,
     timestamp: new Date().toISOString(),
   };

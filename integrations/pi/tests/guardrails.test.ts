@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { execArgv, parseVerdictResult } from "../extensions/deeprel/cli.ts";
+import { execArgv, parseVerdictResult, runDeeprelFix } from "../extensions/deeprel/cli.ts";
 import { createEmptyCampaignState } from "../extensions/deeprel/campaign.ts";
 import {
   checkBudget,
@@ -13,6 +13,7 @@ import {
   pinFrozenFile,
   pinFrozenPatterns,
   resolveSafeWritePath,
+  resolveWorkspacePath,
   verifyAllFrozenFiles,
 } from "../extensions/deeprel/guardrails.ts";
 import { DEEPREL_EXIT, type CampaignState } from "../extensions/deeprel/types.ts";
@@ -70,6 +71,12 @@ describe("guardrails: path safety and globs", () => {
       symlinkSync(outside, path.join(ws, "linkout"));
       const symDir = resolveSafeWritePath("linkout/evil.go", ws);
       assert.equal(symDir.ok, false);
+
+      // resolveWorkspacePath must return relInsideWorkspace === null when symlink escapes workspace
+      const resolvedLink = resolveWorkspacePath("linkout", ws);
+      assert.equal(resolvedLink.relInsideWorkspace, null);
+      const resolvedLinkChild = resolveWorkspacePath("linkout/sub", ws);
+      assert.equal(resolvedLinkChild.relInsideWorkspace, null);
 
       // Existing symlink file inside workspace must fail closed
       writeFileSync(path.join(ws, "real.txt"), "ok\n");
@@ -216,9 +223,29 @@ describe("guardrails: tool_call interception and budget enforcement", () => {
         undefined,
       );
 
-      // Inactive once campaign completed or stopped
+      // Inactive once campaign completed with no open confirmed findings
       const completed = makeActiveState({ phase: "completed", frozenFiles: state.frozenFiles });
       assert.equal(guardToolCall("edit", { path: ".deeprel/cassettes/retry.json" }, ws, completed), undefined);
+
+      // Defense-in-depth: stays ACTIVE if any finding is still confirmed even if phase were completed
+      const completedWithOpen = makeActiveState({
+        phase: "completed",
+        frozenFiles: state.frozenFiles,
+        findings: {
+          "bug-open": {
+            id: "bug-open",
+            cassettePath: ".deeprel/cassettes/retry.json",
+            status: "confirmed",
+            lastSummary: "confirmed",
+            violations: [],
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+        },
+      });
+      assert.equal(
+        guardToolCall("edit", { path: ".deeprel/cassettes/retry.json" }, ws, completedWithOpen)?.block,
+        true,
+      );
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }
@@ -299,5 +326,83 @@ describe("cli: strict exit-code validation and timeout reaping", () => {
     assert.equal(parsed.verdict.status, "error");
     assert.equal(parsed.verdict.exit_code, DEEPREL_EXIT.ERROR);
     assert.match(parsed.verdict.error_detail ?? "", /timed out/i);
+  });
+
+  it("runDeeprelFix normalizes null iterations and rejects exit_code mismatches", async () => {
+    const dir = makeTempDir("deeprel-pi-fixcli-");
+    try {
+      const okScript = path.join(dir, "fix-null.mjs");
+      writeFileSync(
+        okScript,
+        `#!/usr/bin/env node
+process.stdout.write(JSON.stringify({
+  schema: 1,
+  kind: "reliability-fix-report",
+  target: ".",
+  provider: "mock",
+  dry_run: true,
+  applied: false,
+  succeeded: true,
+  exit_code: 0,
+  max_iters: 3,
+  iterations: null,
+  summary: "baseline already passes"
+}) + "\\n");
+process.exit(0);
+`,
+      );
+      const { chmodSync } = await import("node:fs");
+      chmodSync(okScript, 0o755);
+
+      const res = await runDeeprelFix(okScript, {
+        cwd: dir,
+        timeoutSeconds: 10,
+        target: ".",
+        cassettes: ["c.json"],
+        maxIters: 3,
+        dryRun: true,
+      });
+      assert.equal(res.ok, true);
+      if (res.ok) {
+        assert.deepEqual(res.report.iterations, []);
+      }
+
+      const mismatchScript = path.join(dir, "fix-mismatch.mjs");
+      writeFileSync(
+        mismatchScript,
+        `#!/usr/bin/env node
+process.stdout.write(JSON.stringify({
+  schema: 1,
+  kind: "reliability-fix-report",
+  target: ".",
+  provider: "mock",
+  dry_run: true,
+  applied: false,
+  succeeded: true,
+  exit_code: 0,
+  max_iters: 3,
+  iterations: [],
+  summary: "spoofed exit"
+}) + "\\n");
+process.exit(1);
+`,
+      );
+      chmodSync(mismatchScript, 0o755);
+
+      const badRes = await runDeeprelFix(mismatchScript, {
+        cwd: dir,
+        timeoutSeconds: 10,
+        target: ".",
+        cassettes: ["c.json"],
+        maxIters: 3,
+        dryRun: true,
+      });
+      assert.equal(badRes.ok, false);
+      if (!badRes.ok) {
+        assert.match(badRes.error, /exit code mismatch/i);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

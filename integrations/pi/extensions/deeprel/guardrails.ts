@@ -105,11 +105,11 @@ export function resolveWorkspacePath(rawPath: string, workspaceRoot: string): Re
   const logical = path.resolve(rootLogical, cleaned);
   const real = realpathIfPossible(logical);
   const relReal = relativeInside(real, rootReal);
-  const relLogical = relativeInside(logical, rootLogical);
+  const insideBoth = isWithinDir(logical, rootLogical) && isWithinDir(real, rootReal);
   return {
     logical,
     real,
-    relInsideWorkspace: relReal ?? relLogical,
+    relInsideWorkspace: insideBoth ? relReal : null,
   };
 }
 
@@ -554,7 +554,11 @@ export function guardToolCall(
   state: CampaignState,
 ): PiToolCallBlockResult | undefined {
   if (!state.config) return undefined;
-  if (state.phase === "idle" || state.phase === "stopped" || state.phase === "completed") {
+  const hasOpenConfirmed = Object.values(state.findings).some((f) => f.status === "confirmed");
+  if (
+    !hasOpenConfirmed &&
+    (state.phase === "idle" || state.phase === "stopped" || state.phase === "completed")
+  ) {
     return undefined;
   }
 

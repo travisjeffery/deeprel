@@ -8,6 +8,7 @@ import {
   mkdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -19,6 +20,7 @@ import {
   initCampaign,
   loadCampaignState,
   resetCampaign,
+  runCampaignFixCli,
   runCampaignInitTarget,
   runCampaignReplay,
   runCampaignReport,
@@ -28,6 +30,7 @@ import {
   stopCampaign,
 } from "../extensions/deeprel/campaign.ts";
 import { runGit } from "../extensions/deeprel/git.ts";
+import { guardToolCall, sha256File, verifyAllFrozenFiles } from "../extensions/deeprel/guardrails.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../../..");
@@ -189,6 +192,11 @@ if (sub === "verify" || sub === "replay" || sub === "shrink") {
     fs.writeFileSync(emitTest, "package regression_test\\n");
   }
 
+  const sleepMs = Number(process.env.FAKE_DEEPREL_SLEEP_MS || "0");
+  if (sleepMs > 0) {
+    await new Promise((r) => setTimeout(r, sleepMs));
+  }
+
   const verdict = isFixed
     ? {
         schema: 1,
@@ -216,6 +224,72 @@ if (sub === "verify" || sub === "replay" || sub === "shrink") {
   writeOut(getFlag("--out"), verdict);
   process.stdout.write(JSON.stringify(verdict) + "\\n");
   process.exit(verdict.exit_code);
+}
+
+if (sub === "fix") {
+  const target = getFlag("--target") || process.cwd();
+  const dryRun = args.includes("--dry-run");
+  const markerPath = path.join(target, "state.txt");
+  const marker = readMarker(target);
+  const alreadyPasses = marker.includes("FIXED_A");
+  if (alreadyPasses) {
+    const rep = {
+      schema: 1,
+      kind: "reliability-fix-report",
+      target,
+      provider: getFlag("--provider") || "mock",
+      dry_run: dryRun,
+      applied: false,
+      succeeded: true,
+      exit_code: 0,
+      max_iters: Number(getFlag("--max-iters") || "3"),
+      iterations: null,
+      summary: "baseline already passes all cassettes",
+    };
+    writeOut(getFlag("--out"), rep);
+    process.stdout.write(JSON.stringify(rep) + "\\n");
+    process.exit(0);
+  }
+  if (!dryRun) {
+    fs.writeFileSync(markerPath, "FIXED_A\\n");
+  }
+  const rep = {
+    schema: 1,
+    kind: "reliability-fix-report",
+    target,
+    provider: getFlag("--provider") || "mock",
+    dry_run: dryRun,
+    applied: !dryRun,
+    succeeded: true,
+    exit_code: 0,
+    max_iters: Number(getFlag("--max-iters") || "3"),
+    iterations: [{ iteration: 1, patch_summary: "apply fix A", action: dryRun ? "kept_dry_run" : "kept", tests_passed: true, reason: "all cassettes refuted" }],
+    summary: "applied fix A",
+  };
+  writeOut(getFlag("--out"), rep);
+  process.stdout.write(JSON.stringify(rep) + "\\n");
+  process.exit(0);
+}
+
+if (sub === "init-target") {
+  const outDir = getFlag("--out") || path.join(process.cwd(), ".deeprel");
+  fs.mkdirSync(path.join(outDir, "cassettes"), { recursive: true });
+  const manifestPath = path.join(outDir, "deeprel-target.json");
+  const casPath = path.join(outDir, "cassettes", "duplicate-retry.json");
+  fs.writeFileSync(manifestPath, JSON.stringify({ schema: 1, kind: "deeprel-target", name: "fake" }) + "\\n");
+  fs.writeFileSync(casPath, JSON.stringify({ schema: 1, id: "dup", steps: [{ op: "apply" }] }) + "\\n");
+  const rep = {
+    schema: 1,
+    kind: "deeprel-init-target",
+    name: "fake",
+    adapter: getFlag("--kind") || "cli",
+    repo: getFlag("--repo") || ".",
+    out_dir: outDir,
+    manifest_path: manifestPath,
+    cassettes: [casPath],
+  };
+  process.stdout.write(JSON.stringify(rep) + "\\n");
+  process.exit(0);
 }
 
 if (sub === "report") {
@@ -563,7 +637,7 @@ describe("end-to-end campaign against real built deeprel Go binary", () => {
         max_iterations: 4,
         step_timeout_seconds: 60,
         deeprel_bin: deeprelBin,
-        test_cmd: ["go", "test", "./fixtures/outbox-crash"],
+        test_cmd: ["go", "test", "./..."],
       });
       assert.equal(initRes.ok, true, initRes.ok ? "" : initRes.error);
       const state = initRes.state;
@@ -620,10 +694,23 @@ describe("end-to-end campaign against real built deeprel Go binary", () => {
       assert.ok(it2.record.commit);
       assert.equal(state.phase, "completed");
 
+      // Real `deeprel fix --json` on already-passing baseline emits iterations: null — must not crash!
+      const realBaselineFix = await runCampaignFixCli(repo, state, {
+        provider: "mock",
+        dry_run: true,
+        max_iters: 1,
+      });
+      assert.equal(realBaselineFix.ok, true, realBaselineFix.ok ? "" : realBaselineFix.error);
+      if (realBaselineFix.ok) {
+        assert.equal(realBaselineFix.report.succeeded, true);
+        assert.deepEqual(realBaselineFix.report.iterations, []);
+      }
+
       // Emit Go regression test & aggregate report
       const repTest = await runCampaignReplay(repo, state, {
         cassette: "outbox-e2e",
         emit_test: "fixtures/outbox-crash/outbox_deeprel_regression_test.go",
+        test_pkg: "main_test",
       });
       assert.equal(repTest.ok, true);
       assert.equal(
@@ -749,6 +836,348 @@ fi
     } finally {
       rmSync(repo, { recursive: true, force: true });
       rmSync(buildDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("review round-1 regression guards", () => {
+  it("handles deeprel_fix null iterations and protects uncommitted applied fix_cli patches from subsequent revert", async () => {
+    const repo = initTempGitRepo("deeprel-pi-fixreg-");
+    const binDir = mkdtempSync(path.join(os.tmpdir(), "deeprel-pi-fixbin-"));
+    try {
+      const fakeBin = createFakeDeeprelBinary(binDir);
+      mkdirSync(path.join(repo, "cassettes"), { recursive: true });
+      writeFileSync(path.join(repo, "state.txt"), "BUGGY\n");
+      writeFileSync(
+        path.join(repo, "cassettes", "bug-a.json"),
+        JSON.stringify({ schema: 1, id: "bug-a", oracle: { invariant: "idempotent_retry" }, steps: [{ op: "apply" }] }) + "\n",
+      );
+      writeFileSync(
+        path.join(repo, "cassettes", "bug-b.json"),
+        JSON.stringify({ schema: 1, id: "bug-b", oracle: { invariant: "atomic_write" }, steps: [{ op: "apply" }] }) + "\n",
+      );
+      commitAll(repo, "initial");
+
+      // auto_commit=false so applied deeprel fix stays uncommitted in working tree
+      const initRes = initCampaign(repo, {
+        name: "Fix CLI safety",
+        target: ".",
+        max_iterations: 6,
+        deeprel_bin: fakeBin,
+        auto_commit: false,
+      });
+      assert.equal(initRes.ok, true);
+      const state = initRes.state;
+
+      assert.equal((await runCampaignVerify(repo, state, { cassette: "cassettes/bug-a.json" })).ok, true);
+
+      // Apply fix_cli with dry_run=false -> modifies state.txt to FIXED_A without committing
+      const applied = await runCampaignFixCli(repo, state, { dry_run: false, provider: "mock" });
+      assert.equal(applied.ok, true, applied.ok ? "" : applied.error);
+      assert.equal(readFileSync(path.join(repo, "state.txt"), "utf8"), "FIXED_A\n");
+      assert.equal(state.iterations[state.iterations.length - 1].appliedUncommitted, true);
+
+      // Second deeprel_fix on now-passing baseline receives iterations:null and succeeds cleanly
+      const nullIters = await runCampaignFixCli(repo, state, { dry_run: true, provider: "mock" });
+      assert.equal(nullIters.ok, true, nullIters.ok ? "" : nullIters.error);
+      if (nullIters.ok) assert.deepEqual(nullIters.report.iterations, []);
+
+      // Verify second finding (bug-b) -> transitions completed -> verified!
+      const verB = await runCampaignVerify(repo, state, { cassette: "cassettes/bug-b.json" });
+      assert.equal(verB.ok, true);
+      assert.equal(state.phase, "verified");
+
+      // Subsequent failed evaluateFixIteration MUST NOT run git checkout -- . and wipe FIXED_A!
+      const failedEval = await evaluateFixIteration(repo, state, { description: "bug-b still open" });
+      assert.equal(failedEval.ok, true);
+      if (!failedEval.ok) return;
+      assert.equal(failedEval.record.action, "failed_no_revert");
+      assert.equal(readFileSync(path.join(repo, "state.txt"), "utf8"), "FIXED_A\n");
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(binDir, { recursive: true, force: true });
+    }
+  });
+
+  it("reactivates guardrails on completed -> verified/shrunk transition and enforces maxSteps", async () => {
+    const repo = initTempGitRepo("deeprel-pi-phase-");
+    const binDir = mkdtempSync(path.join(os.tmpdir(), "deeprel-pi-phasebin-"));
+    try {
+      const fakeBin = createFakeDeeprelBinary(binDir);
+      mkdirSync(path.join(repo, "cassettes"), { recursive: true });
+      writeFileSync(path.join(repo, "state.txt"), "BUGGY\n");
+      writeFileSync(
+        path.join(repo, "cassettes", "bug-a.json"),
+        JSON.stringify({ schema: 1, id: "bug-a", oracle: { invariant: "idempotent_retry" }, steps: [{ op: "apply" }] }) + "\n",
+      );
+      writeFileSync(
+        path.join(repo, "cassettes", "bug-b.json"),
+        JSON.stringify({ schema: 1, id: "bug-b", oracle: { invariant: "atomic_write" }, steps: [{ op: "apply" }] }) + "\n",
+      );
+      commitAll(repo, "initial");
+
+      const initRes = initCampaign(repo, {
+        name: "Multi-finding lifecycle",
+        target: ".",
+        max_iterations: 4,
+        deeprel_bin: fakeBin,
+      });
+      assert.equal(initRes.ok, true);
+      const state = initRes.state;
+
+      // Fix bug-a -> phase becomes completed
+      assert.equal((await runCampaignVerify(repo, state, { cassette: "cassettes/bug-a.json" })).ok, true);
+      writeFileSync(path.join(repo, "state.txt"), "FIXED_A\n");
+      const fixA = await evaluateFixIteration(repo, state, { description: "fix A" });
+      assert.equal(fixA.ok, true);
+      assert.equal(state.phase, "completed");
+      assert.equal(guardToolCall("edit", { path: "cassettes/bug-a.json" }, repo, state), undefined);
+
+      // Verify second finding bug-b -> phase MUST transition completed -> verified and reactivate guardToolCall!
+      assert.equal((await runCampaignVerify(repo, state, { cassette: "cassettes/bug-b.json" })).ok, true);
+      assert.equal(state.phase, "verified");
+      assert.equal(guardToolCall("edit", { path: "cassettes/bug-b.json" }, repo, state)?.block, true);
+      assert.equal(guardToolCall("write", { path: ".deeprel-pi/campaign.jsonl" }, repo, state)?.block, true);
+
+      // Shrink bug-b -> phase transitions verified -> shrunk
+      assert.equal((await runCampaignShrink(repo, state, { cassette: "bug-b" })).ok, true);
+      assert.equal(state.phase, "shrunk");
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(binDir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves untracked extra cassettes passed to evaluate_fix on failure without bricking campaign", async () => {
+    const repo = initTempGitRepo("deeprel-pi-extra-");
+    const binDir = mkdtempSync(path.join(os.tmpdir(), "deeprel-pi-extrabin-"));
+    try {
+      const fakeBin = createFakeDeeprelBinary(binDir);
+      writeFileSync(path.join(repo, "state.txt"), "BUGGY\n");
+      commitAll(repo, "initial");
+
+      const initRes = initCampaign(repo, {
+        name: "Untracked extra cassette",
+        target: ".",
+        max_iterations: 4,
+        deeprel_bin: fakeBin,
+      });
+      assert.equal(initRes.ok, true);
+      const state = initRes.state;
+
+      // Create an UNTRACKED workspace cassette and pass it directly via params.cassettes
+      const extraPath = path.join(repo, "extra-bug-a.json");
+      writeFileSync(
+        extraPath,
+        JSON.stringify({ schema: 1, id: "extra-a", oracle: { invariant: "idempotent_retry" }, steps: [{ op: "apply" }] }) + "\n",
+      );
+      writeFileSync(path.join(repo, "state.txt"), "STILL_BUGGY\n");
+
+      const it1 = await evaluateFixIteration(repo, state, {
+        description: "failing attempt with untracked extra cassette",
+        cassettes: ["extra-bug-a.json"],
+      });
+      assert.equal(it1.ok, true);
+      if (!it1.ok) return;
+      assert.equal(it1.record.action, "reverted");
+      // Tracked edit reverted, BUT untracked extra cassette MUST still exist and pass SHA-256 verification!
+      assert.equal(readFileSync(path.join(repo, "state.txt"), "utf8"), "BUGGY\n");
+      assert.equal(existsSync(extraPath), true);
+      assert.equal(verifyAllFrozenFiles(repo, state).ok, true);
+
+      // Next campaign iteration works cleanly (not bricked by missing frozen file!)
+      writeFileSync(path.join(repo, "state.txt"), "FIXED_A\n");
+      const it2 = await evaluateFixIteration(repo, state, {
+        description: "fixing after preserved extra cassette",
+        cassettes: ["extra-bug-a.json"],
+      });
+      assert.equal(it2.ok, true, it2.ok ? "" : it2.error);
+      if (!it2.ok) return;
+      assert.equal(it2.record.action, "kept");
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(binDir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves uncommitted edits and budget when AbortSignal cancels evaluateFixIteration", async () => {
+    const repo = initTempGitRepo("deeprel-pi-abort-");
+    const binDir = mkdtempSync(path.join(os.tmpdir(), "deeprel-pi-abortbin-"));
+    try {
+      const fakeBin = createFakeDeeprelBinary(binDir);
+      mkdirSync(path.join(repo, "cassettes"), { recursive: true });
+      writeFileSync(path.join(repo, "state.txt"), "BUGGY\n");
+      writeFileSync(
+        path.join(repo, "cassettes", "bug-a.json"),
+        JSON.stringify({ schema: 1, id: "bug-a", oracle: { invariant: "idempotent_retry" }, steps: [{ op: "apply" }] }) + "\n",
+      );
+      commitAll(repo, "initial");
+
+      const initRes = initCampaign(repo, {
+        name: "Abort safety",
+        target: ".",
+        max_iterations: 3,
+        deeprel_bin: fakeBin,
+        test_cmd: [process.execPath, "-e", "setTimeout(() => {}, 5000)"],
+      });
+      assert.equal(initRes.ok, true);
+      const state = initRes.state;
+      assert.equal((await runCampaignVerify(repo, state, { cassette: "cassettes/bug-a.json" })).ok, true);
+
+      // Uncommitted tracked edit + new untracked file
+      writeFileSync(path.join(repo, "state.txt"), "WIP_EDIT\n");
+      writeFileSync(path.join(repo, "wip_helper.go"), "package main\n");
+
+      // Abort while test_cmd is running
+      const ac1 = new AbortController();
+      setTimeout(() => ac1.abort(), 80);
+      const abortedTest = await evaluateFixIteration(repo, state, { description: "cancel during test" }, ac1.signal);
+      assert.equal(abortedTest.ok, false);
+      if (!abortedTest.ok) assert.match(abortedTest.error, /cancelled|aborted/i);
+      assert.equal(state.iterationsUsed, 0);
+      assert.equal(readFileSync(path.join(repo, "state.txt"), "utf8"), "WIP_EDIT\n");
+      assert.equal(existsSync(path.join(repo, "wip_helper.go")), true);
+
+      // Now test abort during deeprel replay (with passing fast test_cmd)
+      state.config!.testCmd = [process.execPath, "-e", "process.exit(0)"];
+      const prevSleep = process.env.FAKE_DEEPREL_SLEEP_MS;
+      process.env.FAKE_DEEPREL_SLEEP_MS = "5000";
+      try {
+        const ac2 = new AbortController();
+        setTimeout(() => ac2.abort(), 80);
+        const abortedReplay = await evaluateFixIteration(repo, state, { description: "cancel during replay" }, ac2.signal);
+        assert.equal(abortedReplay.ok, false);
+        if (!abortedReplay.ok) assert.match(abortedReplay.error, /cancelled|aborted/i);
+        assert.equal(state.iterationsUsed, 0);
+        assert.equal(readFileSync(path.join(repo, "state.txt"), "utf8"), "WIP_EDIT\n");
+        assert.equal(existsSync(path.join(repo, "wip_helper.go")), true);
+      } finally {
+        if (prevSleep === undefined) delete process.env.FAKE_DEEPREL_SLEEP_MS;
+        else process.env.FAKE_DEEPREL_SLEEP_MS = prevSleep;
+      }
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(binDir, { recursive: true, force: true });
+    }
+  });
+
+  it("locks non-dot target on init-target, blocks protected out paths, and blocks symlink-escaping repo", async () => {
+    const repo = initTempGitRepo("deeprel-pi-initlock-");
+    const outside = mkdtempSync(path.join(os.tmpdir(), "deeprel-pi-outside-"));
+    const binDir = mkdtempSync(path.join(os.tmpdir(), "deeprel-pi-initbin-"));
+    try {
+      const fakeBin = createFakeDeeprelBinary(binDir);
+      mkdirSync(path.join(repo, "pkg"), { recursive: true });
+      writeFileSync(path.join(repo, "pkg", "main.go"), "package main\n");
+      symlinkSync(outside, path.join(repo, "ext-link"));
+      commitAll(repo, "initial");
+
+      // Explicitly target non-manifest Go package dir `pkg` + frozen_paths `oracle/**`
+      const initRes = initCampaign(repo, {
+        name: "Locked target init-target",
+        target: "pkg",
+        max_iterations: 3,
+        deeprel_bin: fakeBin,
+        frozen_paths: ["oracle/**"],
+      });
+      assert.equal(initRes.ok, true);
+      const state = initRes.state;
+
+      // Symlink inside workspace pointing outside MUST be blocked
+      const symRepo = await runCampaignInitTarget(repo, state, {
+        repo: "ext-link",
+        out: ".deeprel-sym",
+        kind: "cli",
+      });
+      assert.equal(symRepo.ok, false);
+      if (!symRepo.ok) assert.match(symRepo.error, /escapes workspace/i);
+
+      // Output inside .deeprel-pi/ MUST be blocked
+      const stateOut = await runCampaignInitTarget(repo, state, {
+        repo: ".",
+        out: ".deeprel-pi/sub",
+        kind: "cli",
+      });
+      assert.equal(stateOut.ok, false);
+
+      // Output matching unpopulated frozen_paths MUST be blocked
+      const frozenOut = await runCampaignInitTarget(repo, state, {
+        repo: ".",
+        out: "oracle/generated",
+        kind: "cli",
+      });
+      assert.equal(frozenOut.ok, false);
+
+      // Valid init-target succeeds BUT MUST NOT overwrite explicitly locked target `pkg`!
+      const validInit = await runCampaignInitTarget(repo, state, {
+        repo: ".",
+        out: ".deeprel",
+        kind: "cli",
+      });
+      assert.equal(validInit.ok, true, validInit.ok ? "" : validInit.error);
+      assert.equal(state.config?.target, "pkg");
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+      rmSync(binDir, { recursive: true, force: true });
+    }
+  });
+
+  it("prevents repeat shrink from overwriting frozen artifacts and stages drift failures cleanly", async () => {
+    const repo = initTempGitRepo("deeprel-pi-shrinklock-");
+    const binDir = mkdtempSync(path.join(os.tmpdir(), "deeprel-pi-shrinkbin-"));
+    try {
+      const fakeBin = createFakeDeeprelBinary(binDir);
+      mkdirSync(path.join(repo, "cassettes"), { recursive: true });
+      writeFileSync(path.join(repo, "state.txt"), "BUGGY\n");
+      writeFileSync(
+        path.join(repo, "cassettes", "bug-a.json"),
+        JSON.stringify({ schema: 1, id: "bug-a", oracle: { invariant: "idempotent_retry" }, steps: [{ op: "noop" }, { op: "apply" }] }) + "\n",
+      );
+      writeFileSync(
+        path.join(repo, "cassettes", "drift.json"),
+        JSON.stringify({
+          schema: 1,
+          id: "drift-case",
+          oracle: { invariant: "idempotent_retry" },
+          metadata: { force_shrink_drift: "true" },
+          steps: [{ op: "apply" }],
+        }) + "\n",
+      );
+      commitAll(repo, "initial");
+
+      const initRes = initCampaign(repo, {
+        name: "Shrink immutability",
+        target: ".",
+        max_iterations: 4,
+        deeprel_bin: fakeBin,
+      });
+      assert.equal(initRes.ok, true);
+      const state = initRes.state;
+
+      // First-time shrink hitting invariant drift MUST NOT write any file into .deeprel-pi/artifacts/
+      const driftRes = await runCampaignShrink(repo, state, { cassette: "cassettes/drift.json" });
+      assert.equal(driftRes.ok, false);
+      assert.equal(existsSync(path.join(repo, ".deeprel-pi", "artifacts", "shrunk-drift-case.json")), false);
+      assert.equal(existsSync(path.join(repo, ".deeprel-pi", "artifacts", "shrunk-drift-case.schema1.json")), false);
+
+      // Valid shrink of bug-a pins shrunk-bug-a.json
+      assert.equal((await runCampaignVerify(repo, state, { cassette: "cassettes/bug-a.json" })).ok, true);
+      const s1 = await runCampaignShrink(repo, state, { cassette: "bug-a" });
+      assert.equal(s1.ok, true);
+      if (!s1.ok) return;
+      const shrunkAbs = path.join(repo, s1.shrunkPath);
+      const digestBefore = sha256File(shrunkAbs);
+
+      // Repeat shrink on already-shrunk finding MUST fail closed without modifying bytes or bricking SHA-256
+      const s2 = await runCampaignShrink(repo, state, { cassette: "bug-a" });
+      assert.equal(s2.ok, false);
+      if (!s2.ok) assert.match(s2.error, /already has a frozen shrunk/i);
+      assert.equal(sha256File(shrunkAbs), digestBefore);
+      assert.equal(verifyAllFrozenFiles(repo, state).ok, true);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(binDir, { recursive: true, force: true });
     }
   });
 });

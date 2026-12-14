@@ -135,33 +135,21 @@ export function createDeeprelExtension(options: DeeprelExtensionOptions = {}) {
       overlayTui?.requestRender();
     };
 
-    const syncFromDiskOrSession = (ctx: PiExtensionContext): void => {
-      const loaded = loadCampaignState(ctx.cwd, stateDir);
-      if (loaded.config) {
-        state = loaded;
-        refreshUI(ctx);
-        return;
-      }
-      // Fallback: inspect active session branch custom entries if ledger file is absent
-      state = createEmptyCampaignState();
-      for (const entry of ctx.sessionManager.getBranch()) {
-        if (entry.type === "custom" && entry.customType === SESSION_ENTRY_TYPE) {
-          const data = entry.data as CampaignState | undefined;
-          if (data && data.version === 1 && data.config) {
-            state = data;
-          }
-        }
-      }
+    const syncFromDisk = (ctx: PiExtensionContext): void => {
+      // .deeprel-pi/campaign.jsonl is the authoritative durable state; relying strictly on disk
+      // ensures /deeprel reset and /tree reloads never resurrect an archived campaign.
+      state = loadCampaignState(ctx.cwd, stateDir);
       refreshUI(ctx);
     };
 
     const persistSessionSnapshot = (): void => {
       try {
         pi.appendEntry(SESSION_ENTRY_TYPE, {
+          version: 1,
           phase: state.phase,
           iterationsUsed: state.iterationsUsed,
           stepsUsed: state.stepsUsed,
-          config: state.config,
+          configName: state.config?.name,
           findingsCount: Object.keys(state.findings).length,
         });
       } catch {
@@ -174,11 +162,11 @@ export function createDeeprelExtension(options: DeeprelExtensionOptions = {}) {
     // -----------------------------------------------------------------------
 
     pi.on("session_start", async (_event, ctx) => {
-      syncFromDiskOrSession(ctx);
+      syncFromDisk(ctx);
     });
 
     pi.on("session_tree", async (_event, ctx) => {
-      syncFromDiskOrSession(ctx);
+      syncFromDisk(ctx);
     });
 
     pi.on("session_shutdown", async () => {
@@ -194,10 +182,13 @@ export function createDeeprelExtension(options: DeeprelExtensionOptions = {}) {
     pi.on("before_agent_start", async (event, ctx) => {
       const current = state.config ? state : loadCampaignState(ctx.cwd, stateDir);
       if (!current.config) return undefined;
-      if (current.phase === "idle" || current.phase === "stopped" || current.phase === "completed") {
+      const st = getCampaignStats(current);
+      if (
+        st.confirmedOpen === 0 &&
+        (current.phase === "idle" || current.phase === "stopped" || current.phase === "completed")
+      ) {
         return undefined;
       }
-      const st = getCampaignStats(current);
       const reminder =
         "\n\n## deeprel Bounded Reliability Campaign (ACTIVE)" +
         `\n- Campaign: ${current.config.name} (phase=${current.phase}, target=${current.config.target})` +
@@ -289,7 +280,7 @@ export function createDeeprelExtension(options: DeeprelExtensionOptions = {}) {
         });
       },
       renderCall: (args, theme) => renderToolCallComponent("deeprel_campaign_init", args as unknown as Record<string, unknown>, theme),
-      renderResult: (res, opts, theme) => renderToolResultComponent("deeprel_campaign_init", res, opts, theme),
+      renderResult: (res, opts, theme, context) => renderToolResultComponent("deeprel_campaign_init", res, opts, theme, context),
     });
 
     // -----------------------------------------------------------------------
@@ -364,7 +355,7 @@ export function createDeeprelExtension(options: DeeprelExtensionOptions = {}) {
         }
       },
       renderCall: (args, theme) => renderToolCallComponent("deeprel_scan", args as unknown as Record<string, unknown>, theme),
-      renderResult: (res, opts, theme) => renderToolResultComponent("deeprel_scan", res, opts, theme),
+      renderResult: (res, opts, theme, context) => renderToolResultComponent("deeprel_scan", res, opts, theme, context),
     });
 
     // -----------------------------------------------------------------------
@@ -442,7 +433,7 @@ export function createDeeprelExtension(options: DeeprelExtensionOptions = {}) {
         }
       },
       renderCall: (args, theme) => renderToolCallComponent("deeprel_init_target", args as unknown as Record<string, unknown>, theme),
-      renderResult: (res, opts, theme) => renderToolResultComponent("deeprel_init_target", res, opts, theme),
+      renderResult: (res, opts, theme, context) => renderToolResultComponent("deeprel_init_target", res, opts, theme, context),
     });
 
     // -----------------------------------------------------------------------
@@ -522,7 +513,7 @@ export function createDeeprelExtension(options: DeeprelExtensionOptions = {}) {
         }
       },
       renderCall: (args, theme) => renderToolCallComponent("deeprel_verify", args as unknown as Record<string, unknown>, theme),
-      renderResult: (res, opts, theme) => renderToolResultComponent("deeprel_verify", res, opts, theme),
+      renderResult: (res, opts, theme, context) => renderToolResultComponent("deeprel_verify", res, opts, theme, context),
     });
 
     // -----------------------------------------------------------------------
@@ -584,7 +575,7 @@ export function createDeeprelExtension(options: DeeprelExtensionOptions = {}) {
         }
       },
       renderCall: (args, theme) => renderToolCallComponent("deeprel_shrink", args as unknown as Record<string, unknown>, theme),
-      renderResult: (res, opts, theme) => renderToolResultComponent("deeprel_shrink", res, opts, theme),
+      renderResult: (res, opts, theme, context) => renderToolResultComponent("deeprel_shrink", res, opts, theme, context),
     });
 
     // -----------------------------------------------------------------------
@@ -651,7 +642,7 @@ export function createDeeprelExtension(options: DeeprelExtensionOptions = {}) {
         }
       },
       renderCall: (args, theme) => renderToolCallComponent("deeprel_replay", args as unknown as Record<string, unknown>, theme),
-      renderResult: (res, opts, theme) => renderToolResultComponent("deeprel_replay", res, opts, theme),
+      renderResult: (res, opts, theme, context) => renderToolResultComponent("deeprel_replay", res, opts, theme, context),
     });
 
     // -----------------------------------------------------------------------
@@ -736,7 +727,7 @@ export function createDeeprelExtension(options: DeeprelExtensionOptions = {}) {
         }
       },
       renderCall: (args, theme) => renderToolCallComponent("deeprel_evaluate_fix", args as unknown as Record<string, unknown>, theme),
-      renderResult: (res, opts, theme) => renderToolResultComponent("deeprel_evaluate_fix", res, opts, theme),
+      renderResult: (res, opts, theme, context) => renderToolResultComponent("deeprel_evaluate_fix", res, opts, theme, context),
     });
 
     // -----------------------------------------------------------------------
@@ -781,8 +772,9 @@ export function createDeeprelExtension(options: DeeprelExtensionOptions = {}) {
           }
           persistSessionSnapshot();
           const r = res.report;
+          const iterCount = Array.isArray(r.iterations) ? r.iterations.length : 0;
           const lines = [
-            `deeprel fix [${r.succeeded ? "SUCCEEDED" : "UNRESOLVED"}] (dry_run=${r.dry_run}, applied=${r.applied}, iters=${r.iterations.length}/${r.max_iters})`,
+            `deeprel fix [${r.succeeded ? "SUCCEEDED" : "UNRESOLVED"}] (dry_run=${r.dry_run}, applied=${r.applied}, iters=${iterCount}/${r.max_iters})`,
             `Summary: ${r.summary}`,
             `Report saved: ${res.reportPath} | Campaign phase: ${state.phase}`,
           ];
@@ -800,7 +792,7 @@ export function createDeeprelExtension(options: DeeprelExtensionOptions = {}) {
         }
       },
       renderCall: (args, theme) => renderToolCallComponent("deeprel_fix", args as unknown as Record<string, unknown>, theme),
-      renderResult: (res, opts, theme) => renderToolResultComponent("deeprel_fix", res, opts, theme),
+      renderResult: (res, opts, theme, context) => renderToolResultComponent("deeprel_fix", res, opts, theme, context),
     });
 
     // -----------------------------------------------------------------------
@@ -858,7 +850,7 @@ export function createDeeprelExtension(options: DeeprelExtensionOptions = {}) {
         }
       },
       renderCall: (args, theme) => renderToolCallComponent("deeprel_report", args as unknown as Record<string, unknown>, theme),
-      renderResult: (res, opts, theme) => renderToolResultComponent("deeprel_report", res, opts, theme),
+      renderResult: (res, opts, theme, context) => renderToolResultComponent("deeprel_report", res, opts, theme, context),
     });
 
     // -----------------------------------------------------------------------

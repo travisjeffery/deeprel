@@ -507,6 +507,7 @@ export interface IterationRecord {
   description: string;
   action: IterationAction;
   commit?: string;
+  appliedUncommitted?: boolean;
   changedFiles: string[];
   testsPassed?: boolean;
   testExitCode?: number | null;
@@ -592,6 +593,7 @@ export type CampaignLedgerEntry =
       fixedFindingIds: string[];
       verdictPaths: string[];
       frozenFiles: FrozenFileRecord[];
+      protectedUntracked?: string[];
       nextPhase: CampaignPhase;
     }
   | {

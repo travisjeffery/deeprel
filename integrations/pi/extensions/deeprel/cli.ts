@@ -698,7 +698,19 @@ export async function runDeeprelFix(
     DEEPREL_EXIT.CONFIRMED,
   ]);
   if (!parsed.ok) return { ok: false, error: parsed.error, raw };
-  return { ok: true, report: parsed.data as unknown as FixReport, raw };
+  const data = parsed.data;
+  if (typeof data.exit_code !== "number" || data.exit_code !== raw.exitCode) {
+    return {
+      ok: false,
+      error: `fail-closed exit code mismatch in fix report: json.exit_code=${String(data.exit_code)} process.exit=${String(raw.exitCode)}`,
+      raw,
+    };
+  }
+  const report: FixReport = {
+    ...(data as unknown as FixReport),
+    iterations: Array.isArray(data.iterations) ? (data.iterations as FixReport["iterations"]) : [],
+  };
+  return { ok: true, report, raw };
 }
 
 export interface ReportCmdOptions {
@@ -738,6 +750,13 @@ export async function runDeeprelReport(
     DEEPREL_EXIT.INCONCLUSIVE,
   ]);
   if (!parsed.ok) return { ok: false, error: parsed.error, raw };
+  if (typeof parsed.data.exit_code !== "number" || parsed.data.exit_code !== raw.exitCode) {
+    return {
+      ok: false,
+      error: `fail-closed exit code mismatch in summary report: json.exit_code=${String(parsed.data.exit_code)} process.exit=${String(raw.exitCode)}`,
+      raw,
+    };
+  }
   return { ok: true, report: parsed.data as unknown as SummaryReport, raw };
 }
 
