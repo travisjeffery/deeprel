@@ -261,10 +261,12 @@ func normalizeIncludes(raw []string) ([]string, error) {
 			if strings.HasPrefix(p, "/") {
 				return nil, fmt.Errorf("include pattern %q must be relative", p)
 			}
-			for strings.HasPrefix(p, "./") {
-				p = strings.TrimPrefix(p, "./")
+			for _, seg := range strings.Split(p, "/") {
+				if seg == ".." {
+					return nil, fmt.Errorf("include pattern %q must not contain parent traversal", part)
+				}
 			}
-			p = strings.TrimSuffix(p, "/")
+			p = path.Clean(p)
 			if p == "" || p == "." {
 				return nil, fmt.Errorf("include pattern %q is too broad or empty", part)
 			}

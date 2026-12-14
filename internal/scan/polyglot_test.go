@@ -343,3 +343,160 @@ func TestFileSummaryFairShareBudgetAndUTF8Truncation(t *testing.T) {
 		t.Fatalf("expected both large files to be deterministically truncated")
 	}
 }
+
+func TestStaticAnalyzerReviewRegressions(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite := func(rel, body string) {
+		t.Helper()
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Go *http.Request mutating handler, negative-PID syscall.Kill(-pid), and unlock-relock precision.
+	mustWrite("pkg/handlers.go", `package pkg
+
+import (
+	"net/http"
+	"os"
+	"strconv"
+	"sync"
+	"syscall"
+)
+
+type svc struct {
+	muA, muB sync.Mutex
+	alive    bool
+	state    string
+}
+
+func (s *svc) handleCreate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		return
+	}
+	_ = os.WriteFile("items.json", []byte("x"), 0o644)
+	w.WriteHeader(http.StatusOK)
+}
+
+func killStoredGroup(metaPath string) error {
+	raw, err := os.ReadFile(metaPath)
+	if err != nil {
+		return err
+	}
+	pid, _ := strconv.Atoi(string(raw))
+	return syscall.Kill(-pid, syscall.SIGTERM)
+}
+
+func (s *svc) cleanNestedLocks() {
+	s.muA.Lock()
+	defer s.muA.Unlock()
+	s.muB.Lock()
+	s.state = "ok"
+	s.muB.Unlock()
+}
+
+func (s *svc) cleanSwitchCases(kind string) {
+	switch kind {
+	case "a":
+		s.muA.Lock()
+		s.muA.Unlock()
+	case "b":
+		s.muA.Lock()
+		s.state = "b"
+		s.muA.Unlock()
+	}
+}
+
+func (s *svc) cleanGuardedRelock() {
+	s.muA.Lock()
+	s.muA.Unlock()
+	s.muA.Lock()
+	if !s.alive {
+		s.muA.Unlock()
+		return
+	}
+	s.state = "guarded"
+	s.muA.Unlock()
+}
+
+func (s *svc) buggyUnguardedRelock() {
+	s.muA.Lock()
+	s.muA.Unlock()
+	s.muA.Lock()
+	s.state = "clobbered"
+	s.muA.Unlock()
+}
+`)
+
+	// 2. Systemd TimeoutSec= shorthand on both oneshot and simple services MUST NOT false-positive.
+	mustWrite("systemd/oneshot_ok.service", `[Unit]
+Description=Hardened oneshot
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/job
+TimeoutSec=30s
+`)
+	mustWrite("systemd/daemon_ok.service", `[Unit]
+Description=Hardened daemon
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/daemon
+Restart=on-failure
+RestartSec=3s
+TimeoutSec=30s
+`)
+
+	// 3. JS prefetch() MUST NOT match fetch() without signal.
+	mustWrite("web/prefetch.js", `export function warm(url) {
+  return prefetch(url);
+}
+`)
+
+	rep, err := scan.Run(context.Background(), scan.Options{
+		TargetDir: dir,
+		Includes:  []string{"pkg/./handlers.go", "systemd//", "web/prefetch.js"},
+	})
+	if err != nil {
+		t.Fatalf("scan.Run: %v", err)
+	}
+	if rep.Stats.FilesScanned != 4 {
+		t.Fatalf("expected 4 files matched via cleaned includes, got %+v", rep.Stats)
+	}
+
+	var foundHTTPHandler, foundNegPIDKill, foundBuggyRelock bool
+	for _, c := range rep.Candidates {
+		for _, loc := range c.Locations {
+			switch {
+			case c.Class == schema.ClassNonIdempotentRetry && loc.Symbol == "svc.handleCreate":
+				foundHTTPHandler = true
+			case c.Class == schema.ClassLeaseFenceRegression && loc.Symbol == "killStoredGroup":
+				foundNegPIDKill = true
+			case c.Class == schema.ClassStateMachineRace && loc.Symbol == "svc.buggyUnguardedRelock":
+				foundBuggyRelock = true
+			case loc.Symbol == "svc.cleanNestedLocks" || loc.Symbol == "svc.cleanSwitchCases" || loc.Symbol == "svc.cleanGuardedRelock":
+				t.Errorf("unexpected false positive on clean lock pattern %s: %+v", loc.Symbol, c)
+			case strings.HasPrefix(loc.File, "systemd/"):
+				t.Errorf("unexpected false positive on TimeoutSec= systemd unit %s: %+v", loc.File, c)
+			case loc.File == "web/prefetch.js":
+				t.Errorf("unexpected false positive on prefetch() in %s: %+v", loc.File, c)
+			}
+		}
+	}
+	if !foundHTTPHandler {
+		t.Errorf("expected non-idempotent-retry finding on *http.Request handler svc.handleCreate")
+	}
+	if !foundNegPIDKill {
+		t.Errorf("expected lease-fence-regression finding on syscall.Kill(-pid, ...) in killStoredGroup")
+	}
+	if !foundBuggyRelock {
+		t.Errorf("expected state-machine-race finding on svc.buggyUnguardedRelock")
+	}
+}

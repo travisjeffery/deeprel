@@ -175,8 +175,11 @@ func analyzeSystemdFile(relPath, src string) []schema.Candidate {
 		}
 
 		if svcType == "oneshot" {
-			// Systemd defaults Type=oneshot TimeoutStartSec to infinity!
+			// Systemd defaults Type=oneshot TimeoutStartSec to infinity; TimeoutSec= sets both start and stop.
 			ts, hasTS := u.get("service", "timeoutstartsec")
+			if !hasTS {
+				ts, hasTS = u.get("service", "timeoutsec")
+			}
 			tsVal := strings.ToLower(strings.TrimSpace(ts.value))
 			if !hasTS || tsVal == "" || tsVal == "0" || tsVal == "infinity" {
 				ln := svcLine
@@ -268,6 +271,9 @@ func analyzeSystemdFile(relPath, src string) []schema.Candidate {
 		}
 
 		tstop, hasTStop := u.get("service", "timeoutstopsec")
+		if !hasTStop {
+			tstop, hasTStop = u.get("service", "timeoutsec")
+		}
 		tstopVal := strings.ToLower(strings.TrimSpace(tstop.value))
 		if !hasTStop || tstopVal == "" || tstopVal == "0" || tstopVal == "infinity" {
 			ln := svcLine

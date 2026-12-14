@@ -336,6 +336,12 @@ func exprTextLower(expr ast.Expr) string {
 		return strings.ToLower(e.Value)
 	case *ast.SelectorExpr:
 		return exprTextLower(e.X) + "." + strings.ToLower(e.Sel.Name)
+	case *ast.StarExpr:
+		return "*" + exprTextLower(e.X)
+	case *ast.UnaryExpr:
+		return e.Op.String() + exprTextLower(e.X)
+	case *ast.ParenExpr:
+		return "(" + exprTextLower(e.X) + ")"
 	case *ast.CallExpr:
 		var parts []string
 		parts = append(parts, exprTextLower(e.Fun))
@@ -642,6 +648,14 @@ func firstWriteCallLine(fset *token.FileSet, fn *ast.FuncDecl, fallback int) int
 		}
 		recv, meth := callName(call)
 		if (recv == "os" || recv == "ioutil") && (meth == "WriteFile" || meth == "Create" || meth == "OpenFile") {
+			if len(call.Args) >= 1 {
+				pathLower := exprTextLower(call.Args[0])
+				if strings.Contains(pathLower, ".md") || strings.Contains(pathLower, ".txt") ||
+					strings.Contains(pathLower, ".html") || strings.Contains(pathLower, ".css") ||
+					strings.Contains(pathLower, ".tmp") || strings.Contains(pathLower, "temp") {
+					return true
+				}
+			}
 			line = fset.Position(call.Pos()).Line
 			return false
 		}
@@ -1242,56 +1256,149 @@ func findSubprocessPipeOrSignalRaceGo(fset *token.FileSet, fn *ast.FuncDecl, bod
 }
 
 func findUnlockRelockStateRaceGo(fset *token.FileSet, fn *ast.FuncDecl, bodyLower string) (int, string, bool) {
-	// Detect explicit mu.Unlock() followed later in the same function by mu.Lock()
-	// and a direct state/status/phase/cursor assignment without re-validating state/generation.
-	unlockLine := 0
-	relockLine := 0
-	mutateAfterRelockLine := 0
+	// Detect explicit mu.Unlock() followed sequentially in the same block by mu.Lock()
+	// on the SAME mutex receiver, followed by a direct state/status/phase/cursor/seq/generation
+	// assignment without re-validating state/generation after re-lock.
+	// Skips defer statements and never flattens disjoint if/else or switch/select branches.
+	_ = bodyLower
+	return scanBlockUnlockRelock(fset, fn.Body.List)
+}
+
+func mutexCallReceiver(stmt ast.Stmt) (recv string, method string, line int, ok bool) {
+	es, isExpr := stmt.(*ast.ExprStmt)
+	if !isExpr {
+		return "", "", 0, false
+	}
+	call, isCall := es.X.(*ast.CallExpr)
+	if !isCall {
+		return "", "", 0, false
+	}
+	sel, isSel := call.Fun.(*ast.SelectorExpr)
+	if !isSel {
+		return "", "", 0, false
+	}
+	if sel.Sel.Name != "Lock" && sel.Sel.Name != "Unlock" {
+		return "", "", 0, false
+	}
+	r := exprTextLower(sel.X)
+	if r == "" {
+		return "", "", 0, false
+	}
+	return r, sel.Sel.Name, 0, true
+}
+
+func scanBlockUnlockRelock(fset *token.FileSet, stmts []ast.Stmt) (int, string, bool) {
+	unlockedAt := make(map[string]int) // mutex receiver -> line of explicit Unlock()
+	relockedAt := make(map[string]int) // mutex receiver -> line of subsequent Lock()
+	var activeRelockedRecv string
 	hasRevalidateIfAfterRelock := false
 
-	ast.Inspect(fn.Body, func(n ast.Node) bool {
-		switch node := n.(type) {
-		case *ast.CallExpr:
-			_, meth := callName(node)
-			line := fset.Position(node.Pos()).Line
-			if meth == "Unlock" && unlockLine == 0 {
-				unlockLine = line
-			} else if meth == "Lock" && unlockLine > 0 && line > unlockLine && relockLine == 0 {
-				relockLine = line
+	for _, st := range stmts {
+		switch s := st.(type) {
+		case *ast.DeferStmt:
+			// Never treat deferred Unlock() as an inline unlock-before-relock.
+			continue
+		case *ast.BlockStmt:
+			if ln, detail, hit := scanBlockUnlockRelock(fset, s.List); hit {
+				return ln, detail, true
 			}
 		case *ast.IfStmt:
-			line := fset.Position(node.Pos()).Line
-			if relockLine > 0 && line > relockLine {
-				cond := exprTextLower(node.Cond)
+			if activeRelockedRecv != "" {
+				cond := exprTextLower(s.Cond)
 				if strings.Contains(cond, "state") || strings.Contains(cond, "status") ||
 					strings.Contains(cond, "closed") || strings.Contains(cond, "gen") ||
 					strings.Contains(cond, "epoch") || strings.Contains(cond, "seq") ||
-					strings.Contains(cond, "alive") || strings.Contains(cond, "running") {
+					strings.Contains(cond, "alive") || strings.Contains(cond, "running") ||
+					strings.Contains(cond, "stopping") {
 					hasRevalidateIfAfterRelock = true
 				}
 			}
+			if ln, detail, hit := scanBlockUnlockRelock(fset, s.Body.List); hit {
+				return ln, detail, true
+			}
+			if s.Else != nil {
+				switch els := s.Else.(type) {
+				case *ast.BlockStmt:
+					if ln, detail, hit := scanBlockUnlockRelock(fset, els.List); hit {
+						return ln, detail, true
+					}
+				case *ast.IfStmt:
+					if ln, detail, hit := scanBlockUnlockRelock(fset, []ast.Stmt{els}); hit {
+						return ln, detail, true
+					}
+				}
+			}
+		case *ast.SwitchStmt:
+			if s.Body != nil {
+				for _, cc := range s.Body.List {
+					if clause, ok := cc.(*ast.CaseClause); ok {
+						if ln, detail, hit := scanBlockUnlockRelock(fset, clause.Body); hit {
+							return ln, detail, true
+						}
+					}
+				}
+			}
+		case *ast.TypeSwitchStmt:
+			if s.Body != nil {
+				for _, cc := range s.Body.List {
+					if clause, ok := cc.(*ast.CaseClause); ok {
+						if ln, detail, hit := scanBlockUnlockRelock(fset, clause.Body); hit {
+							return ln, detail, true
+						}
+					}
+				}
+			}
+		case *ast.SelectStmt:
+			if s.Body != nil {
+				for _, cc := range s.Body.List {
+					if clause, ok := cc.(*ast.CommClause); ok {
+						if ln, detail, hit := scanBlockUnlockRelock(fset, clause.Body); hit {
+							return ln, detail, true
+						}
+					}
+				}
+			}
+		case *ast.ForStmt:
+			if ln, detail, hit := scanBlockUnlockRelock(fset, s.Body.List); hit {
+				return ln, detail, true
+			}
+		case *ast.RangeStmt:
+			if ln, detail, hit := scanBlockUnlockRelock(fset, s.Body.List); hit {
+				return ln, detail, true
+			}
+		case *ast.ExprStmt:
+			if recv, meth, _, ok := mutexCallReceiver(s); ok {
+				ln := fset.Position(s.Pos()).Line
+				if meth == "Unlock" {
+					unlockedAt[recv] = ln
+					if activeRelockedRecv == recv {
+						activeRelockedRecv = ""
+						hasRevalidateIfAfterRelock = false
+					}
+				} else if meth == "Lock" {
+					if _, wasUnlocked := unlockedAt[recv]; wasUnlocked {
+						relockedAt[recv] = ln
+						activeRelockedRecv = recv
+						hasRevalidateIfAfterRelock = false
+					}
+				}
+			}
 		case *ast.AssignStmt:
-			line := fset.Position(node.Pos()).Line
-			if relockLine > 0 && line > relockLine && mutateAfterRelockLine == 0 {
-				for _, lhs := range node.Lhs {
+			if activeRelockedRecv != "" && !hasRevalidateIfAfterRelock {
+				ln := fset.Position(s.Pos()).Line
+				for _, lhs := range s.Lhs {
 					tl := exprTextLower(lhs)
 					if strings.Contains(tl, ".state") || strings.Contains(tl, ".status") ||
 						strings.Contains(tl, ".phase") || strings.Contains(tl, ".cursor") ||
 						strings.Contains(tl, ".seq") || strings.Contains(tl, ".generation") {
-						mutateAfterRelockLine = line
-						break
+						return ln,
+							fmt.Sprintf("releases %s (line %d), re-acquires (line %d), and overwrites state (line %d) without re-validating state/generation",
+								activeRelockedRecv, unlockedAt[activeRelockedRecv], relockedAt[activeRelockedRecv], ln),
+							true
 					}
 				}
 			}
 		}
-		return true
-	})
-
-	if unlockLine > 0 && relockLine > unlockLine && mutateAfterRelockLine > relockLine && !hasRevalidateIfAfterRelock {
-		_ = bodyLower
-		return mutateAfterRelockLine,
-			fmt.Sprintf("releases lock (line %d), re-acquires (line %d), and overwrites state (line %d) without re-validating state/generation", unlockLine, relockLine, mutateAfterRelockLine),
-			true
 	}
 	return 0, "", false
 }

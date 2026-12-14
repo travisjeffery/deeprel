@@ -18,10 +18,11 @@ type jsFuncScope struct {
 
 var (
 	reJSFuncDecl   = regexp.MustCompile(`^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(`)
-	reJSConstArrow = regexp.MustCompile(`^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>\s*\{`)
+	reJSConstArrow = regexp.MustCompile(`^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:\s*[^{=]+)?\s*=>\s*\{`)
 	reJSConstFunc  = regexp.MustCompile(`^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?function\b`)
-	reJSMethodDecl = regexp.MustCompile(`^\s*(?:async\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*\([^)]*\)\s*\{`)
+	reJSMethodDecl = regexp.MustCompile(`^\s*(?:async\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*\([^)]*\)(?:\s*:\s*[^{]+)?\s*\{`)
 	reJSMutMethod  = regexp.MustCompile(`method\s*:\s*['"](?i:post|put|patch|delete)['"]`)
+	reJSFetchCall  = regexp.MustCompile(`\bfetch\(`)
 	reJSSeqAssign  = regexp.MustCompile(`\b(?:state\.)?(?:lastSeq|last_seq|cursor|lastEventId|last_event_id|offset|generation|epoch)\s*=\s*[^=]`)
 	reJSCursorZero = regexp.MustCompile(`\b(?:state\.)?(?:cursor|lastEventId|last_event_id)\s*=\s*(?:''|""|null|undefined)|\b(?:state\.)?(?:lastSeq|last_seq|offset)\s*=\s*0\b`)
 )
@@ -161,8 +162,8 @@ func analyzeJSFile(relPath, src string) []schema.Candidate {
 		}
 
 		// 2. non-idempotent-retry: mutating fetch without idempotency key or double-submit guard.
-		if reJSMutMethod.MatchString(sc.body) && strings.Contains(sc.body, "fetch(") {
-			fLine := findSubstringLine(cleanLines, sc.startLine, sc.endLine, "fetch(")
+		if reJSMutMethod.MatchString(sc.body) && reJSFetchCall.MatchString(sc.body) {
+			fLine := findRegexLine(cleanLines, sc.startLine, sc.endLine, reJSFetchCall)
 			headerLower := strings.ToLower(cleanLines[sc.startLine-1])
 			isGenericTransportHelper := (strings.Contains(fnLower, "postjson") || strings.Contains(fnLower, "requestjson") || strings.Contains(fnLower, "api")) &&
 				(strings.Contains(headerLower, "payload") || strings.Contains(headerLower, "body"))
@@ -217,7 +218,7 @@ func analyzeJSFile(relPath, src string) []schema.Candidate {
 
 		// 4. partial-write-io-timeout:
 		// 4a. fetch() without AbortController/AbortSignal timeout in function.
-		if strings.Contains(sc.body, "fetch(") {
+		if reJSFetchCall.MatchString(sc.body) {
 			if fLine := findFetchWithoutSignalLine(cleanLines, sc.startLine, sc.endLine); fLine > 0 && isInnermostForLine(sc, fLine) {
 				out = append(out, schema.Candidate{
 					Class:      schema.ClassPartialWriteIOTimeout,
@@ -551,7 +552,7 @@ func findFetchWithoutSignalLine(lines []string, startLine, endLine int) int {
 		endLine = len(lines)
 	}
 	for ln := startLine; ln <= endLine; ln++ {
-		if !strings.Contains(lines[ln-1], "fetch(") {
+		if !reJSFetchCall.MatchString(lines[ln-1]) {
 			continue
 		}
 		// Inspect the call window (up to 12 lines) for signal / AbortController / AbortSignal.
