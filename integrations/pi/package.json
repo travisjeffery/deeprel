@@ -1,0 +1,37 @@
+{
+  "name": "deeprel-pi",
+  "version": "0.1.0",
+  "description": "Optional thin Pi extension and skill wrapping the deeprel CLI for bounded reliability hardening campaigns.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "deeprel",
+    "reliability",
+    "fault-injection"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/travisjeffery/deeprel.git",
+    "directory": "integrations/pi"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.ts"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/deeprel/index.ts"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  }
+}

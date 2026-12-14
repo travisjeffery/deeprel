@@ -117,6 +117,10 @@ Cassette v1 JSON is a strict superset of `fault-cassette` Schema 1 (`{"schema":1
 - `--export-schema1` exports any Cassette v1 into minimal `{"schema":1,"steps":[...]}` JSON.
 - Input parsing fails closed on invalid UTF-8, duplicate case-sensitive JSON keys, wrong-case or unknown fields, unknown schema versions, oversized payloads (`> 1 MiB`), excessive step counts (`> 1024`), deep nesting (`> 16`), and path traversal (`..`, absolute sandbox-relative paths, or symlink escapes).
 
+## Optional Integrations
+
+- **Pi Extension & Skill ([integrations/pi/README.md](integrations/pi/README.md))**: Optional thin, zero-dependency TypeScript Pi extension and skill wrapping the standalone `deeprel` CLI for bounded reliability hardening campaigns (`scan` -> `init-target`/`verify` -> `shrink` -> edit -> `replay` -> keep/revert) with live TUI status, iteration/timeout budgets, git cleanliness & revert guardrails, and SHA-256 frozen cassette/manifest immutability. The Go core remains 100% standalone and decoupled.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
