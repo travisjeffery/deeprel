@@ -58,6 +58,8 @@ type TargetStateFile struct {
 }
 
 // TargetStepTemplate maps a cassette step op to explicit argv or HTTP request parameters.
+// A nil Args slice means unspecified (fall back to default CLI flag forwarding), whereas a
+// non-nil empty slice ([]string{}) explicitly passes zero extra step arguments.
 type TargetStepTemplate struct {
 	Args         []string          `json:"args,omitempty"`
 	Method       string            `json:"method,omitempty"`
@@ -65,6 +67,31 @@ type TargetStepTemplate struct {
 	Body         string            `json:"body,omitempty"`
 	Headers      map[string]string `json:"headers,omitempty"`
 	ExpectStatus int               `json:"expect_status,omitempty"`
+}
+
+// MarshalJSON preserves explicit empty args:[] slices (Args != nil) while omitting nil Args.
+func (t TargetStepTemplate) MarshalJSON() ([]byte, error) {
+	type wire struct {
+		Args         *[]string         `json:"args,omitempty"`
+		Method       string            `json:"method,omitempty"`
+		Path         string            `json:"path,omitempty"`
+		Body         string            `json:"body,omitempty"`
+		Headers      map[string]string `json:"headers,omitempty"`
+		ExpectStatus int               `json:"expect_status,omitempty"`
+	}
+	w := wire{
+		Method:       t.Method,
+		Path:         t.Path,
+		Body:         t.Body,
+		Headers:      t.Headers,
+		ExpectStatus: t.ExpectStatus,
+	}
+	if t.Args != nil {
+		cp := make([]string, len(t.Args))
+		copy(cp, t.Args)
+		w.Args = &cp
+	}
+	return json.Marshal(w)
 }
 
 // TargetManifest is the declarative Stage 2 target onboarding manifest (schema: 1, kind: "deeprel-target").

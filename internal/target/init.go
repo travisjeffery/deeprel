@@ -174,8 +174,11 @@ func Init(_ context.Context, opts InitOptions) (*schema.InitTargetReport, error)
 	}
 
 	workDir := absRepo
-	if outDir == absRepo {
-		workDir = "."
+	if rel, rErr := filepath.Rel(outDir, absRepo); rErr == nil {
+		relSlash := filepath.ToSlash(rel)
+		if relSlash == "." || (!strings.HasPrefix(relSlash, "../") && relSlash != "..") {
+			workDir = relSlash
+		}
 	}
 
 	manifest := &schema.TargetManifest{
@@ -373,10 +376,7 @@ func Init(_ context.Context, opts InitOptions) (*schema.InitTargetReport, error)
 		writtenCassettes = append(writtenCassettes, casPath)
 	}
 
-	primaryCassette := ""
-	if len(writtenCassettes) > 0 {
-		primaryCassette = writtenCassettes[0]
-	}
+	primaryCassette := selectPrimaryCassette(writtenCassettes)
 
 	commands := buildExampleCommands(manifestPath, primaryCassette, outDir)
 	readmePath := filepath.Join(outDir, "README.md")
@@ -567,6 +567,21 @@ func buildStarterCassettes(m *schema.TargetManifest) map[string]*schema.Cassette
 	}
 
 	return out
+}
+
+func selectPrimaryCassette(paths []string) string {
+	if len(paths) == 0 {
+		return ""
+	}
+	preferred := []string{"duplicate-retry.json", "sigkill-recovery.json", "partial-write.json"}
+	for _, want := range preferred {
+		for _, p := range paths {
+			if filepath.Base(p) == want {
+				return p
+			}
+		}
+	}
+	return paths[0]
 }
 
 func buildExampleCommands(manifestPath, primaryCassette, outDir string) map[string]string {

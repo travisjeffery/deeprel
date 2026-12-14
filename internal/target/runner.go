@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -68,7 +69,9 @@ type runTracker struct {
 	testsFailed           int
 	failedTests           []string
 	ackedKeys             map[string]float64
+	inDoubtKeys           map[string]float64
 	hasAckedNumeric       bool
+	hasInDoubtNumeric     bool
 	leakedProcesses       int
 }
 
@@ -138,7 +141,8 @@ func Execute(ctx context.Context, prepared *Prepared, c *schema.Cassette, opts R
 		httpClient   *http.Client
 	)
 	tracker := &runTracker{
-		ackedKeys: make(map[string]float64),
+		ackedKeys:   make(map[string]float64),
+		inDoubtKeys: make(map[string]float64),
 	}
 
 	defer func() {
@@ -280,41 +284,6 @@ func Execute(ctx context.Context, prepared *Prepared, c *schema.Cassette, opts R
 		armed = &armedFault{stepIndex: stepIdx, step: st}
 	}
 
-	// Expand reorder steps identically to sandbox.Execute.
-	type scheduledItem struct {
-		origIndex int
-		step      schema.Step
-	}
-	schedule := make([]scheduledItem, 0, len(c.Steps))
-	for i := 0; i < len(c.Steps); i++ {
-		st := c.Steps[i]
-		if st.Op == "fault" && st.Kind == fault.KindReorder {
-			if i+2 < len(c.Steps) && c.Steps[i+1].Op != "fault" && c.Steps[i+2].Op != "fault" {
-				faultsApplied = append(faultsApplied, schema.FaultEvent{
-					StepIndex: i,
-					Kind:      fault.KindReorder,
-					Triggered: true,
-					Detail:    fmt.Sprintf("reordered steps %d (%s) and %d (%s)", i+1, c.Steps[i+1].Op, i+2, c.Steps[i+2].Op),
-				})
-				tracker.anyFaultTriggered = true
-				schedule = append(schedule,
-					scheduledItem{origIndex: i + 2, step: c.Steps[i+2]},
-					scheduledItem{origIndex: i + 1, step: c.Steps[i+1]},
-				)
-				i += 2
-				continue
-			}
-			faultsApplied = append(faultsApplied, schema.FaultEvent{
-				StepIndex: i,
-				Kind:      fault.KindReorder,
-				Triggered: false,
-				Detail:    "no adjacent pair of workload steps to reorder",
-			})
-			continue
-		}
-		schedule = append(schedule, scheduledItem{origIndex: i, step: st})
-	}
-
 	ensureHTTPServer := func() error {
 		if activeServer != nil {
 			if !activeServer.done {
@@ -326,15 +295,21 @@ func Execute(ctx context.Context, prepared *Prepared, c *schema.Cassette, opts R
 					return nil
 				}
 			}
-			// Previous server exited unexpectedly!
-			stderr := activeServer.stderrBuf.String()
-			if sig := detectCrashSignature(stderr); sig != "" {
+			// Previous server exited unexpectedly; reap process group and check for crashes before clearing.
+			srv := activeServer
+			activeServer = nil
+			if !reapProcessGroup(srv.pgid) {
+				tracker.leakedProcesses++
+			}
+			stderr := srv.stderrBuf.String()
+			stdout := srv.stdoutBuf.String()
+			if sig := detectCrashSignature(stderr + "\n" + stdout); sig != "" {
 				return fmt.Errorf("http server emitted crash/traceback (%s): %s", sig, trimPreview(stderr))
 			}
-			activeServer = nil
 		}
 
-		srv, err := startManagedHTTPServer(ctx, prepared, mode, baseVars(), stateDir, runDir, homeDir, tmpDir, c.Seed)
+		vars := baseVars()
+		srv, err := startManagedHTTPServer(ctx, prepared, mode, vars, stateDir, runDir, homeDir, tmpDir, c.Seed)
 		if err != nil {
 			return err
 		}
@@ -342,7 +317,11 @@ func Execute(ctx context.Context, prepared *Prepared, c *schema.Cassette, opts R
 		if m.HTTP.ReadyTimeoutMS > 0 {
 			readyTimeout = time.Duration(m.HTTP.ReadyTimeoutMS) * time.Millisecond
 		}
-		readyErr := waitForHTTPReady(ctx, srv, httpClient, healthURL, readyTimeout)
+		probeHeaders := make(map[string]string, len(m.HTTP.Headers))
+		for k, v := range m.HTTP.Headers {
+			probeHeaders[k] = expandString(v, vars)
+		}
+		readyErr := waitForHTTPReady(ctx, srv, httpClient, healthURL, probeHeaders, readyTimeout)
 		if readyErr != nil {
 			stderr := srv.stderrBuf.String()
 			stdout := srv.stdoutBuf.String()
@@ -416,9 +395,26 @@ func Execute(ctx context.Context, prepared *Prepared, c *schema.Cassette, opts R
 		}
 	}
 
-	for _, item := range schedule {
-		st := item.step
-		idx := item.origIndex
+	execRegularStep := func(stepIdx int, st schema.Step) error {
+		curArmed := armed
+		armed = nil
+		ev, hasEv, err := runWorkloadStep(stepIdx, st, curArmed)
+		if hasEv {
+			faultsApplied = append(faultsApplied, ev)
+		}
+		if err != nil {
+			return err
+		}
+		if st.Op != "noop" && st.Op != "start" && st.Op != "stop" && st.Op != "restart" {
+			copied := st
+			lastWorkStep = &copied
+		}
+		return nil
+	}
+
+	for i := 0; i < len(c.Steps); i++ {
+		st := c.Steps[i]
+		idx := i
 
 		if st.Op == "fault" {
 			if !fault.ValidKind(st.Kind) {
@@ -427,6 +423,32 @@ func Execute(ctx context.Context, prepared *Prepared, c *schema.Cassette, opts R
 			}
 
 			switch st.Kind {
+			case fault.KindReorder:
+				if i+2 < len(c.Steps) && c.Steps[i+1].Op != "fault" && c.Steps[i+2].Op != "fault" {
+					tracker.anyFaultTriggered = true
+					faultsApplied = append(faultsApplied, schema.FaultEvent{
+						StepIndex: idx,
+						Kind:      fault.KindReorder,
+						Triggered: true,
+						Detail:    fmt.Sprintf("reordered steps %d (%s) and %d (%s)", i+1, c.Steps[i+1].Op, i+2, c.Steps[i+2].Op),
+					})
+					if err := execRegularStep(i+2, c.Steps[i+2]); err != nil {
+						return finish(sandbox.RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
+					}
+					if err := execRegularStep(i+1, c.Steps[i+1]); err != nil {
+						return finish(sandbox.RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
+					}
+					i += 2
+				} else {
+					faultsApplied = append(faultsApplied, schema.FaultEvent{
+						StepIndex: idx,
+						Kind:      fault.KindReorder,
+						Triggered: false,
+						Detail:    "no adjacent pair of workload steps to reorder",
+					})
+				}
+				continue
+
 			case fault.KindTruncate:
 				relPath := st.Path
 				if relPath == "" && len(m.StateFiles) > 0 {
@@ -635,18 +657,8 @@ func Execute(ctx context.Context, prepared *Prepared, c *schema.Cassette, opts R
 		}
 
 		// Regular workload step.
-		curArmed := armed
-		armed = nil
-		ev, hasEv, err := runWorkloadStep(idx, st, curArmed)
-		if hasEv {
-			faultsApplied = append(faultsApplied, ev)
-		}
-		if err != nil {
+		if err := execRegularStep(idx, st); err != nil {
 			return finish(sandbox.RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
-		}
-		if st.Op != "noop" && st.Op != "start" && st.Op != "stop" && st.Op != "restart" {
-			copied := st
-			lastWorkStep = &copied
 		}
 	}
 
@@ -772,11 +784,13 @@ func runCLIStep(
 				if !sr.KilledBySIGKILL {
 					return ev, true, fmt.Errorf("step %d (%s) armed %s did not terminate via SIGKILL (exit=%d)", stepIdx, st.Op, activeFault.step.Kind, sr.ExitCode)
 				}
+				recordInDoubtStep(tracker, st)
 				return ev, true, nil
 			}
 		case fault.KindTimeout:
 			if sr.FaultTriggered && sr.TimedOut {
 				tracker.timeoutFaults++
+				recordInDoubtStep(tracker, st)
 				return ev, true, nil
 			}
 		case fault.KindFailpoint:
@@ -787,6 +801,7 @@ func runCLIStep(
 				if sr.KilledBySIGKILL || sr.Signal != 0 {
 					return ev, true, fmt.Errorf("step %d (%s) terminated unexpectedly by signal %v after failpoint activation", stepIdx, st.Op, sr.Signal)
 				}
+				recordInDoubtStep(tracker, st)
 				return ev, true, nil
 			}
 		case fault.KindClosedPipe:
@@ -798,6 +813,7 @@ func runCLIStep(
 				if sr.Signal != 0 {
 					if sr.Signal == syscall.SIGPIPE && activeFault.step.At == "" {
 						tracker.epipeSignaledSIGPIPE++
+						recordInDoubtStep(tracker, st)
 						return ev, true, nil
 					}
 					return ev, true, fmt.Errorf("step %d (%s) terminated unexpectedly by signal %v after closed_pipe", stepIdx, st.Op, sr.Signal)
@@ -807,6 +823,7 @@ func runCLIStep(
 				} else {
 					tracker.epipeNonZeroExits++
 				}
+				recordInDoubtStep(tracker, st)
 				return ev, true, nil
 			}
 		}
@@ -877,10 +894,26 @@ func runHTTPStep(
 
 	case "stop":
 		if *activeServer != nil {
-			if leaked := stopHTTPServer(*activeServer, shutdownDuration(m), false); leaked {
+			srv := *activeServer
+			*activeServer = nil
+			if leaked := stopHTTPServer(srv, shutdownDuration(m), false); leaked {
 				tracker.leakedProcesses++
 			}
-			*activeServer = nil
+			stderr := srv.stderrBuf.String()
+			stdout := srv.stdoutBuf.String()
+			if sig := detectCrashSignature(stderr + "\n" + stdout); sig != "" {
+				return schema.FaultEvent{}, false, fmt.Errorf("http server emitted crash/traceback during stop (%s): %s", sig, trimPreview(stderr))
+			}
+		}
+		if activeFault != nil {
+			return schema.FaultEvent{
+				StepIndex: activeFault.stepIndex,
+				Kind:      activeFault.step.Kind,
+				At:        activeFault.step.At,
+				Path:      activeFault.step.Path,
+				Triggered: false,
+				Detail:    "stop step did not trigger armed fault",
+			}, true, nil
 		}
 		return schema.FaultEvent{}, false, nil
 
@@ -888,10 +921,16 @@ func runHTTPStep(
 		tracker.stepsExecuted++
 		tracker.pendingOnDiskRecovery = false
 		if *activeServer != nil {
-			if leaked := stopHTTPServer(*activeServer, shutdownDuration(m), false); leaked {
+			srv := *activeServer
+			*activeServer = nil
+			if leaked := stopHTTPServer(srv, shutdownDuration(m), false); leaked {
 				tracker.leakedProcesses++
 			}
-			*activeServer = nil
+			stderr := srv.stderrBuf.String()
+			stdout := srv.stdoutBuf.String()
+			if sig := detectCrashSignature(stderr + "\n" + stdout); sig != "" {
+				return schema.FaultEvent{}, false, fmt.Errorf("http server emitted crash/traceback during restart teardown (%s): %s", sig, trimPreview(stderr))
+			}
 		}
 		if err := ensureServer(); err != nil {
 			return schema.FaultEvent{}, false, err
@@ -901,6 +940,7 @@ func runHTTPStep(
 				StepIndex: activeFault.stepIndex,
 				Kind:      activeFault.step.Kind,
 				At:        activeFault.step.At,
+				Path:      activeFault.step.Path,
 				Triggered: false,
 				Detail:    "restart step did not trigger armed fault",
 			}, true, nil
@@ -980,6 +1020,7 @@ func runHTTPStep(
 			ev.Detail = fmt.Sprintf("HTTP request timed out after %dms", timeout.Milliseconds())
 			tracker.anyFaultTriggered = true
 			tracker.timeoutFaults++
+			recordInDoubtStep(tracker, st)
 			return ev, true, nil
 		}
 		if !ev.Triggered && ev.Detail == "" {
@@ -1099,12 +1140,14 @@ func runGoTestStep(
 					return ev, true, fmt.Errorf("step %d (%s) armed %s did not terminate via SIGKILL (exit=%d)", stepIdx, st.Op, activeFault.step.Kind, sr.ExitCode)
 				}
 				tracker.stepsExecuted++
+				recordInDoubtStep(tracker, st)
 				return ev, true, nil
 			}
 		case fault.KindTimeout:
 			if sr.FaultTriggered && sr.TimedOut {
 				tracker.timeoutFaults++
 				tracker.stepsExecuted++
+				recordInDoubtStep(tracker, st)
 				return ev, true, nil
 			}
 		case fault.KindFailpoint:
@@ -1113,6 +1156,7 @@ func runGoTestStep(
 					return ev, true, fmt.Errorf("step %d (%s) terminated abnormally after failpoint activation", stepIdx, st.Op)
 				}
 				tracker.stepsExecuted++
+				recordInDoubtStep(tracker, st)
 				return ev, true, nil
 			}
 		case fault.KindClosedPipe:
@@ -1125,6 +1169,7 @@ func runGoTestStep(
 				if sr.Signal != 0 {
 					if sr.Signal == syscall.SIGPIPE && activeFault.step.At == "" {
 						tracker.epipeSignaledSIGPIPE++
+						recordInDoubtStep(tracker, st)
 						return ev, true, nil
 					}
 					return ev, true, fmt.Errorf("step %d (%s) terminated unexpectedly by signal %v after closed_pipe", stepIdx, st.Op, sr.Signal)
@@ -1134,6 +1179,7 @@ func runGoTestStep(
 				} else {
 					tracker.epipeNonZeroExits++
 				}
+				recordInDoubtStep(tracker, st)
 				return ev, true, nil
 			}
 		}
@@ -1200,6 +1246,7 @@ type goTestParseResult struct {
 func parseGoTestOutput(out string) goTestParseResult {
 	var res goTestParseResult
 	sc := bufio.NewScanner(strings.NewReader(out))
+	sc.Buffer(make([]byte, 0, 64*1024), maxCapturedOutput+1024)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		switch {
@@ -1574,7 +1621,7 @@ func startManagedHTTPServer(
 	return srv, nil
 }
 
-func waitForHTTPReady(ctx context.Context, srv *managedHTTPServer, client *http.Client, healthURL string, readyTimeout time.Duration) error {
+func waitForHTTPReady(ctx context.Context, srv *managedHTTPServer, client *http.Client, healthURL string, headers map[string]string, readyTimeout time.Duration) error {
 	deadline := time.NewTimer(readyTimeout)
 	defer deadline.Stop()
 	ticker := time.NewTicker(15 * time.Millisecond)
@@ -1586,6 +1633,9 @@ func waitForHTTPReady(ctx context.Context, srv *managedHTTPServer, client *http.
 		req, err := newIsolatedHTTPRequest(probeCtx, http.MethodGet, healthURL, nil)
 		if err != nil {
 			return false
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
 		}
 		resp, err := client.Do(req)
 		if err != nil {
@@ -1756,13 +1806,26 @@ func buildObservation(
 		metrics["total_records"] = float64(sfRes.totalRecords)
 		metrics["unique_keys"] = float64(sfRes.uniqueKeys)
 	}
-	if sfRes.hasActualTotal && tracker.hasAckedNumeric {
-		var expectedSum float64
+	if sfRes.hasActualTotal && (tracker.hasAckedNumeric || tracker.hasInDoubtNumeric) {
+		var ackedSum float64
 		for _, v := range tracker.ackedKeys {
-			expectedSum += v
+			ackedSum += v
+		}
+		unackedInDoubt := make([]float64, 0, len(tracker.inDoubtKeys))
+		for k, v := range tracker.inDoubtKeys {
+			if _, acked := tracker.ackedKeys[k]; !acked {
+				unackedInDoubt = append(unackedInDoubt, v)
+			}
 		}
 		metrics["actual_total"] = sfRes.actualTotal
-		metrics["expected_unique_total"] = expectedSum
+		metrics["in_doubt_numeric_keys"] = float64(len(unackedInDoubt))
+		if len(unackedInDoubt) == 0 {
+			metrics["expected_unique_total"] = ackedSum
+		} else if matched, ok := matchValidInDoubtTotal(sfRes.actualTotal, ackedSum, unackedInDoubt); ok {
+			metrics["expected_unique_total"] = matched
+		} else {
+			metrics["expected_unique_total"] = ackedSum
+		}
 	}
 
 	facts := map[string]any{
@@ -1855,7 +1918,12 @@ func buildObservation(
 		if customObs.Invariant != "" {
 			obs.Invariant = customObs.Invariant
 		}
-		obs.Exercised = obs.Exercised || customObs.Exercised
+		// Never allow observe_cmd to override unexercised or pending-on-disk-recovery guards.
+		if tracker.stepsExecuted == 0 || tracker.pendingOnDiskRecovery {
+			obs.Exercised = false
+		} else {
+			obs.Exercised = obs.Exercised || customObs.Exercised
+		}
 	}
 
 	return obs, nil
@@ -2090,8 +2158,58 @@ func recordAckedStep(tracker *runTracker, st schema.Step) {
 		if _, exists := tracker.ackedKeys[st.Key]; !exists {
 			tracker.ackedKeys[st.Key] = num
 		}
+		delete(tracker.inDoubtKeys, st.Key)
 		tracker.hasAckedNumeric = true
 	}
+}
+
+func recordInDoubtStep(tracker *runTracker, st schema.Step) {
+	if st.Key == "" || st.Value == "" {
+		return
+	}
+	if num, err := strconv.ParseFloat(strings.TrimSpace(st.Value), 64); err == nil {
+		if _, acked := tracker.ackedKeys[st.Key]; !acked {
+			if _, exists := tracker.inDoubtKeys[st.Key]; !exists {
+				tracker.inDoubtKeys[st.Key] = num
+			}
+			tracker.hasInDoubtNumeric = true
+		}
+	}
+}
+
+// matchValidInDoubtTotal reports whether actual equals ackedSum + sum(S) for some subset S
+// of unackedInDoubt (representing keys interrupted in-flight by sigkill/epipe/timeout that
+// may each have committed either 0 or 1 times).
+func matchValidInDoubtTotal(actual, ackedSum float64, unackedInDoubt []float64) (float64, bool) {
+	const eps = 1e-9
+	if len(unackedInDoubt) <= 16 {
+		totalSubsets := 1 << len(unackedInDoubt)
+		for mask := 0; mask < totalSubsets; mask++ {
+			sum := ackedSum
+			for i, v := range unackedInDoubt {
+				if mask&(1<<i) != 0 {
+					sum += v
+				}
+			}
+			if math.Abs(actual-sum) <= eps {
+				return sum, true
+			}
+		}
+		return 0, false
+	}
+	minSum := ackedSum
+	maxSum := ackedSum
+	for _, v := range unackedInDoubt {
+		if v < 0 {
+			minSum += v
+		} else {
+			maxSum += v
+		}
+	}
+	if actual >= minSum-eps && actual <= maxSum+eps {
+		return actual, true
+	}
+	return 0, false
 }
 
 func buildBaseArgv(prepared *Prepared, mode string, vars map[string]string) []string {
@@ -2123,10 +2241,10 @@ func buildCLIArgv(prepared *Prepared, mode string, st schema.Step, vars map[stri
 		return nil
 	}
 	m := prepared.Manifest
-	if tpl, ok := m.StepTemplates[st.Op]; ok && len(tpl.Args) > 0 {
+	if tpl, ok := m.StepTemplates[st.Op]; ok && tpl.Args != nil {
 		return append(argv, expandSlice(tpl.Args, vars)...)
 	}
-	if tpl, ok := m.StepTemplates["*"]; ok && len(tpl.Args) > 0 {
+	if tpl, ok := m.StepTemplates["*"]; ok && tpl.Args != nil {
 		return append(argv, expandSlice(tpl.Args, vars)...)
 	}
 
@@ -2177,7 +2295,9 @@ func buildGoTestArgv(prepared *Prepared, mode string, st schema.Step, vars map[s
 	}
 	base[0] = resolveCommandBinary(base[0], prepared.WorkDir)
 
-	if tpl, ok := m.StepTemplates[st.Op]; ok && len(tpl.Args) > 0 {
+	if tpl, ok := m.StepTemplates[st.Op]; ok && tpl.Args != nil {
+		base = append(base, expandSlice(tpl.Args, vars)...)
+	} else if tpl, ok := m.StepTemplates["*"]; ok && tpl.Args != nil {
 		base = append(base, expandSlice(tpl.Args, vars)...)
 	} else {
 		pattern := "^Test"

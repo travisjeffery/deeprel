@@ -1259,3 +1259,432 @@ printf '{not-json' > "$DEEPREL_OBSERVATION_FILE"
 		t.Fatalf("malformed observe_cmd expected error/2, got %s/%d: %s", vBad.Status, vBad.ExitCode, vBad.Summary)
 	}
 }
+
+func TestReviewRound1Regressions(t *testing.T) {
+	ctx := context.Background()
+
+	// Regression 1 + Later 3: init-target starter closed-pipe.json against a clean fixed CLI with balance_field
+	// MUST return refuted (exit 0) whether the faulted step committed before EPIPE or aborted before commit,
+	// while a real double-apply after retry is STILL confirmed (exit 1); primaryCassette prefers duplicate-retry.json.
+	t.Run("balance_field_in_doubt_under_closed_pipe_and_primary_cassette", func(t *testing.T) {
+		repo := writeSyntheticCLIRepo(t)
+		outDir := filepath.Join(t.TempDir(), "scaffold")
+		rep, err := target.Init(ctx, target.InitOptions{
+			RepoDir:    repo,
+			Kind:       "auto",
+			OutDir:     outDir,
+			StateFiles: []string{"events.jsonl:jsonl:id", "summary.json:json:balance=balance"},
+			LockPath:   "cli.lock",
+		})
+		if err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		if !strings.Contains(rep.Commands["verify"], "duplicate-retry.json") {
+			t.Fatalf("expected primary verify command to prefer duplicate-retry.json, got %q", rep.Commands["verify"])
+		}
+
+		m, absPath, err := target.LoadManifest(rep.ManifestPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prep, err := target.Prepare(ctx, m, absPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer prep.Close()
+
+		// Run the exact starter closed-pipe.json against fixed mode: apply(req-1, 100) commits summary.json (balance=100)
+		// cleanly under closed stdout, then apply(req-2, 50) commits balance=150 -> MUST be refuted (0 false positives!).
+		rawClosedPipe, err := os.ReadFile(filepath.Join(outDir, "cassettes", "closed-pipe.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		closedPipeCas, err := schema.ParseCassette(rawClosedPipe)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resFixed := target.Execute(ctx, prep, closedPipeCas, target.RunOptions{Mode: "fixed", StepTimeout: 5 * time.Second})
+		vFixed := oracle.Evaluate(closedPipeCas, resFixed.Observation, resFixed.FaultsApplied, resFixed.HarnessErr, resFixed.ErrorDetail, resFixed.Duration.Milliseconds())
+		if vFixed.Status != schema.StatusRefuted || vFixed.ExitCode != schema.ExitPass {
+			t.Fatalf("starter closed-pipe.json on clean fixed CLI with balance_field expected refuted/0, got %s/%d: %s (obs=%+v)",
+				vFixed.Status, vFixed.ExitCode, vFixed.Summary, resFixed.Observation)
+		}
+
+		// Retrying the same key after closed_pipe: buggy double-applies (balance 200 != 100 -> confirmed/1), fixed deduplicates (refuted/0).
+		retryAfterEpipe := &schema.Cassette{
+			Schema: 1,
+			Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: true},
+			Steps: []schema.Step{
+				{Op: "fault", Kind: "closed_pipe"},
+				{Op: "apply", Key: "req-1", Value: "100"},
+				{Op: "apply", Key: "req-1", Value: "100"},
+			},
+		}
+		resBuggy := target.Execute(ctx, prep, retryAfterEpipe, target.RunOptions{Mode: "buggy", StepTimeout: 5 * time.Second})
+		vBuggy := oracle.Evaluate(retryAfterEpipe, resBuggy.Observation, resBuggy.FaultsApplied, resBuggy.HarnessErr, resBuggy.ErrorDetail, resBuggy.Duration.Milliseconds())
+		if vBuggy.Status != schema.StatusConfirmed || vBuggy.ExitCode != schema.ExitConfirmed {
+			t.Fatalf("retry after closed_pipe on buggy expected confirmed/1, got %s/%d: %s", vBuggy.Status, vBuggy.ExitCode, vBuggy.Summary)
+		}
+		resFixRetry := target.Execute(ctx, prep, retryAfterEpipe, target.RunOptions{Mode: "fixed", StepTimeout: 5 * time.Second})
+		vFixRetry := oracle.Evaluate(retryAfterEpipe, resFixRetry.Observation, resFixRetry.FaultsApplied, resFixRetry.HarnessErr, resFixRetry.ErrorDetail, resFixRetry.Duration.Milliseconds())
+		if vFixRetry.Status != schema.StatusRefuted || vFixRetry.ExitCode != schema.ExitPass {
+			t.Fatalf("retry after closed_pipe on fixed expected refuted/0, got %s/%d: %s", vFixRetry.Status, vFixRetry.ExitCode, vFixRetry.Summary)
+		}
+	})
+
+	// Regression 2: observe_cmd emitting exercised:true MUST NOT override pendingOnDiskRecovery or stepsExecuted==0 during verify/shrink.
+	t.Run("observe_cmd_cannot_override_pending_recovery_during_shrink", func(t *testing.T) {
+		repo := writeSyntheticCLIRepo(t)
+		work := t.TempDir()
+		obsPath := filepath.Join(work, "obs-true.sh")
+		obsSrc := `#!/bin/sh
+set -eu
+printf '{"schema":1,"kind":"deeprel-observation","exercised":true,"metrics":{"extra":1}}\n' > "$DEEPREL_OBSERVATION_FILE"
+`
+		if err := os.WriteFile(obsPath, []byte(obsSrc), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		manifestPath := filepath.Join(work, "deeprel-target.json")
+		m := &schema.TargetManifest{
+			Schema:  1,
+			Kind:    "deeprel-target",
+			Name:    "obs-shrink-reg",
+			Adapter: schema.TargetAdapterCLI,
+			WorkDir: repo,
+			Build:   &schema.TargetBuildSpec{Cmd: []string{"go", "build", "-buildvcs=false", "-o", "${BIN}", "."}},
+			Command: []string{"${BIN}"},
+			Modes: map[string]schema.TargetModeOverride{
+				"buggy": {Args: []string{"--mode", "buggy"}},
+				"fixed": {Args: []string{"--mode", "fixed"}},
+			},
+			StateFiles: []schema.TargetStateFile{{Path: "events.jsonl", Format: "jsonl", UniqueKeyField: "id"}},
+			ObserveCmd: []string{obsPath},
+			Oracle:     &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: true},
+		}
+		prep, err := target.Prepare(ctx, m, manifestPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer prep.Close()
+
+		eval := func(c *schema.Cassette, mode string) schema.Verdict {
+			res := target.Execute(ctx, prep, c, target.RunOptions{Mode: mode, StepTimeout: 5 * time.Second})
+			return oracle.Evaluate(c, res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+		}
+
+		// Bare [fault:partial_write] MUST be inconclusive (exit 3) despite observe_cmd returning exercised:true.
+		bareFault := &schema.Cassette{
+			Schema: 1,
+			Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: true},
+			Steps:  []schema.Step{{Op: "fault", Kind: "partial_write", Path: "events.jsonl", Value: `{"id":"torn`}},
+		}
+		if v := eval(bareFault, "buggy"); v.Status != schema.StatusInconclusive || v.ExitCode != schema.ExitInconclusive {
+			t.Fatalf("bare partial_write with observe_cmd expected inconclusive/3, got %s/%d: %s", v.Status, v.ExitCode, v.Summary)
+		}
+
+		// Shrinking [apply, fault:partial_write, apply] MUST retain a post-fault target step so fixed passes cleanly!
+		fullCas := &schema.Cassette{
+			Schema: 1,
+			Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: true},
+			Steps: []schema.Step{
+				{Op: "apply", Key: "k1", Value: "10"},
+				{Op: "fault", Kind: "partial_write", Path: "events.jsonl", Value: `{"id":"torn`},
+				{Op: "apply", Key: "k2", Value: "20"},
+			},
+		}
+		sres, err := shrink.Minimize(ctx, fullCas, func(_ context.Context, steps []schema.Step) schema.Verdict {
+			cand := *fullCas
+			cand.Steps = steps
+			return eval(&cand, "buggy")
+		}, shrink.Options{MaxEvaluations: 64})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !sres.Stats.OneMinimal || len(sres.Cassette.Steps) < 2 {
+			t.Fatalf("shrink dropped post-fault step despite pendingOnDiskRecovery: stats=%+v steps=%+v", sres.Stats, sres.Cassette.Steps)
+		}
+		if v := eval(sres.Cassette, "buggy"); v.Status != schema.StatusConfirmed {
+			t.Fatalf("shrunk cassette buggy expected confirmed, got %s: %s", v.Status, v.Summary)
+		}
+		if v := eval(sres.Cassette, "fixed"); v.Status != schema.StatusRefuted {
+			t.Fatalf("shrunk cassette fixed expected refuted (0 false positives), got %s: %s", v.Status, v.Summary)
+		}
+	})
+
+	// Regression 3: explicit empty step_templates["*"]={"args":[]} suppresses --op/--key/--value injection
+	// for flag-parsing CLI binaries reading DEEPREL_STEP_* from environment variables.
+	t.Run("step_templates_empty_args_suppresses_default_flags", func(t *testing.T) {
+		repo := t.TempDir()
+		if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.com/envonly\n\ngo 1.24\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		src := `package main
+
+import (
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+func main() {
+	// Deliberately defines NO --op/--key/--value flags!
+	flag.Parse()
+	if flag.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "unexpected positional args: %v\n", flag.Args())
+		os.Exit(2)
+	}
+	dir := os.Getenv("DEEPREL_STATE_DIR")
+	key := os.Getenv("DEEPREL_STEP_KEY")
+	logPath := filepath.Join(dir, "events.jsonl")
+	if os.Getenv("DEEPREL_MODE") == "fixed" {
+		if raw, err := os.ReadFile(logPath); err == nil && strings.Contains(string(raw), "\""+key+"\"") {
+			return
+		}
+	}
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		os.Exit(1)
+	}
+	_, _ = fmt.Fprintf(f, "{\"id\":%q}\n", key)
+	_ = f.Close()
+}
+`
+		if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		manifestPath := filepath.Join(t.TempDir(), "deeprel-target.json")
+		rawM, err := schema.MarshalTargetManifest(&schema.TargetManifest{
+			Schema:     1,
+			Kind:       "deeprel-target",
+			Name:       "envonly-cli",
+			Adapter:    schema.TargetAdapterCLI,
+			WorkDir:    repo,
+			Build:      &schema.TargetBuildSpec{Cmd: []string{"go", "build", "-buildvcs=false", "-o", "${BIN}", "."}},
+			Command:    []string{"${BIN}"},
+			StateFiles: []schema.TargetStateFile{{Path: "events.jsonl", Format: "jsonl", UniqueKeyField: "id"}},
+			StepTemplates: map[string]schema.TargetStepTemplate{
+				"*": {Args: []string{}},
+			},
+			Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: true},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(manifestPath, rawM, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		m, absPath, err := target.LoadManifest(manifestPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prep, err := target.Prepare(ctx, m, absPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer prep.Close()
+
+		cas := &schema.Cassette{
+			Schema: 1,
+			Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: true},
+			Steps: []schema.Step{
+				{Op: "apply", Key: "req-1", Value: "10"},
+				{Op: "fault", Kind: "duplicate", Count: 1},
+			},
+		}
+		resBuggy := target.Execute(ctx, prep, cas, target.RunOptions{Mode: "buggy", StepTimeout: 5 * time.Second})
+		vBuggy := oracle.Evaluate(cas, resBuggy.Observation, resBuggy.FaultsApplied, resBuggy.HarnessErr, resBuggy.ErrorDetail, resBuggy.Duration.Milliseconds())
+		if vBuggy.Status != schema.StatusConfirmed || vBuggy.ExitCode != schema.ExitConfirmed {
+			t.Fatalf("empty args:[] template buggy expected confirmed/1, got %s/%d: %s", vBuggy.Status, vBuggy.ExitCode, vBuggy.Summary)
+		}
+		resFixed := target.Execute(ctx, prep, cas, target.RunOptions{Mode: "fixed", StepTimeout: 5 * time.Second})
+		vFixed := oracle.Evaluate(cas, resFixed.Observation, resFixed.FaultsApplied, resFixed.HarnessErr, resFixed.ErrorDetail, resFixed.Duration.Milliseconds())
+		if vFixed.Status != schema.StatusRefuted || vFixed.ExitCode != schema.ExitPass {
+			t.Fatalf("empty args:[] template fixed expected refuted/0, got %s/%d: %s", vFixed.Status, vFixed.ExitCode, vFixed.Summary)
+		}
+	})
+
+	// Regression 4: baseline error on step 0 before a later fault:reorder MUST fail closed as error (exit 2),
+	// NOT confirmed (exit 1), and MUST NOT emit a triggered reorder FaultEvent!
+	t.Run("baseline_error_before_reorder_is_exit_2_not_confirmed", func(t *testing.T) {
+		repo := writeSyntheticCLIRepo(t)
+		manifestPath := filepath.Join(t.TempDir(), "deeprel-target.json")
+		m := &schema.TargetManifest{
+			Schema:  1,
+			Kind:    "deeprel-target",
+			Name:    "reorder-reg",
+			Adapter: schema.TargetAdapterCLI,
+			WorkDir: repo,
+			Build:   &schema.TargetBuildSpec{Cmd: []string{"go", "build", "-buildvcs=false", "-o", "${BIN}", "."}},
+			Command: []string{"${BIN}"},
+			Oracle:  &schema.OracleSpec{Invariant: oracle.InvariantTargetContract},
+		}
+		prep, err := target.Prepare(ctx, m, manifestPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer prep.Close()
+
+		badBeforeReorder := &schema.Cassette{
+			Schema: 1,
+			Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract},
+			Steps: []schema.Step{
+				{Op: "nonexistent_baseline_op"},
+				{Op: "fault", Kind: "reorder"},
+				{Op: "apply", Key: "k1", Value: "10"},
+				{Op: "apply", Key: "k2", Value: "20"},
+			},
+		}
+		res := target.Execute(ctx, prep, badBeforeReorder, target.RunOptions{Mode: "buggy", StepTimeout: 5 * time.Second})
+		v := oracle.Evaluate(badBeforeReorder, res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+		if v.Status != schema.StatusError || v.ExitCode != schema.ExitError {
+			t.Fatalf("baseline error before fault:reorder expected error/2, got %s/%d: %s", v.Status, v.ExitCode, v.Summary)
+		}
+		for _, fe := range res.FaultsApplied {
+			if fe.Kind == "reorder" && fe.Triggered {
+				t.Fatalf("fault:reorder must NOT be marked Triggered before step 0 succeeded: %+v", res.FaultsApplied)
+			}
+		}
+
+		// When step 0 succeeds, fault:reorder triggers inline and swaps steps 2 and 3.
+		validReorder := &schema.Cassette{
+			Schema: 1,
+			Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: true},
+			Steps: []schema.Step{
+				{Op: "apply", Key: "k0", Value: "1"},
+				{Op: "fault", Kind: "reorder"},
+				{Op: "apply", Key: "k1", Value: "2"},
+				{Op: "apply", Key: "k2", Value: "3"},
+			},
+		}
+		resOK := target.Execute(ctx, prep, validReorder, target.RunOptions{Mode: "fixed", StepTimeout: 5 * time.Second})
+		vOK := oracle.Evaluate(validReorder, resOK.Observation, resOK.FaultsApplied, resOK.HarnessErr, resOK.ErrorDetail, resOK.Duration.Milliseconds())
+		if vOK.Status != schema.StatusRefuted {
+			t.Fatalf("valid reorder expected refuted, got %s: %s", vOK.Status, vOK.Summary)
+		}
+	})
+
+	// Later #2: parseGoTestOutput handles >64 KiB single test log line without truncating --- FAIL: parsing.
+	t.Run("go_test_long_log_line_over_64kib_parses_fail", func(t *testing.T) {
+		repo := t.TempDir()
+		if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.com/longlog\n\ngo 1.24\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		testSrc := `package longlog
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestLongLineFail(t *testing.T) {
+	t.Log(strings.Repeat("x", 90000))
+	t.Fatal("deterministic failure after long line")
+}
+`
+		if err := os.WriteFile(filepath.Join(repo, "long_test.go"), []byte(testSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		manifestPath := filepath.Join(t.TempDir(), "deeprel-target.json")
+		m := &schema.TargetManifest{
+			Schema:  1,
+			Kind:    "deeprel-target",
+			Name:    "longlog",
+			Adapter: schema.TargetAdapterGoTest,
+			WorkDir: repo,
+			GoTest:  &schema.TargetGoTestSpec{Package: ".", TestPattern: "^TestLongLineFail$"},
+			Oracle:  &schema.OracleSpec{Invariant: oracle.InvariantTargetContract},
+		}
+		prep, err := target.Prepare(ctx, m, manifestPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer prep.Close()
+		cas := &schema.Cassette{
+			Schema: 1,
+			Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract},
+			Steps:  []schema.Step{{Op: "test", Key: "^TestLongLineFail$"}},
+		}
+		res := target.Execute(ctx, prep, cas, target.RunOptions{StepTimeout: 5 * time.Second})
+		v := oracle.Evaluate(cas, res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+		if v.Status != schema.StatusConfirmed || v.ExitCode != schema.ExitConfirmed {
+			t.Fatalf("go-test >64KiB log line failure expected confirmed/1, got %s/%d: %s", v.Status, v.ExitCode, v.Summary)
+		}
+	})
+
+	// Later #1 & #4: waitForHTTPReady attaches m.HTTP.Headers, and stop consumes armed faults cleanly with FaultEvent.
+	t.Run("http_ready_probe_headers_and_stop_armed_fault_event", func(t *testing.T) {
+		repo := t.TempDir()
+		if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.com/hdrhttp\n\ngo 1.24\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		src := `package main
+
+import (
+	"net/http"
+	"os"
+)
+
+func main() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Health-Token") != "local-ok" {
+			http.Error(w, "missing header", http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	_ = http.ListenAndServe(os.Getenv("ADDR"), mux)
+}
+`
+		if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		manifestPath := filepath.Join(t.TempDir(), "deeprel-target.json")
+		m := &schema.TargetManifest{
+			Schema:  1,
+			Kind:    "deeprel-target",
+			Name:    "hdr-http",
+			Adapter: schema.TargetAdapterHTTP,
+			WorkDir: repo,
+			Build:   &schema.TargetBuildSpec{Cmd: []string{"go", "build", "-buildvcs=false", "-o", "${BIN}", "."}},
+			Command: []string{"${BIN}"},
+			HTTP: &schema.TargetHTTPSpec{
+				HealthURL:      "http://127.0.0.1:${PORT}/healthz",
+				ReadyTimeoutMS: 3000,
+				Headers:        map[string]string{"X-Health-Token": "local-ok"},
+			},
+			Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract},
+		}
+		prep, err := target.Prepare(ctx, m, manifestPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer prep.Close()
+		cas := &schema.Cassette{
+			Schema: 1,
+			Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract},
+			Steps: []schema.Step{
+				{Op: "start"},
+				{Op: "health"},
+				{Op: "fault", Kind: "timeout", TimeoutMS: 100},
+				{Op: "stop"},
+			},
+		}
+		res := target.Execute(ctx, prep, cas, target.RunOptions{StepTimeout: 5 * time.Second})
+		v := oracle.Evaluate(cas, res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+		if v.Status != schema.StatusRefuted || v.ExitCode != schema.ExitPass {
+			t.Fatalf("http ready probe with custom header expected refuted/0, got %s/%d: %s", v.Status, v.ExitCode, v.Summary)
+		}
+		sawUntriggeredStop := false
+		for _, fe := range res.FaultsApplied {
+			if fe.Kind == "timeout" && !fe.Triggered && strings.Contains(fe.Detail, "stop step") {
+				sawUntriggeredStop = true
+			}
+		}
+		if !sawUntriggeredStop {
+			t.Fatalf("expected untriggered FaultEvent when stop consumed armed timeout, got %+v", res.FaultsApplied)
+		}
+	})
+}

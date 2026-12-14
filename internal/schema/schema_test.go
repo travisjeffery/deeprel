@@ -358,6 +358,37 @@ func TestTargetManifestStrictParsingAndSchema1StaleTokens(t *testing.T) {
 		t.Fatalf("unexpected parsed manifest: %+v", parsed)
 	}
 
+	// Explicit empty step_templates.args:[] MUST survive MarshalTargetManifest -> ParseTargetManifest round-trip,
+	// while omitted args (nil) stays omitted/nil.
+	mTpl := &TargetManifest{
+		Schema:  1,
+		Kind:    "deeprel-target",
+		Name:    "tpl-args-test",
+		Adapter: TargetAdapterCLI,
+		Command: []string{"/bin/true"},
+		StepTemplates: map[string]TargetStepTemplate{
+			"*":       {Args: []string{}},
+			"omitted": {Method: "POST"},
+		},
+	}
+	rawTpl, err := MarshalTargetManifest(mTpl)
+	if err != nil {
+		t.Fatalf("MarshalTargetManifest(tpl): %v", err)
+	}
+	if !strings.Contains(string(rawTpl), `"args": []`) {
+		t.Fatalf("expected marshaled manifest to preserve explicit empty args:[], got:\n%s", string(rawTpl))
+	}
+	parsedTpl, err := ParseTargetManifest(rawTpl)
+	if err != nil {
+		t.Fatalf("ParseTargetManifest(tpl): %v", err)
+	}
+	if parsedTpl.StepTemplates["*"].Args == nil || len(parsedTpl.StepTemplates["*"].Args) != 0 {
+		t.Fatalf("expected non-nil empty Args slice for '*', got %#v", parsedTpl.StepTemplates["*"].Args)
+	}
+	if parsedTpl.StepTemplates["omitted"].Args != nil {
+		t.Fatalf("expected nil Args slice for 'omitted', got %#v", parsedTpl.StepTemplates["omitted"].Args)
+	}
+
 	// Fail-closed invalid target manifests.
 	badManifests := []struct {
 		name string
