@@ -621,3 +621,140 @@ func TestHTTPURLPathAndBinaryDiskFaultSchemaValidation(t *testing.T) {
 		t.Fatalf("expected traversal rejection on build.binary, got %v", err)
 	}
 }
+
+func TestClusterManifestAndServiceFaultSchemaValidation(t *testing.T) {
+	// Valid cluster manifest with explicit nodes and client_ports.
+	clusterManifest := &TargetManifest{
+		Schema:  1,
+		Kind:    "deeprel-target",
+		Name:    "demo-cluster",
+		Adapter: TargetAdapterCluster,
+		WorkDir: ".",
+		Build:   &TargetBuildSpec{Cmd: []string{"go", "build", "-o", "${BIN}", "."}},
+		Command: []string{"${BIN}", "daemon"},
+		Cluster: &TargetClusterSpec{
+			NodeCount: 3,
+			Nodes: []TargetClusterNodeSpec{
+				{ID: "node1"},
+				{ID: "node2"},
+				{ID: "node3"},
+			},
+			ReadyTimeoutMS:    4000,
+			ShutdownTimeoutMS: 1000,
+			ClientPorts:       true,
+			StepCmd:           []string{"${BIN}", "client"},
+			ReadyMode:         "tcp",
+		},
+	}
+	rawCM, err := MarshalTargetManifest(clusterManifest)
+	if err != nil {
+		t.Fatalf("MarshalTargetManifest cluster: %v", err)
+	}
+	parsedCM, err := ParseTargetManifest(rawCM)
+	if err != nil {
+		t.Fatalf("ParseTargetManifest cluster: %v", err)
+	}
+	if parsedCM.Adapter != TargetAdapterCluster || parsedCM.Cluster == nil || len(parsedCM.Cluster.Nodes) != 3 || !parsedCM.Cluster.ClientPorts {
+		t.Fatalf("unexpected parsed cluster manifest: %+v", parsedCM)
+	}
+
+	// Fail-closed cluster manifest rejections.
+	badManifests := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "missing_cluster_block",
+			raw:  `{"schema":1,"kind":"deeprel-target","name":"c","adapter":"cluster","command":["./bin"]}`,
+			want: "cluster",
+		},
+		{
+			name: "unknown_cluster_field",
+			raw:  `{"schema":1,"kind":"deeprel-target","name":"c","adapter":"cluster","command":["./bin"],"cluster":{"node_count":3,"bogus":true}}`,
+			want: "unknown field",
+		},
+		{
+			name: "node_count_conflict",
+			raw:  `{"schema":1,"kind":"deeprel-target","name":"c","adapter":"cluster","command":["./bin"],"cluster":{"node_count":2,"nodes":[{"id":"n1"},{"id":"n2"},{"id":"n3"}]}}`,
+			want: "conflicts",
+		},
+		{
+			name: "duplicate_node_id",
+			raw:  `{"schema":1,"kind":"deeprel-target","name":"c","adapter":"cluster","command":["./bin"],"cluster":{"nodes":[{"id":"n1"},{"id":"n1"}]}}`,
+			want: "duplicate cluster node id",
+		},
+		{
+			name: "traversal_node_id",
+			raw:  `{"schema":1,"kind":"deeprel-target","name":"c","adapter":"cluster","command":["./bin"],"cluster":{"nodes":[{"id":"../escape"}]}}`,
+			want: "must start with",
+		},
+		{
+			name: "health_path_with_tcp_ready_mode",
+			raw:  `{"schema":1,"kind":"deeprel-target","name":"c","adapter":"cluster","command":["./bin"],"cluster":{"node_count":2,"ready_mode":"tcp","health_path":"/healthz"}}`,
+			want: "health_path",
+		},
+		{
+			name: "cluster_block_on_cli",
+			raw:  `{"schema":1,"kind":"deeprel-target","name":"c","adapter":"cli","command":["./bin"],"cluster":{"node_count":2}}`,
+			want: "only valid for adapter",
+		},
+		{
+			name: "step_cmd_bin_without_build",
+			raw:  `{"schema":1,"kind":"deeprel-target","name":"c","adapter":"cluster","command":["./bin"],"cluster":{"node_count":2,"step_cmd":["${BIN}","step"]}}`,
+			want: "without build.cmd",
+		},
+	}
+	for _, tc := range badManifests {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParseTargetManifest([]byte(tc.raw)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+
+	// Compact Schema 1 token parsing for cluster & service fault primitives.
+	tokens := []struct {
+		tok   string
+		check func(Step) bool
+	}{
+		{"fault:sigkill_node:node1", func(s Step) bool { return s.Kind == "sigkill_node" && s.Key == "node1" }},
+		{"fault:isolate_node:node2", func(s Step) bool { return s.Kind == "isolate_node" && s.Key == "node2" }},
+		{"fault:block_pair:node1:node2", func(s Step) bool { return s.Kind == "block_pair" && s.Key == "node1" && s.Value == "node2" }},
+		{"fault:drop_next_conn:node1:node2:3", func(s Step) bool {
+			return s.Kind == "drop_next_conn" && s.Key == "node1" && s.Value == "node2" && s.Count == 3
+		}},
+		{"fault:delay:node2:120", func(s Step) bool { return s.Kind == "delay" && s.Key == "node2" && s.TimeoutMS == 120 }},
+		{"fault:delay:node1:node2:75", func(s Step) bool {
+			return s.Kind == "delay" && s.Key == "node1" && s.Value == "node2" && s.TimeoutMS == 75
+		}},
+		{"fault:heal_all", func(s Step) bool { return s.Kind == "heal_all" }},
+		{"fault:http_timeout:/slow:250", func(s Step) bool { return s.Kind == "http_timeout" && s.At == "/slow" && s.TimeoutMS == 250 }},
+		{"fault:http_redirect:/upstream", func(s Step) bool { return s.Kind == "http_redirect" && s.At == "/upstream" }},
+		{"fault:http_body_drop:/stream:16", func(s Step) bool { return s.Kind == "http_body_drop" && s.At == "/stream" && s.Bytes == 16 }},
+		{"fault:sql_lock_timeout:UPDATE:40", func(s Step) bool { return s.Kind == "sql_lock_timeout" && s.At == "UPDATE" && s.TimeoutMS == 40 }},
+		{"fault:sql_stale_tx:COMMIT", func(s Step) bool { return s.Kind == "sql_stale_tx" && s.At == "COMMIT" }},
+		{"fault:sql_error:unlock:bad_conn", func(s Step) bool { return s.Kind == "sql_error" && s.At == "unlock" && s.Value == "bad_conn" }},
+		{"fault:ctx_cancel:cleanup", func(s Step) bool { return s.Kind == "ctx_cancel" && s.At == "cleanup" }},
+		{"fault:ctx_deadline:lease_wait:50", func(s Step) bool { return s.Kind == "ctx_deadline" && s.At == "lease_wait" && s.TimeoutMS == 50 }},
+	}
+	for _, tc := range tokens {
+		st, err := ParseStepToken(tc.tok)
+		if err != nil {
+			t.Fatalf("ParseStepToken(%q): %v", tc.tok, err)
+		}
+		if !tc.check(st) {
+			t.Fatalf("ParseStepToken(%q) unexpected result: %+v", tc.tok, st)
+		}
+	}
+
+	// InitTargetReport with templates round-trip.
+	rawRep := `{"schema":1,"kind":"deeprel-init-target","name":"svc","adapter":"go-test","repo":".","out_dir":".deeprel","manifest_path":".deeprel/deeprel-target.json","cassettes":[],"templates":[".deeprel/templates/deeprel_service_faults_test.go.tmpl"]}`
+	rep, err := ParseInitTargetReport([]byte(rawRep))
+	if err != nil {
+		t.Fatalf("ParseInitTargetReport with templates: %v", err)
+	}
+	if len(rep.Templates) != 1 || !strings.HasSuffix(rep.Templates[0], ".tmpl") {
+		t.Fatalf("unexpected parsed templates: %+v", rep.Templates)
+	}
+}

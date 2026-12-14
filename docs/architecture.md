@@ -22,11 +22,13 @@ Its central design invariant is strict separation between **probabilistic search
 +-------------------------------------------------------------------------+
 | Stage 2: Deterministic Sandboxed Fault Verification & Shrinking         |
 |          (`deeprel init-target` | `verify` | `shrink` | `replay`)       |
-|   Declarative target adapters (`cli` | `http` | `go-test` | `rust-test`)|
+|   Declarative target adapters (`cli`|`http`|`go-test`|`rust-test`|`cluster`)
 |   Isolated subprocess sandbox (temp dir, env scrub, process-group kill) |
+|   Built-in loopback L4 TCP chaos proxy (active-socket severing)         |
 |   Real fault primitives: SIGKILL/restart, failpoints, retry/duplicate/  |
 |   reorder, partial-write/truncate/overwrite/bitflip/EPIPE/stale-socket/ |
-|   stale-lock/readonly-dir, controlled timeout                           |
+|   stale-lock/readonly-dir, L4 isolate/block/drop/delay/heal, Go service |
+|   faults (`faulttest`: HTTP/SQL/context), controlled timeout            |
 |   Pure deterministic binary oracle (ZERO LLM-as-verdict)                |
 |   Delta minimizer (ddmin) -> Cassette v1 JSON (Schema 1 interoperable)  |
 |   Go & Rust regression test generator (`--emit-test`) -> Verdict v1     |
@@ -81,6 +83,16 @@ Stage 2 executes real target subprocesses inside isolated temporary sandboxes an
   - `stale_lock`: stale lockfile/PID file containing a verified non-existent PID (`ESRCH`) or explicit marker inside `state/`.
   - `readonly_dir` / `writable_dir`: `chmod 0555` / `0755` on a validated sandbox directory (always restored to `0755` on teardown).
 - **Controlled Timeouts**: strict `context.WithTimeout` deadline with process-group `SIGKILL` reaping and post-wait process-group verification.
+- **Multi-Node Cluster & L4 TCP Chaos Proxy Primitives** (`cluster` adapter, 100% loopback stdlib `net` listeners with per-pair directed routing):
+  - `start_cluster` / `stop_cluster` / `start_node` / `stop_node` / `restart_node`: declarative multi-node daemon lifecycle with per-node persistent `DEEPREL_NODE_STATE_DIR`, TCP connect (or optional HTTP) readiness probing, and strict process-group reaping on teardown.
+  - `sigkill_node`: delivers real OS `SIGKILL` to a specific node's process group (`-pgid`) and reaps grandchildren cleanly.
+  - `isolate_node`: partitions a node from all peers (both inbound and outbound) and **immediately severs all active proxied TCP sockets** (`SetLinger(0)` + close).
+  - `block_pair`: blocks directed (or optional `bidirectional: "true"`) peer traffic `from -> to` and immediately severs matching active TCP sockets.
+  - `drop_next_conn`: arms a bounded N-shot connection reset on a link or target node, marking the fault triggered only when a connection is actually dropped.
+  - `delay`: injects bounded artificial TCP latency (`timeout_ms`) on new connections and forwarded stream chunks, waking immediately on `heal_all`, socket severing, or proxy close.
+  - `heal_all`: clears all active partitions, pending drops, and delays (recovery control step; never satisfies `require_fault_triggered: true` by itself).
+- **Go Service-Level Fault Helpers (`github.com/travisjeffery/deeprel/faulttest`)**:
+  - Stdlib-only reusable helpers wired into the `go-test` adapter via `DEEPREL_FAULT_*` and `DEEPREL_FAULT_EVENTS_FILE` for HTTP (`http_timeout`, `http_redirect` cross-host 302 with local `RedirectSink` header-leak capture, `http_body_drop` real hijacked mid-body TCP reset), SQL/lock (`sql_error`, `sql_lock_timeout`, `sql_stale_tx` via `database/sql/driver` wrapper and offline `MemoryDB` session-lock tracker), and context faults (`ctx_cancel`, `ctx_deadline`, deterministic `CancelGate`).
 
 #### Low-Friction Generic Target Onboarding (`deeprel init-target` & Target Manifest v1)
 
@@ -88,10 +100,11 @@ In addition to direct Go/binary fixtures implementing the `--op` protocol, Stage
 
 - **`cli` adapter**: runs arbitrary user binaries or scripts per step inside the isolated sandbox with scrubbed environment, `DEEPREL_STEP_*` variables, stdout-attached `closed_pipe`, stdout-triggered or failpoint `sigkill`, `duplicate`, `partial_write`/`truncate`, `stale_socket`/`stale_lock`, and controlled `timeout`.
 - **`http` adapter**: manages a loopback TCP (`127.0.0.1:${PORT}`) or sandbox Unix-socket (`http+unix://`) HTTP service process group with health polling, live `sigkill` + `restart` recovery, idempotency-header duplicate replay, torn-state recovery, stale-socket/lockfile recovery, controlled request timeouts, and strict loopback-only no-redirect transport.
-- **`go-test` adapter**: compiles a Go package test binary once offline (`go test -c`) and drives deterministic `-test.run` executions across injected faults, separating clean `--- FAIL:` assertions (confirmed, exit `1`) from pre-fault panics/crashes/flag errors (error, exit `2`) and unmatched/skipped tests (inconclusive, exit `3`).
+- **`go-test` adapter**: compiles a Go package test binary once offline (`go test -c`) and drives deterministic `-test.run` executions across injected disk/process and service-level (`faulttest`) faults, importing triggered service fault records from `DEEPREL_FAULT_EVENTS_FILE` and separating clean `--- FAIL:` assertions (confirmed, exit `1`) from pre-fault panics/crashes/flag errors (error, exit `2`) and unmatched/skipped tests (inconclusive, exit `3`).
 - **`rust-test` adapter**: compiles a Cargo test binary once offline (`cargo test --offline --no-run --message-format=json`, preserving `CARGO_HOME`, `RUSTUP_HOME`, `CARGO_TARGET_DIR`, `RUSTFLAGS`, and `pass_env`) and drives deterministic libtest executions across injected faults, separating `test ... FAILED` assertions and post-fault recovery crashes (confirmed, exit `1`) from pre-fault crashes/usage errors (error, exit `2`) and `running 0 tests` (inconclusive, exit `3`).
-- **`deeprel init-target`**: inspects a repository offline (`go/parser` AST, `Cargo.toml` package/workspace detection, and executable detection) and scaffolds `deeprel-target.json`, starter Cassette v1 files, and quickstart commands. See [docs/onboarding.md](onboarding.md).
-- **`target_contract` invariant**: deterministic built-in oracle invariant inspecting declared durable `state_files` (`json`, `jsonl`, `non_empty`, `exists`, `unique_key_field`, `balance_field`), post-fault recovery (including post-fault panics/aborts during recovery so `shrink` can minimize crash-on-recovery bugs while keeping pre-fault crashes and CLI usage errors fail-closed as exit `2`), HTTP 5xx/status contracts, Go/Rust test results, process-group cleanup (`leaked_processes == 0`), and any custom assertions. Direct on-disk faults require at least one subsequent target execution step before marking a run exercised so shrinking never produces false positives.
+- **`cluster` adapter**: manages a multi-node daemon cluster (1..16 nodes) wired through a built-in loopback L4 TCP chaos proxy mesh (`internal/tcpproxy`) with per-pair directed listeners (`from -> to`), TCP (or optional HTTP) readiness probing, `start_cluster`/`sigkill_node`/`restart_node`/`isolate_node`/`block_pair`/`drop_next_conn`/`delay`/`heal_all`, workload `step_cmd`, and strict zero-leak process-group + socket teardown (`leaked_processes == 0`, `proxy_leaked_conns == 0`).
+- **`deeprel init-target`**: inspects a repository offline (`go/parser` AST, `Cargo.toml` package/workspace detection, and executable detection) and scaffolds `deeprel-target.json`, starter Cassette v1 files (including `--kind cluster` and `--kind go-test --service-faults` Go test templates), and quickstart commands. See [docs/onboarding.md](onboarding.md).
+- **`target_contract` invariant**: deterministic built-in oracle invariant inspecting declared durable `state_files` (`json`, `jsonl`, `non_empty`, `exists`, `unique_key_field`, `balance_field`), post-fault recovery (including post-fault panics/aborts during recovery so `shrink` can minimize crash-on-recovery bugs while keeping pre-fault crashes and CLI usage errors fail-closed as exit `2`), HTTP 5xx/status contracts, Go/Rust test results, process-group and proxy socket cleanup (`leaked_processes == 0`, `proxy_leaked_conns == 0`), and any custom assertions. Direct on-disk faults and un-severed cluster partition setups require at least one subsequent execution step before marking a run exercised so shrinking never produces false positives. External and cluster harnesses can also report triggered faults via `observation.facts.faults_triggered` (positive number, boolean `true`, or non-empty triggered list), satisfying `require_fault_triggered: true` natively during `verify` and `shrink`.
 
 #### Deterministic Binary Oracle (Zero LLM-as-Verdict)
 
@@ -101,7 +114,7 @@ Verdict classification is strict and fail-closed:
 
 - **`confirmed` (exit `1`)**: ONLY when execution reaches the observation step cleanly, the observation JSON parses strictly (`schema: 1`, valid UTF-8, unique keys), `exercised == true`, any required fault precondition (`require_fault_triggered`) is satisfied, and at least one deterministic invariant rule evaluates to violated with structured expected-vs-actual evidence (including target panics/aborts occurring *after* fault injection during recovery under declarative target adapters).
 - **`refuted` (exit `0`)**: execution reaches observation cleanly, observation parses strictly, `exercised == true`, any required fault precondition was satisfied, and all applicable invariant rules hold.
-- **`inconclusive` (exit `3`)**: execution reaches observation cleanly and observation parses strictly, but `exercised == false`, `require_fault_triggered == true` with no triggered fault (enforced strictly before `confirmed` so delta shrinking can never drop a required fault into a vacuous failure), or required observation fields are absent. Never promoted to `confirmed` or `refuted`.
+- **`inconclusive` (exit `3`)**: execution reaches observation cleanly and observation parses strictly, but `exercised == false`, `require_fault_triggered == true` with no triggered fault in either `FaultsApplied` or `observation.facts.faults_triggered` (enforced strictly before `confirmed` so delta shrinking can never drop a required fault into a vacuous failure), or required observation fields are absent. Never promoted to `confirmed` or `refuted`.
 - **`error` (exit `2`)**: ANY pre-fault crash/panic/traceback (`panic:`, `panicked at`, `RUST_BACKTRACE`, `stack backtrace:`, `fatal error:`, `Traceback`, `SIGSEGV`, `SIGABRT`), CLI/driver usage error (Go `flag`, Rust `clap`, POSIX getopt, `unknown op:`, exit 2 + `Usage:`, both pre-fault and post-fault), unexpected non-zero exit before any fault, timeout during an un-faulted step, missing/malformed observation JSON, invalid cassette, sandbox failure, or stdout/file write failure. **Pre-fault crashes, usage errors, and malformed output NEVER count as `confirmed`.**
 
 #### Delta Shrinking, Cassette v1, and fault-cassette Schema 1 Interoperability
@@ -147,8 +160,9 @@ deeprel scan        [--target DIR|FILE] [--include PATTERN ...] [--max-files N]
                     [--provider-env VAR ...] [--max-summary-bytes N]
                     [--out FILE] [--json]
 
-deeprel init-target [--repo DIR] [--kind auto|cli|http|go-test|rust-test] [--name NAME]
-                    [--out DIR] [--cmd CMD] [--build-cmd CMD] [--pkg PKG]
+deeprel init-target [--repo DIR] [--kind auto|cli|http|go-test|rust-test|cluster] [--name NAME]
+                    [--out DIR] [--cmd CMD] [--build-cmd CMD] [--step-cmd CMD]
+                    [--nodes N] [--client-ports] [--service-faults] [--pkg PKG]
                     [--health-url URL] [--http-path PATH] [--http-method METHOD]
                     [--idempotency-header HEADER] [--state-files SPEC ...]
                     [--unique-key-field FIELD] [--balance-field FIELD]
