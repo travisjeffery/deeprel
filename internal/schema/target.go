@@ -966,6 +966,11 @@ func ValidateTargetManifest(m *TargetManifest) error {
 						return fmt.Errorf("cluster.nodes[%d].command references ${BIN} without build.cmd", i)
 					}
 				}
+				for _, tok := range n.Args {
+					if strings.Contains(tok, "${BIN}") {
+						return fmt.Errorf("cluster.nodes[%d].args references ${BIN} without build.cmd", i)
+					}
+				}
 			}
 			for _, tok := range m.Cluster.StepCmd {
 				if strings.Contains(tok, "${BIN}") {

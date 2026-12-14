@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -286,4 +288,281 @@ func TestContextFaultHelpersAndEnvEventsFile(t *testing.T) {
 	}
 	// Ensure sql.ErrTxDone reference compiles and standard sql package integration stays clean.
 	_ = sql.ErrTxDone
+}
+
+// strictStmtOnlyDriver omits driver.QueryerContext and driver.ExecerContext so wrappedConn
+// exercises the prepareInner + stmt.Query fallback path, and rejects Rows.Next if stmt was
+// closed prematurely (enforcing database/sql/driver.Stmt's contract).
+type strictStmtOnlyDriver struct {
+	mu       sync.Mutex
+	stmts    []*strictStmt
+	failNext bool
+}
+
+func (d *strictStmtOnlyDriver) Open(_ string) (driver.Conn, error) {
+	return &strictStmtOnlyConn{drv: d}, nil
+}
+
+type strictStmtOnlyConn struct {
+	drv *strictStmtOnlyDriver
+}
+
+func (c *strictStmtOnlyConn) Prepare(query string) (driver.Stmt, error) {
+	st := &strictStmt{drv: c.drv, query: query}
+	c.drv.mu.Lock()
+	c.drv.stmts = append(c.drv.stmts, st)
+	c.drv.mu.Unlock()
+	return st, nil
+}
+func (c *strictStmtOnlyConn) Close() error              { return nil }
+func (c *strictStmtOnlyConn) Begin() (driver.Tx, error) { return strictTx{}, nil }
+
+type strictTx struct{}
+
+func (strictTx) Commit() error   { return nil }
+func (strictTx) Rollback() error { return nil }
+
+type strictStmt struct {
+	drv    *strictStmtOnlyDriver
+	query  string
+	closed atomic.Bool
+}
+
+func (s *strictStmt) Close() error {
+	s.closed.Store(true)
+	return nil
+}
+func (s *strictStmt) NumInput() int { return -1 }
+func (s *strictStmt) Exec(_ []driver.Value) (driver.Result, error) {
+	if s.closed.Load() {
+		return nil, errors.New("stmt closed before Exec")
+	}
+	return driver.RowsAffected(1), nil
+}
+func (s *strictStmt) Query(_ []driver.Value) (driver.Rows, error) {
+	if s.closed.Load() {
+		return nil, errors.New("stmt closed before Query")
+	}
+	if strings.Contains(s.query, "FAIL_QUERY") {
+		return nil, errors.New("simulated query error")
+	}
+	return &strictRows{stmt: s, vals: []string{"alpha", "beta"}}, nil
+}
+
+type strictRows struct {
+	stmt *strictStmt
+	vals []string
+	idx  int
+}
+
+func (r *strictRows) Columns() []string { return []string{"v"} }
+func (r *strictRows) Close() error      { return nil }
+func (r *strictRows) Next(dest []driver.Value) error {
+	if r.stmt.closed.Load() {
+		return errors.New("driver.Stmt contract violated: stmt closed while Rows still in use")
+	}
+	if r.idx >= len(r.vals) {
+		return io.EOF
+	}
+	dest[0] = r.vals[r.idx]
+	r.idx++
+	return nil
+}
+
+func TestSQLInjectorQueryContextStmtOnlyDriverRowsLifecycle(t *testing.T) {
+	drv := &strictStmtOnlyDriver{}
+	ctrl := NewController() // zero faults armed
+	inj := NewSQLInjector(ctrl)
+	db := sql.OpenDB(inj.WrapConnector(ConnectorFromDriver(drv, "strict-dsn")))
+	defer db.Close()
+
+	rows, err := db.QueryContext(context.Background(), "SELECT v FROM items")
+	if err != nil {
+		t.Fatalf("QueryContext on stmt-only driver failed: %v", err)
+	}
+	var got []string
+	for rows.Next() {
+		drv.mu.Lock()
+		st := drv.stmts[len(drv.stmts)-1]
+		drv.mu.Unlock()
+		if st.closed.Load() {
+			t.Fatal("stmt was closed prematurely while scanning rows")
+		}
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			t.Fatalf("Scan failed: %v", err)
+		}
+		got = append(got, v)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows.Err: %v", err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatalf("rows.Close: %v", err)
+	}
+	if len(got) != 2 || got[0] != "alpha" || got[1] != "beta" {
+		t.Fatalf("unexpected scanned rows: %+v", got)
+	}
+	drv.mu.Lock()
+	firstStmt := drv.stmts[0]
+	drv.mu.Unlock()
+	if !firstStmt.closed.Load() {
+		t.Fatal("expected stmt to be closed once rows.Close() completed")
+	}
+
+	// Query failure path must still close the prepared stmt immediately (no leak).
+	if _, err := db.QueryContext(context.Background(), "SELECT FAIL_QUERY"); err == nil {
+		t.Fatal("expected simulated query error")
+	}
+	drv.mu.Lock()
+	errStmt := drv.stmts[len(drv.stmts)-1]
+	drv.mu.Unlock()
+	if !errStmt.closed.Load() {
+		t.Fatal("expected stmt to be closed immediately when stmt.Query fails")
+	}
+}
+
+func TestContextFaultRecordingOrderingAndContract(t *testing.T) {
+	t.Run("cancel_gate_records_before_unblocking_waiters", func(t *testing.T) {
+		for iter := 0; iter < 40; iter++ {
+			eventsFile := filepath.Join(t.TempDir(), "events.jsonl")
+			t.Setenv(EnvFaultEventsFile, eventsFile)
+			ctrl := NewController(ArmedSpec{Kind: KindCtxCancel, At: "gate", Count: 1})
+			gate := NewCancelGate(context.Background(), ctrl, "gate", 1)
+
+			var wg sync.WaitGroup
+			errCh := make(chan error, 8)
+			for w := 0; w < 4; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-gate.Ctx().Done()
+					if ctrl.TriggeredCount() == 0 {
+						errCh <- errors.New("waiter woke on <-gate.Ctx().Done() before RecordTriggered completed")
+						return
+					}
+					raw, err := os.ReadFile(eventsFile)
+					if err != nil || !strings.Contains(string(raw), `"kind":"ctx_cancel"`) {
+						errCh <- errors.New("events file missing ctx_cancel record when waiter woke")
+						return
+					}
+				}()
+			}
+			// Concurrent tickers must also see completed trigger and canceled state.
+			for w := 0; w < 2; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					if gate.Tick() {
+						if ctrl.TriggeredCount() == 0 || !errors.Is(gate.Ctx().Err(), context.Canceled) {
+							errCh <- errors.New("Tick() returned true before RecordTriggered + cancel completed")
+						}
+					}
+				}()
+			}
+			wg.Wait()
+			gate.Close()
+			close(errCh)
+			for err := range errCh {
+				t.Fatalf("iter %d: %v", iter, err)
+			}
+		}
+	})
+
+	t.Run("deadline_after_honors_context_contract_and_records_before_done", func(t *testing.T) {
+		for iter := 0; iter < 30; iter++ {
+			eventsFile := filepath.Join(t.TempDir(), "events.jsonl")
+			t.Setenv(EnvFaultEventsFile, eventsFile)
+			ctrl := NewController()
+			ctx, cancel := DeadlineAfter(context.Background(), ctrl, "dl", 5*time.Millisecond)
+
+			var wg sync.WaitGroup
+			errCh := make(chan error, 8)
+			// Tight poller verifies Context.Err() is NEVER non-nil while Done() is still open,
+			// and once non-nil, TriggeredCount() >= 1 and disk event is already persisted.
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					if err := ctx.Err(); err != nil {
+						select {
+						case <-ctx.Done():
+						default:
+							errCh <- errors.New("DeadlineAfter violated Context.Err contract: non-nil Err while Done is open")
+							return
+						}
+						if !errors.Is(err, context.DeadlineExceeded) {
+							errCh <- errors.New("DeadlineAfter returned wrong error: " + err.Error())
+							return
+						}
+						if ctrl.TriggeredCount() == 0 {
+							errCh <- errors.New("poller observed Err()!=nil before RecordTriggered completed")
+							return
+						}
+						raw, rerr := os.ReadFile(eventsFile)
+						if rerr != nil || !strings.Contains(string(raw), `"kind":"ctx_deadline"`) {
+							errCh <- errors.New("events file missing ctx_deadline when Err()!=nil")
+							return
+						}
+						return
+					}
+					select {
+					case <-ctx.Done():
+						if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+							errCh <- errors.New("Done closed without context.DeadlineExceeded")
+							return
+						}
+						if ctrl.TriggeredCount() == 0 {
+							errCh <- errors.New("waiter woke on Done before RecordTriggered completed")
+							return
+						}
+						raw, rerr := os.ReadFile(eventsFile)
+						if rerr != nil || !strings.Contains(string(raw), `"kind":"ctx_deadline"`) {
+							errCh <- errors.New("events file missing ctx_deadline when Done closed")
+							return
+						}
+						return
+					default:
+					}
+				}
+			}()
+			wg.Wait()
+			cancel()
+			close(errCh)
+			for err := range errCh {
+				t.Fatalf("iter %d: %v", iter, err)
+			}
+		}
+	})
+
+	t.Run("wrap_transport_body_prefix_and_concurrent_close", func(t *testing.T) {
+		wantPrefix := `{"custom_prefix":"longer_than_sixteen_bytes"}`
+		ctrl := NewController(ArmedSpec{Kind: KindHTTPBodyDrop, At: "/stream"})
+		tr := WrapTransport(http.DefaultTransport, ctrl, WithBodyDropPrefix([]byte(wantPrefix)))
+		req, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1/stream", nil)
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("RoundTrip failed: %v", err)
+		}
+		buf, readErr := io.ReadAll(resp.Body)
+		if !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			t.Fatalf("expected io.ErrUnexpectedEOF, got %v", readErr)
+		}
+		if string(buf) != wantPrefix {
+			t.Fatalf("expected full custom body prefix %q, got %q", wantPrefix, string(buf))
+		}
+		// Concurrent Read and Close on bodyDropReadCloser must be data-race free.
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			var b [8]byte
+			_, _ = resp.Body.Read(b[:])
+		}()
+		go func() {
+			defer wg.Done()
+			_ = resp.Body.Close()
+		}()
+		wg.Wait()
+	})
 }

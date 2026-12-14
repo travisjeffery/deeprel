@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -103,10 +104,11 @@ func newClusterRuntime(
 	if cs.ClientPorts {
 		portsNeeded *= 2
 	}
-	ports, err := allocateDistinctLoopbackPorts(portsNeeded)
+	ports, releasePorts, err := reserveDistinctLoopbackPorts(portsNeeded)
 	if err != nil {
 		return nil, err
 	}
+	defer releasePorts()
 
 	nodeOrder := make([]string, 0, len(specs))
 	nodes := make(map[string]*clusterNodeState, len(specs))
@@ -142,6 +144,9 @@ func newClusterRuntime(
 	if err != nil {
 		return nil, fmt.Errorf("start cluster L4 TCP chaos proxy: %w", err)
 	}
+	// Release reserved node/client loopback listeners only after tcpproxy.New
+	// has bound all N*(N-1) proxy listeners so ephemeral ports cannot collide.
+	releasePorts()
 
 	topo := clusterTopologyDoc{Nodes: make(map[string]clusterTopologyNode, len(nodeOrder))}
 	for _, id := range nodeOrder {
@@ -210,28 +215,30 @@ func newClusterRuntime(
 	}, nil
 }
 
-func allocateDistinctLoopbackPorts(n int) ([]int, error) {
+func reserveDistinctLoopbackPorts(n int) ([]int, func(), error) {
 	if n <= 0 {
-		return nil, nil
+		return nil, func() {}, nil
 	}
 	listeners := make([]net.Listener, 0, n)
 	ports := make([]int, 0, n)
-	closeAll := func() {
-		for _, ln := range listeners {
-			_ = ln.Close()
-		}
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			for _, ln := range listeners {
+				_ = ln.Close()
+			}
+		})
 	}
 	for i := 0; i < n; i++ {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
-			closeAll()
-			return nil, fmt.Errorf("allocate cluster loopback port %d/%d: %w", i+1, n, err)
+			release()
+			return nil, nil, fmt.Errorf("allocate cluster loopback port %d/%d: %w", i+1, n, err)
 		}
 		listeners = append(listeners, ln)
 		ports = append(ports, ln.Addr().(*net.TCPAddr).Port)
 	}
-	closeAll()
-	return ports, nil
+	return ports, release, nil
 }
 
 func sanitizeNodeEnvKey(id string) string {
@@ -510,19 +517,21 @@ func (cr *clusterRuntime) startNode(ctx context.Context, nodeID string, base map
 
 	readyErr := cr.waitNodeReady(ctx, ns, srv)
 	if readyErr != nil {
+		exitedBeforeStop := srv.done
+		preStopExitErr := srv.exitErr
+		if leaked := stopHTTPServer(srv, cr.shutdownTimeout, true); leaked {
+			tracker.leakedProcesses++
+		}
 		stderr := srv.stderrBuf.String()
 		stdout := srv.stdoutBuf.String()
 		combined := strings.TrimSpace(stderr)
 		if combined == "" {
 			combined = strings.TrimSpace(stdout)
 		}
-		if leaked := stopHTTPServer(srv, cr.shutdownTimeout, true); leaked {
-			tracker.leakedProcesses++
-		}
 		if ctx.Err() != nil {
 			return fmt.Errorf("cluster node %q startup canceled: %w", nodeID, ctx.Err())
 		}
-		if detectUsageError(stderr, extractExitCode(srv.exitErr)) {
+		if detectUsageError(stderr, extractExitCode(preStopExitErr)) {
 			return fmt.Errorf("cluster node %q usage/flag error: %s", nodeID, trimPreview(stderr))
 		}
 		if sig := detectCrashSignature(stderr + "\n" + stdout); sig != "" {
@@ -534,14 +543,14 @@ func (cr *clusterRuntime) startNode(ctx context.Context, nodeID string, base map
 			}
 			return fmt.Errorf("cluster node %q crashed during startup (%s): %s", nodeID, sig, trimPreview(combined))
 		}
-		if srv.done && isSignaledExit(srv.exitErr) {
+		if exitedBeforeStop && isSignaledExit(preStopExitErr) {
 			if tracker.anyFaultTriggered {
 				tracker.pendingOnDiskRecovery = false
 				tracker.pendingClusterFaultStep = false
-				recordPostFaultCrash(tracker, fmt.Sprintf("cluster node %q terminated by signal during post-fault startup (%v): %s", nodeID, srv.exitErr, trimPreview(combined)))
+				recordPostFaultCrash(tracker, fmt.Sprintf("cluster node %q terminated by signal during post-fault startup (%v): %s", nodeID, preStopExitErr, trimPreview(combined)))
 				return nil
 			}
-			return fmt.Errorf("cluster node %q terminated by signal during startup: %v: %s", nodeID, srv.exitErr, trimPreview(combined))
+			return fmt.Errorf("cluster node %q terminated by signal during startup: %v: %s", nodeID, preStopExitErr, trimPreview(combined))
 		}
 		if tracker.anyFaultTriggered {
 			tracker.pendingOnDiskRecovery = false
@@ -1122,6 +1131,7 @@ func (cr *clusterRuntime) runClusterStep(
 		if err := cr.startNode(ctx, nodeID, bVars, tracker); err != nil {
 			return schema.FaultEvent{}, false, err
 		}
+		cr.syncProxyFaults(*faultsApplied, tracker)
 		return untriggeredArmed("restart_node step did not trigger armed fault")
 
 	case "sigkill_node", "isolate_node", "block_pair", "drop_next_conn", "delay", "heal_all":
@@ -1188,7 +1198,7 @@ func (cr *clusterRuntime) runClusterStep(
 
 	cr.syncProxyFaults(*faultsApplied, tracker)
 	newRecs, _ := readNewFaultEvents(cr.faultEventsPath, beforeOffset)
-	ev, hasEv := applyRecordedServiceFaultEvents(stepIdx, activeFault, sr, newRecs, tracker)
+	svcEv, svcHasEv := applyRecordedServiceFaultEvents(stepIdx, activeFault, sr, newRecs, tracker)
 
 	tracker.stepsExecuted++
 	tracker.pendingOnDiskRecovery = false
@@ -1198,12 +1208,45 @@ func (cr *clusterRuntime) runClusterStep(
 		return schema.FaultEvent{}, false, fmt.Errorf("step %d (%s) cluster step_cmd usage/flag error: %s", stepIdx, st.Op, trimPreview(sr.Stderr))
 	}
 	if sig := detectCrashSignature(sr.Stderr); sig != "" {
-		faultActive := tracker.anyFaultTriggered || (hasEv && ev.Triggered)
+		faultActive := tracker.anyFaultTriggered || (activeFault != nil && sr.FaultTriggered) || (svcHasEv && svcEv.Triggered)
 		if !faultActive {
 			return schema.FaultEvent{}, false, fmt.Errorf("step %d (%s) cluster step_cmd emitted crash/traceback (%s): %s", stepIdx, st.Op, sig, trimPreview(sr.Stderr))
 		}
+		ev := svcEv
+		hasEv := svcHasEv
+		if !hasEv && activeFault != nil {
+			hasEv = true
+			ev = schema.FaultEvent{
+				StepIndex: activeFault.stepIndex,
+				Kind:      activeFault.step.Kind,
+				At:        activeFault.step.At,
+				Path:      activeFault.step.Path,
+				Triggered: sr.FaultTriggered,
+				Detail:    sr.FaultDetail,
+			}
+			if sr.FaultTriggered {
+				tracker.anyFaultTriggered = true
+			}
+		}
 		recordPostFaultCrash(tracker, fmt.Sprintf("step %d (%s) cluster step_cmd crashed after fault (%s): %s", stepIdx, st.Op, sig, trimPreview(sr.Stderr)))
 		return ev, hasEv, nil
+	}
+
+	ev := svcEv
+	hasEv := svcHasEv
+	if activeFault != nil && !fault.IsServiceFaultKind(activeFault.step.Kind) {
+		hasEv = true
+		ev = schema.FaultEvent{
+			StepIndex: activeFault.stepIndex,
+			Kind:      activeFault.step.Kind,
+			At:        activeFault.step.At,
+			Path:      activeFault.step.Path,
+			Triggered: sr.FaultTriggered,
+			Detail:    sr.FaultDetail,
+		}
+		if sr.FaultTriggered {
+			tracker.anyFaultTriggered = true
+		}
 	}
 
 	if err := cr.checkRunningNodes(tracker); err != nil {
@@ -1225,8 +1268,31 @@ func (cr *clusterRuntime) runClusterStep(
 				return ev, true, nil
 			}
 		case fault.KindFailpoint:
-			if sr.TimedOut || sr.KilledBySIGKILL || sr.Signal != 0 {
-				return ev, true, fmt.Errorf("step %d (%s) terminated abnormally after failpoint", stepIdx, st.Op)
+			if sr.TimedOut {
+				return ev, true, fmt.Errorf("step %d (%s) timed out unexpectedly after failpoint activation", stepIdx, st.Op)
+			}
+			if sr.KilledBySIGKILL || sr.Signal != 0 {
+				return ev, true, fmt.Errorf("step %d (%s) terminated abnormally after failpoint activation (signal=%v)", stepIdx, st.Op, sr.Signal)
+			}
+			recordInDoubtStep(tracker, st)
+			return ev, true, nil
+		case fault.KindClosedPipe:
+			if sr.TimedOut {
+				return ev, true, fmt.Errorf("step %d (%s) timed out unexpectedly after closed_pipe activation", stepIdx, st.Op)
+			}
+			tracker.epipeRuns++
+			if sr.Signal != 0 {
+				if sr.Signal == syscall.SIGPIPE && activeFault.step.At == "" {
+					tracker.epipeSignaledSIGPIPE++
+					recordInDoubtStep(tracker, st)
+					return ev, true, nil
+				}
+				return ev, true, fmt.Errorf("step %d (%s) terminated unexpectedly by signal %v after closed_pipe", stepIdx, st.Op, sr.Signal)
+			}
+			if sr.ExitCode == 0 {
+				tracker.epipeSilentZeroExits++
+			} else {
+				tracker.epipeNonZeroExits++
 			}
 			recordInDoubtStep(tracker, st)
 			return ev, true, nil

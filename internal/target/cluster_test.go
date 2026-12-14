@@ -988,3 +988,167 @@ EOF
 		t.Fatalf("unexpected shrunk steps: %+v", sres.Cassette.Steps)
 	}
 }
+
+func TestClusterStepCmdNonServiceFaultAccounting(t *testing.T) {
+	ctx := context.Background()
+	work := t.TempDir()
+
+	// Lightweight loopback TCP daemon so start_cluster passes readiness cleanly.
+	nodeSrc := `package main
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"os/signal"
+	"syscall"
+)
+
+func main() {
+	addr := os.Getenv("DEEPREL_NODE_ADDR")
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "listen failed: %v\n", err)
+		os.Exit(1)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	<-sigCh
+}
+`
+	if err := os.WriteFile(filepath.Join(work, "go.mod"), []byte("module example.com/stepfaultcluster\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "main.go"), []byte(nodeSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stepScript := filepath.Join(work, "step.sh")
+	stepSrc := `#!/bin/sh
+set -eu
+case "$DEEPREL_STEP_OP" in
+  slow_write)
+    echo "in-flight" > "$DEEPREL_STATE_DIR/in_flight"
+    sleep 5
+    ;;
+  pipe_write)
+    echo "pipe-payload-line"
+    ;;
+  verify_post)
+    if [ "${DEEPREL_MODE:-buggy}" = "buggy" ] && [ -f "$DEEPREL_STATE_DIR/in_flight" ]; then
+      echo "post-fault reconciliation failed after timed-out write" >&2
+      exit 1
+    fi
+    ;;
+esac
+`
+	if err := os.WriteFile(stepScript, []byte(stepSrc), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	m := &schema.TargetManifest{
+		Schema:  1,
+		Kind:    "deeprel-target",
+		Name:    "cluster-step-nonservice-fault",
+		Adapter: schema.TargetAdapterCluster,
+		WorkDir: work,
+		Build:   &schema.TargetBuildSpec{Cmd: []string{"go", "build", "-o", "${BIN}", "."}},
+		Command: []string{"${BIN}"},
+		Cluster: &schema.TargetClusterSpec{
+			NodeCount: 2,
+			ReadyMode: "tcp",
+			StepCmd:   []string{stepScript},
+		},
+		Oracle: &schema.OracleSpec{
+			Invariant:             oracle.InvariantTargetContract,
+			RequireFaultTriggered: true,
+		},
+	}
+	mPath := filepath.Join(work, "deeprel-target.json")
+	rawM, err := schema.MarshalTargetManifest(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mPath, append(rawM, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	prep, err := target.Prepare(ctx, m, mPath)
+	if err != nil {
+		t.Fatalf("Prepare cluster step fault target: %v", err)
+	}
+	defer prep.Close()
+
+	// 1. Armed fault:timeout on cluster.step_cmd must populate FaultEvent{Kind:"timeout", Triggered:true}
+	// and set tracker.anyFaultTriggered so post-fault verify_post failure confirms (exit 1), not exit 3 or exit 2.
+	timeoutCas := &schema.Cassette{
+		Schema:  1,
+		ID:      "cluster-step-timeout",
+		Fixture: m.Name,
+		Oracle:  m.Oracle,
+		Steps: []schema.Step{
+			{Op: "start_cluster"},
+			{Op: "fault", Kind: "timeout", TimeoutMS: 120},
+			{Op: "slow_write"},
+			{Op: "verify_post"},
+		},
+	}
+	buggyRes := target.Execute(ctx, prep, timeoutCas, target.RunOptions{Mode: "buggy", StepTimeout: 5 * time.Second})
+	buggyVerdict := oracle.Evaluate(target.EffectiveCassetteForOracle(timeoutCas, m), buggyRes.Observation, buggyRes.FaultsApplied, buggyRes.HarnessErr, buggyRes.ErrorDetail, buggyRes.Duration.Milliseconds())
+	if buggyVerdict.Status != schema.StatusConfirmed || buggyVerdict.ExitCode != schema.ExitConfirmed {
+		t.Fatalf("expected confirmed/1 for post-timeout cluster step failure, got %s/%d: %s (faults=%+v)", buggyVerdict.Status, buggyVerdict.ExitCode, buggyVerdict.Summary, buggyRes.FaultsApplied)
+	}
+	foundTimeout := false
+	for _, fe := range buggyRes.FaultsApplied {
+		if fe.Kind == "timeout" && fe.Triggered {
+			foundTimeout = true
+		}
+	}
+	if !foundTimeout {
+		t.Fatalf("expected triggered timeout FaultEvent in FaultsApplied, got %+v", buggyRes.FaultsApplied)
+	}
+
+	// Fixed negative control after triggered timeout must be refuted (exit 0), not inconclusive (exit 3).
+	fixedRes := target.Execute(ctx, prep, timeoutCas, target.RunOptions{Mode: "fixed", StepTimeout: 5 * time.Second})
+	fixedVerdict := oracle.Evaluate(target.EffectiveCassetteForOracle(timeoutCas, m), fixedRes.Observation, fixedRes.FaultsApplied, fixedRes.HarnessErr, fixedRes.ErrorDetail, fixedRes.Duration.Milliseconds())
+	if fixedVerdict.Status != schema.StatusRefuted || fixedVerdict.ExitCode != schema.ExitPass {
+		t.Fatalf("expected refuted/0 for fixed cluster step after timeout, got %s/%d: %s (faults=%+v)", fixedVerdict.Status, fixedVerdict.ExitCode, fixedVerdict.Summary, fixedRes.FaultsApplied)
+	}
+
+	// 2. Armed fault:closed_pipe on cluster.step_cmd must also record Triggered:true cleanly.
+	pipeCas := &schema.Cassette{
+		Schema:  1,
+		ID:      "cluster-step-closed-pipe",
+		Fixture: m.Name,
+		Oracle:  m.Oracle,
+		Steps: []schema.Step{
+			{Op: "start_cluster"},
+			{Op: "fault", Kind: "closed_pipe"},
+			{Op: "pipe_write"},
+		},
+	}
+	pipeRes := target.Execute(ctx, prep, pipeCas, target.RunOptions{Mode: "fixed", StepTimeout: 5 * time.Second})
+	pipeVerdict := oracle.Evaluate(target.EffectiveCassetteForOracle(pipeCas, m), pipeRes.Observation, pipeRes.FaultsApplied, pipeRes.HarnessErr, pipeRes.ErrorDetail, pipeRes.Duration.Milliseconds())
+	if pipeVerdict.Status != schema.StatusRefuted || pipeVerdict.ExitCode != schema.ExitPass {
+		t.Fatalf("expected refuted/0 for cluster step closed_pipe, got %s/%d: %s (faults=%+v)", pipeVerdict.Status, pipeVerdict.ExitCode, pipeVerdict.Summary, pipeRes.FaultsApplied)
+	}
+	foundPipe := false
+	for _, fe := range pipeRes.FaultsApplied {
+		if fe.Kind == "closed_pipe" && fe.Triggered {
+			foundPipe = true
+		}
+	}
+	if !foundPipe {
+		t.Fatalf("expected triggered closed_pipe FaultEvent in FaultsApplied, got %+v", pipeRes.FaultsApplied)
+	}
+}

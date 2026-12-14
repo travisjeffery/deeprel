@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -425,7 +426,11 @@ func (ft *faultRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 	if spec, ok := ft.ctrl.Consume(KindHTTPBodyDrop, path); ok {
 		prefixLen := spec.Bytes
 		if prefixLen <= 0 {
-			prefixLen = 16
+			if len(ft.cfg.bodyPrefix) > 0 {
+				prefixLen = len(ft.cfg.bodyPrefix)
+			} else {
+				prefixLen = 16
+			}
 		}
 		prefix := buildPartialBodyPrefix(ft.cfg.bodyPrefix, prefixLen)
 		declaredLen := int64(len(prefix) + 4096)
@@ -468,11 +473,11 @@ func (ft *faultRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 
 type bodyDropReadCloser struct {
 	prefix *bytes.Reader
-	closed bool
+	closed atomic.Bool
 }
 
 func (b *bodyDropReadCloser) Read(p []byte) (int, error) {
-	if b.closed {
+	if b.closed.Load() {
 		return 0, io.ErrClosedPipe
 	}
 	if b.prefix.Len() > 0 {
@@ -485,6 +490,6 @@ func (b *bodyDropReadCloser) Read(p []byte) (int, error) {
 }
 
 func (b *bodyDropReadCloser) Close() error {
-	b.closed = true
+	b.closed.Store(true)
 	return nil
 }

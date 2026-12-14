@@ -34,29 +34,29 @@ func ContextFromController(parent context.Context, ctrl *Controller, label strin
 }
 
 // CanceledContext returns a context that is already canceled (context.Canceled)
-// and records a ctx_cancel fault activation on ctrl.
+// and records a ctx_cancel fault activation on ctrl before canceling.
 func CanceledContext(parent context.Context, ctrl *Controller, label string) context.Context {
 	if parent == nil {
 		parent = context.Background()
 	}
 	ctx, cancel := context.WithCancel(parent)
-	cancel()
 	if ctrl != nil {
 		ctrl.RecordTriggered(KindCtxCancel, label, "injected immediate context cancellation")
 	}
+	cancel()
 	return ctx
 }
 
 // ExpiredContext returns a context whose deadline has already passed (context.DeadlineExceeded)
-// and records a ctx_deadline fault activation on ctrl.
+// and records a ctx_deadline fault activation on ctrl before expiring.
 func ExpiredContext(parent context.Context, ctrl *Controller, label string) (context.Context, context.CancelFunc) {
 	if parent == nil {
 		parent = context.Background()
 	}
-	ctx, cancel := context.WithDeadline(parent, time.Now().Add(-time.Second))
 	if ctrl != nil {
 		ctrl.RecordTriggered(KindCtxDeadline, label, "injected already-expired context deadline")
 	}
+	ctx, cancel := context.WithDeadline(parent, time.Now().Add(-time.Second))
 	return ctx, cancel
 }
 
@@ -73,6 +73,8 @@ func CancelAfter(parent context.Context, ctrl *Controller, label string, delay t
 	stopCh := make(chan struct{})
 	doneCh := make(chan struct{})
 	var stopOnce sync.Once
+	var mu sync.Mutex
+	state := 0 // 0=active, 1=triggered, 2=cleaned
 
 	go func() {
 		defer close(doneCh)
@@ -80,10 +82,15 @@ func CancelAfter(parent context.Context, ctrl *Controller, label string, delay t
 		defer timer.Stop()
 		select {
 		case <-timer.C:
-			if ctrl != nil {
-				ctrl.RecordTriggered(KindCtxCancel, label, fmt.Sprintf("injected context cancellation after %dms", delay.Milliseconds()))
+			mu.Lock()
+			if state == 0 && parent.Err() == nil {
+				if ctrl != nil {
+					ctrl.RecordTriggered(KindCtxCancel, label, fmt.Sprintf("injected context cancellation after %dms", delay.Milliseconds()))
+				}
+				state = 1
+				cancel()
 			}
-			cancel()
+			mu.Unlock()
 		case <-stopCh:
 		case <-parent.Done():
 		}
@@ -92,7 +99,12 @@ func CancelAfter(parent context.Context, ctrl *Controller, label string, delay t
 	cleanup := func() {
 		stopOnce.Do(func() {
 			close(stopCh)
-			cancel()
+			mu.Lock()
+			if state == 0 {
+				state = 2
+				cancel()
+			}
+			mu.Unlock()
 			<-doneCh
 		})
 	}
@@ -113,10 +125,14 @@ func (d *deadlineContext) Deadline() (time.Time, bool) {
 }
 
 func (d *deadlineContext) Err() error {
+	err := d.Context.Err()
+	if err == nil {
+		return nil
+	}
 	if d.expired.Load() {
 		return context.DeadlineExceeded
 	}
-	return d.Context.Err()
+	return err
 }
 
 // DeadlineAfter returns a context with a bounded deadline of delay, recording a ctx_deadline
@@ -139,6 +155,8 @@ func DeadlineAfter(parent context.Context, ctrl *Controller, label string, delay
 	stopCh := make(chan struct{})
 	doneCh := make(chan struct{})
 	var stopOnce sync.Once
+	var mu sync.Mutex
+	state := 0 // 0=active, 1=expired, 2=canceled
 
 	go func() {
 		defer close(doneCh)
@@ -146,11 +164,16 @@ func DeadlineAfter(parent context.Context, ctrl *Controller, label string, delay
 		defer timer.Stop()
 		select {
 		case <-timer.C:
-			expired.Store(true)
-			if ctrl != nil {
-				ctrl.RecordTriggered(KindCtxDeadline, label, fmt.Sprintf("injected context deadline exceeded after %dms", delay.Milliseconds()))
+			mu.Lock()
+			if state == 0 && parent.Err() == nil {
+				if ctrl != nil {
+					ctrl.RecordTriggered(KindCtxDeadline, label, fmt.Sprintf("injected context deadline exceeded after %dms", delay.Milliseconds()))
+				}
+				expired.Store(true)
+				state = 1
+				cancel()
 			}
-			cancel()
+			mu.Unlock()
 		case <-stopCh:
 		case <-parent.Done():
 		}
@@ -159,7 +182,12 @@ func DeadlineAfter(parent context.Context, ctrl *Controller, label string, delay
 	cleanup := func() {
 		stopOnce.Do(func() {
 			close(stopCh)
-			cancel()
+			mu.Lock()
+			if state == 0 {
+				state = 2
+				cancel()
+			}
+			mu.Unlock()
 			<-doneCh
 		})
 	}
@@ -169,14 +197,15 @@ func DeadlineAfter(parent context.Context, ctrl *Controller, label string, delay
 // CancelGate cancels a context synchronously on the Nth deterministic Tick() call,
 // avoiding time.Sleep races in singleflight, lock-wait, and cleanup cancellation tests.
 type CancelGate struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	ctrl     *Controller
-	label    string
-	armed    bool
-	target   int64
-	calls    atomic.Int64
-	canceled atomic.Bool
+	ctx        context.Context
+	cancel     context.CancelFunc
+	ctrl       *Controller
+	label      string
+	armed      bool
+	target     int64
+	calls      atomic.Int64
+	canceled   atomic.Bool
+	cancelOnce sync.Once
 }
 
 // NewCancelGate creates a deterministic call-counted cancellation gate.
@@ -222,11 +251,15 @@ func (g *CancelGate) Tick() bool {
 		return false
 	}
 	n := g.calls.Add(1)
-	if n >= g.target && g.canceled.CompareAndSwap(false, true) {
-		g.cancel()
-		if g.ctrl != nil {
-			g.ctrl.RecordTriggered(KindCtxCancel, g.label, fmt.Sprintf("injected synchronous context cancel on call %d", n))
-		}
+	if n >= g.target {
+		g.cancelOnce.Do(func() {
+			if g.ctrl != nil {
+				g.ctrl.RecordTriggered(KindCtxCancel, g.label, fmt.Sprintf("injected synchronous context cancel on call %d", n))
+			}
+			g.canceled.Store(true)
+			g.cancel()
+		})
+		return true
 	}
 	return g.canceled.Load()
 }

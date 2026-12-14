@@ -757,4 +757,10 @@ func TestClusterManifestAndServiceFaultSchemaValidation(t *testing.T) {
 	if len(rep.Templates) != 1 || !strings.HasSuffix(rep.Templates[0], ".tmpl") {
 		t.Fatalf("unexpected parsed templates: %+v", rep.Templates)
 	}
+
+	// Reject ${BIN} in cluster.nodes[i].args when build is nil.
+	badClusterNodeArgs := `{"schema":1,"kind":"deeprel-target","name":"c","adapter":"cluster","command":["/bin/true"],"cluster":{"nodes":[{"id":"node1","args":["--bin=${BIN}"]}]}}`
+	if _, err := ParseTargetManifest([]byte(badClusterNodeArgs)); err == nil || !strings.Contains(err.Error(), "cluster.nodes[0].args") {
+		t.Fatalf("expected cluster.nodes[0].args ${BIN} error without build.cmd, got %v", err)
+	}
 }

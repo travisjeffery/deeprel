@@ -400,15 +400,55 @@ func (c *wrappedConn) QueryContext(ctx context.Context, query string, args []dri
 	if err != nil {
 		return nil, err
 	}
-	defer stmt.Close()
+	var rows driver.Rows
 	if sc, ok := stmt.(driver.StmtQueryContext); ok {
-		return sc.QueryContext(ctx, args)
+		rows, err = sc.QueryContext(ctx, args)
+	} else {
+		var vals []driver.Value
+		vals, err = namedValuesToValues(args)
+		if err == nil {
+			rows, err = stmt.Query(vals)
+		}
 	}
-	vals, err := namedValuesToValues(args)
 	if err != nil {
+		_ = stmt.Close()
 		return nil, err
 	}
-	return stmt.Query(vals)
+	return &stmtClosingRows{Rows: rows, stmt: stmt}, nil
+}
+
+type stmtClosingRows struct {
+	driver.Rows
+	stmt      driver.Stmt
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (r *stmtClosingRows) Close() error {
+	r.closeOnce.Do(func() {
+		rowErr := r.Rows.Close()
+		stmtErr := r.stmt.Close()
+		if rowErr != nil {
+			r.closeErr = rowErr
+		} else {
+			r.closeErr = stmtErr
+		}
+	})
+	return r.closeErr
+}
+
+func (r *stmtClosingRows) HasNextResultSet() bool {
+	if nr, ok := r.Rows.(driver.RowsNextResultSet); ok {
+		return nr.HasNextResultSet()
+	}
+	return false
+}
+
+func (r *stmtClosingRows) NextResultSet() error {
+	if nr, ok := r.Rows.(driver.RowsNextResultSet); ok {
+		return nr.NextResultSet()
+	}
+	return io.EOF
 }
 
 func (c *wrappedConn) Ping(ctx context.Context) error {
