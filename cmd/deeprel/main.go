@@ -80,11 +80,11 @@ func usageText() string {
 	return `deeprel — agentic reliability discovery, deterministic fault verification, and hardening harness
 
 Usage:
-  deeprel scan        [--target DIR|FILE] [--include PATTERN ...] [--provider none|mock|openai|cli] [--scanner-cmd CMD] [--out FILE] [--json]
-  deeprel init-target [--repo DIR] [--kind auto|cli|http|go-test] [--out DIR] [--cmd CMD] [--health-url URL] [--state-files SPEC ...] [--json]
+  deeprel scan        [--target DIR|FILE] [--include PATTERN ...] [--max-files N] [--include-generated] [--provider none|mock|openai|cli] [--scanner-cmd CMD] [--out FILE] [--json]
+  deeprel init-target [--repo DIR] [--kind auto|cli|http|go-test|rust-test] [--out DIR] [--cmd CMD] [--health-url URL] [--state-files SPEC ...] [--json]
   deeprel verify      (--cassette FILE | --scan FILE [--candidate ID]) [--target DIR|BIN|MANIFEST] [--mode buggy|fixed] [--out FILE] [--json]
   deeprel shrink      --cassette FILE [--target DIR|BIN|MANIFEST] [--mode buggy|fixed] [--max-iters N] [--out FILE] [--export-schema1 FILE] [--json]
-  deeprel replay      --cassette FILE [--target DIR|BIN|MANIFEST] [--mode buggy|fixed] [--emit-test FILE] [--export-schema1 FILE] [--out FILE] [--json]
+  deeprel replay      --cassette FILE [--target DIR|BIN|MANIFEST] [--mode buggy|fixed] [--emit-test FILE] [--test-lang auto|go|rust|rust-tokio] [--export-schema1 FILE] [--out FILE] [--json]
   deeprel fix         --target DIR --cassette FILE [--provider mock|openai|cli] [--max-iters N] [--dry-run] [--out FILE] [--json]
   deeprel report      [--scan FILE] [--verdict FILE ...] [--fix FILE] [--out FILE] [--json]
   deeprel version
@@ -124,6 +124,8 @@ func cmdScan(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	providerTimeout := fs.Duration("timeout", 60*time.Second, "timeout for external scanner provider")
 	var providerEnv stringList
 	fs.Var(&providerEnv, "provider-env", "parent env var name to pass through to --provider cli (repeatable or comma-separated)")
+	maxFiles := fs.Int("max-files", scan.DefaultMaxScanFiles, "maximum matching files to scan before truncating")
+	includeGenerated := fs.Bool("include-generated", false, "include generated Go files (Code generated ... DO NOT EDIT. and *_gen.go)")
 	maxSummaryBytes := fs.Int("max-summary-bytes", scan.DefaultSummaryTotalBytes, "total byte budget for FileSummary context sent to scanner providers")
 	outFile := fs.String("out", "", "optional path to write scan JSON report")
 	asJSON := fs.Bool("json", false, "emit JSON output to stdout")
@@ -137,6 +139,10 @@ func cmdScan(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if *providerTimeout <= 0 {
 		fmt.Fprintln(stderr, "deeprel scan: --timeout must be positive")
+		return schema.ExitError
+	}
+	if *maxFiles <= 0 || *maxFiles > scan.MaxScanFilesLimit {
+		fmt.Fprintf(stderr, "deeprel scan: --max-files must be between 1 and %d\n", scan.MaxScanFilesLimit)
 		return schema.ExitError
 	}
 	if *maxSummaryBytes <= 0 || *maxSummaryBytes > scan.MaxSummaryTotalBytesLimit {
@@ -190,6 +196,8 @@ func cmdScan(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		TargetDir:            *targetDir,
 		Includes:             includes,
 		Provider:             provider,
+		MaxFiles:             *maxFiles,
+		IncludeGenerated:     *includeGenerated,
 		MaxSummaryTotalBytes: *maxSummaryBytes,
 	})
 	if err != nil {
@@ -220,12 +228,12 @@ func cmdInitTarget(ctx context.Context, args []string, stdout, stderr io.Writer)
 	fs := flag.NewFlagSet("init-target", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	repoDir := fs.String("repo", ".", "target repository directory to inspect")
-	kind := fs.String("kind", "auto", "target adapter kind: auto, cli, http, or go-test")
+	kind := fs.String("kind", "auto", "target adapter kind: auto, cli, http, go-test, or rust-test")
 	name := fs.String("name", "", "target name (defaults to repository directory name)")
 	outDir := fs.String("out", "", "output directory for scaffolded manifest and cassettes (defaults to <repo>/.deeprel)")
 	cmdStr := fs.String("cmd", "", "explicit target command argv (quoted tokens, no shell)")
 	buildCmdStr := fs.String("build-cmd", "", "optional offline build command argv (quoted tokens, no shell)")
-	pkgPath := fs.String("pkg", "", "optional Go package path relative to --repo")
+	pkgPath := fs.String("pkg", "", "optional Go package path or Cargo crate name relative to --repo")
 	healthURL := fs.String("health-url", "", "loopback HTTP health URL for http targets (e.g. http://127.0.0.1:${PORT}/healthz)")
 	httpPath := fs.String("http-path", "", "default HTTP workload request path (e.g. /apply)")
 	httpMethod := fs.String("http-method", "", "default HTTP workload request method (default POST)")
@@ -236,7 +244,7 @@ func cmdInitTarget(ctx context.Context, args []string, stdout, stderr io.Writer)
 	balanceField := fs.String("balance-field", "", "default JSON numeric balance field for idempotency checks")
 	socketPath := fs.String("socket-path", "", "optional sandbox-relative Unix socket path for stale_socket checks")
 	lockPath := fs.String("lock-path", "", "optional sandbox-relative lockfile path for stale_lock checks")
-	testPattern := fs.String("test-pattern", "", "default -test.run regex pattern for go-test targets")
+	testPattern := fs.String("test-pattern", "", "default test filter pattern for go-test (-test.run) or rust-test targets")
 	modeFlag := fs.String("mode-flag", "", "optional CLI flag name for buggy/fixed mode overrides (e.g. --mode)")
 	force := fs.Bool("force", false, "overwrite existing scaffolded files in --out")
 	asJSON := fs.Bool("json", false, "emit InitTargetReport JSON to stdout")
@@ -495,9 +503,10 @@ func cmdReplay(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	targetFlag := fs.String("target", "", "target Go package directory, executable binary, or deeprel-target.json manifest")
 	modeFlag := fs.String("mode", "", "target mode override (e.g. buggy or fixed)")
 	timeoutFlag := fs.Duration("timeout", sandbox.DefaultStepTimeout, "per-step subprocess timeout")
-	emitTest := fs.String("emit-test", "", "optional path to emit a compilable Go regression test")
+	emitTest := fs.String("emit-test", "", "optional path to emit a compilable Go (*_test.go) or Rust (*.rs) regression test")
+	testLang := fs.String("test-lang", "auto", "regression test language for --emit-test: auto, go, rust, or rust-tokio")
 	testPkg := fs.String("test-pkg", "deeprel_regression_test", "Go package name for --emit-test")
-	testName := fs.String("test-name", "", "Go test function name for --emit-test")
+	testName := fs.String("test-name", "", "test function name for --emit-test")
 	exportS1 := fs.String("export-schema1", "", "optional path to export minimal fault-cassette Schema 1 JSON")
 	outFile := fs.String("out", "", "optional path to write Verdict JSON")
 	asJSON := fs.Bool("json", false, "emit Verdict JSON to stdout")
@@ -543,11 +552,12 @@ func cmdReplay(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	}
 
 	if *emitTest != "" {
-		code, err := shrink.GenerateGoRegressionTest(c, shrink.TestGenOptions{
+		code, err := shrink.GenerateRegressionTest(c, *emitTest, shrink.TestGenOptions{
 			PackageName:   *testPkg,
 			TestName:      *testName,
 			DefaultTarget: targetPath,
 			DefaultMode:   *modeFlag,
+			Lang:          *testLang,
 		})
 		if err != nil {
 			fmt.Fprintf(stderr, "deeprel replay: emit regression test failed: %v\n", err)

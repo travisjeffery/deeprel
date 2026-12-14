@@ -14,19 +14,26 @@ var (
 		"target":     {},
 		"provider":   {},
 		"includes":   {},
+		"warnings":   {},
 		"candidates": {},
 		"stats":      {},
 	}
 	allowedScanStatsKeys = map[string]struct{}{
-		"files_scanned":         {},
-		"go_files_parsed":       {},
-		"js_files_scanned":      {},
-		"ts_files_scanned":      {},
-		"systemd_files_scanned": {},
-		"config_files_scanned":  {},
-		"raw_findings":          {},
-		"clustered_count":       {},
-		"skipped_files":         {},
+		"files_scanned":           {},
+		"files_total":             {},
+		"files_skipped_cap":       {},
+		"files_skipped_generated": {},
+		"truncated":               {},
+		"max_files":               {},
+		"go_files_parsed":         {},
+		"rust_files_scanned":      {},
+		"js_files_scanned":        {},
+		"ts_files_scanned":        {},
+		"systemd_files_scanned":   {},
+		"config_files_scanned":    {},
+		"raw_findings":            {},
+		"clustered_count":         {},
+		"skipped_files":           {},
 	}
 	allowedCandidateKeys = map[string]struct{}{
 		"id":                 {},
@@ -156,6 +163,9 @@ func ParseScanReport(raw []byte) (*ScanReport, error) {
 	if sr.Includes, err = optionalStringSlice(obj, "includes"); err != nil {
 		return nil, err
 	}
+	if sr.Warnings, err = optionalStringSlice(obj, "warnings"); err != nil {
+		return nil, err
+	}
 
 	if rawStats, exists := obj["stats"]; exists && rawStats != nil {
 		sObj, ok := rawStats.(map[string]any)
@@ -168,7 +178,25 @@ func ParseScanReport(raw []byte) (*ScanReport, error) {
 		if sr.Stats.FilesScanned, _, err = optionalInt(sObj, "files_scanned"); err != nil {
 			return nil, err
 		}
+		if sr.Stats.FilesTotal, _, err = optionalInt(sObj, "files_total"); err != nil {
+			return nil, err
+		}
+		if sr.Stats.FilesSkippedCap, _, err = optionalInt(sObj, "files_skipped_cap"); err != nil {
+			return nil, err
+		}
+		if sr.Stats.FilesSkippedGen, _, err = optionalInt(sObj, "files_skipped_generated"); err != nil {
+			return nil, err
+		}
+		if sr.Stats.Truncated, _, err = optionalBool(sObj, "truncated"); err != nil {
+			return nil, err
+		}
+		if sr.Stats.MaxFiles, _, err = optionalInt(sObj, "max_files"); err != nil {
+			return nil, err
+		}
 		if sr.Stats.GoFilesParsed, _, err = optionalInt(sObj, "go_files_parsed"); err != nil {
+			return nil, err
+		}
+		if sr.Stats.RustFilesScanned, _, err = optionalInt(sObj, "rust_files_scanned"); err != nil {
 			return nil, err
 		}
 		if sr.Stats.JSFilesScanned, _, err = optionalInt(sObj, "js_files_scanned"); err != nil {

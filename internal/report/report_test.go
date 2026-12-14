@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/travisjeffery/deeprel/internal/schema"
@@ -58,5 +59,30 @@ func TestWriteJSONDetectsWriteErrors(t *testing.T) {
 	got, err := os.ReadFile(outPath)
 	if err != nil || string(got) != "{\"ok\":true}\n" {
 		t.Fatalf("unexpected file content: %q err=%v", string(got), err)
+	}
+}
+
+func TestFormatScanTextShowsRustAndTruncationWarning(t *testing.T) {
+	rep := &schema.ScanReport{
+		Schema:   1,
+		Kind:     "reliability-scan",
+		Target:   ".",
+		Provider: "static",
+		Warnings: []string{"scan truncated at max_files=10: 5 of 15 matching files skipped by cap (scanned 10)"},
+		Stats: schema.ScanStats{
+			FilesScanned:       10,
+			FilesTotal:         15,
+			FilesSkippedCap:    5,
+			Truncated:          true,
+			MaxFiles:           10,
+			RustFilesScanned:   7,
+			ConfigFilesScanned: 3,
+		},
+	}
+	txt := string(FormatScanText(rep))
+	for _, want := range []string{"rust=7", "truncated=true", "files_total=15", "files_skipped_cap=5", "WARNING: scan truncated"} {
+		if !strings.Contains(txt, want) {
+			t.Fatalf("FormatScanText missing %q in:\n%s", want, txt)
+		}
 	}
 }

@@ -237,3 +237,164 @@ func TestGenerateGoRegressionTestCapitalizesTestName(t *testing.T) {
 		}
 	}
 }
+
+func TestShrinkCannotDropFaultIntoVacuousFailureWhenRequireFaultTriggered(t *testing.T) {
+	// Simulates the real-world bug where dropping the seed + fault steps causes the remaining
+	// verify step alone to fail vacuously on empty state (producing a violation with 0 faults).
+	// With RequireFaultTriggered=true, oracle.Evaluate MUST return StatusInconclusive so
+	// delta-shrinking preserves the fault step.
+	orig := &schema.Cassette{
+		Schema:  1,
+		ID:      "vacuous-shrink-guard",
+		Fixture: "wal-storage",
+		Oracle: &schema.OracleSpec{
+			Invariant:             oracle.InvariantTargetContract,
+			RequireFaultTriggered: true,
+			Assertions: []schema.Assertion{
+				{Name: "recovered_records_valid", Metric: "recovered_ok", Op: "eq", Value: 1},
+			},
+		},
+		Steps: []schema.Step{
+			{Op: "noop"},
+			{Op: "seed", Key: "rec-1", Value: "payload"},
+			{Op: "noop"},
+			{Op: "fault", Kind: "truncate", Path: "wal.bin", Bytes: 4},
+			{Op: "verify"},
+			{Op: "noop"},
+		},
+	}
+
+	eval := func(_ context.Context, steps []schema.Step) schema.Verdict {
+		var seeded, faulted, verified bool
+		var faults []schema.FaultEvent
+		for i, st := range steps {
+			switch st.Op {
+			case "seed":
+				seeded = true
+			case "fault":
+				faulted = true
+				faults = append(faults, schema.FaultEvent{
+					StepIndex: i,
+					Kind:      st.Kind,
+					Path:      st.Path,
+					Triggered: true,
+				})
+			case "verify":
+				verified = true
+			}
+		}
+		// Vacuous failure: if verify runs without seed (or after fault), recovered_ok == 0!
+		// Only seed + verify without fault succeeds (recovered_ok == 1).
+		recoveredOK := 0.0
+		if seeded && !faulted && verified {
+			recoveredOK = 1.0
+		}
+		obs := &schema.Observation{
+			Schema:    1,
+			Kind:      "deeprel-observation",
+			Fixture:   orig.Fixture,
+			Invariant: oracle.InvariantTargetContract,
+			Exercised: verified,
+			Metrics: map[string]float64{
+				"recovered_ok": recoveredOK,
+			},
+			Facts: map[string]any{
+				"state_corrupted": faulted && verified,
+			},
+		}
+		cand := *orig
+		cand.Steps = steps
+		return oracle.Evaluate(&cand, obs, faults, nil, "", 1)
+	}
+
+	// Confirm the 1-step vacuous candidate [verify] is inconclusive (exit 3), NOT confirmed!
+	vacuous := eval(context.Background(), []schema.Step{{Op: "verify"}})
+	if vacuous.Status != schema.StatusInconclusive || vacuous.ExitCode != schema.ExitInconclusive {
+		t.Fatalf("1-step vacuous [verify] must be inconclusive/3, got %s/%d: %s", vacuous.Status, vacuous.ExitCode, vacuous.Summary)
+	}
+
+	res, err := shrink.Minimize(context.Background(), orig, eval, shrink.Options{MaxEvaluations: 128})
+	if err != nil {
+		t.Fatalf("Minimize: %v", err)
+	}
+	if res.Verdict.Status != schema.StatusConfirmed || !res.Stats.OneMinimal {
+		t.Fatalf("expected 1-minimal confirmed shrink result, got status=%s stats=%+v", res.Verdict.Status, res.Stats)
+	}
+	hasFault := false
+	hasVerify := false
+	for _, st := range res.Cassette.Steps {
+		if st.Op == "fault" && st.Kind == "truncate" {
+			hasFault = true
+		}
+		if st.Op == "verify" {
+			hasVerify = true
+		}
+	}
+	if !hasFault || !hasVerify {
+		t.Fatalf("shrunk cassette dropped fault or verify step: %+v", res.Cassette.Steps)
+	}
+}
+
+func TestGenerateRustRegressionTestCompilesAndSupportsTokio(t *testing.T) {
+	c := &schema.Cassette{
+		Schema:  1,
+		ID:      "rust-repro-1",
+		Fixture: "wal-engine",
+		Target:  &schema.TargetSpec{Path: ".deeprel/deeprel-target.json", Mode: "buggy"},
+		Steps: []schema.Step{
+			{Op: "apply", Key: "k1", Value: `quote"#raw`},
+			{Op: "fault", Kind: "bitflip", Path: "wal.bin", Offset: 0, Mask: "0x80"},
+		},
+	}
+
+	// 1. Standard #[test] via auto-detection on .rs extension, including non-ASCII Unicode in DefaultMode.
+	code, err := shrink.GenerateRegressionTest(c, "tests/wal_repro.rs", shrink.TestGenOptions{
+		TestName:    "WalBitflipRegression",
+		DefaultMode: "café\tbuggy",
+	})
+	if err != nil {
+		t.Fatalf("GenerateRegressionTest(.rs): %v", err)
+	}
+	src := string(code)
+	if !strings.Contains(src, "#[test]\nfn wal_bitflip_regression()") {
+		t.Fatalf("expected #[test] snake_case function in Rust regression test:\n%s", src)
+	}
+	if !strings.Contains(src, `r##"`) {
+		t.Fatalf("expected collision-free raw string delimiter for payload containing \"#:\n%s", src)
+	}
+	if !strings.Contains(src, `"caf\u{e9}\tbuggy"`) {
+		t.Fatalf("expected Rust \\u{...} Unicode escape for non-ASCII DefaultMode:\n%s", src)
+	}
+
+	// Compile generated #[test] with real rustc (if installed) under -D warnings, zero external crates!
+	if rustcPath, lookErr := exec.LookPath("rustc"); lookErr == nil {
+		tmpDir := t.TempDir()
+		rsPath := filepath.Join(tmpDir, "wal_repro.rs")
+		binPath := filepath.Join(tmpDir, "wal_repro_test")
+		if err := os.WriteFile(rsPath, code, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(rustcPath, "--edition=2021", "--test", "-D", "warnings", "-o", binPath, rsPath)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("rustc --test failed on emitted Rust regression test: %v\n%s\nsource:\n%s", err, string(out), src)
+		}
+	}
+
+	// 2. #[tokio::test] emission via --test-lang rust-tokio.
+	tokioCode, err := shrink.GenerateRegressionTest(c, "tests/async_repro.rs", shrink.TestGenOptions{
+		Lang:     "rust-tokio",
+		TestName: "123-async-bug",
+	})
+	if err != nil {
+		t.Fatalf("GenerateRegressionTest(rust-tokio): %v", err)
+	}
+	tokioSrc := string(tokioCode)
+	if !strings.Contains(tokioSrc, "#[tokio::test]\nasync fn test_123_async_bug()") {
+		t.Fatalf("expected #[tokio::test] async fn in emitted tokio regression test:\n%s", tokioSrc)
+	}
+
+	// 3. Unknown test language fails closed.
+	if _, err := shrink.GenerateRegressionTest(c, "out.rs", shrink.TestGenOptions{Lang: "python"}); err == nil {
+		t.Fatal("expected unsupported test language to fail closed")
+	}
+}

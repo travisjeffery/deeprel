@@ -56,6 +56,7 @@ type runTracker struct {
 	recoveryFailed        bool
 	recoveryReason        string
 	postFaultFailures     int
+	postFaultCrashes      int
 	epipeRuns             int
 	epipeSilentZeroExits  int
 	epipeNonZeroExits     int
@@ -304,7 +305,11 @@ func Execute(ctx context.Context, prepared *Prepared, c *schema.Cassette, opts R
 			stderr := srv.stderrBuf.String()
 			stdout := srv.stdoutBuf.String()
 			if sig := detectCrashSignature(stderr + "\n" + stdout); sig != "" {
-				return fmt.Errorf("http server emitted crash/traceback (%s): %s", sig, trimPreview(stderr))
+				if tracker.anyFaultTriggered {
+					recordPostFaultCrash(tracker, fmt.Sprintf("http server crashed after fault (%s): %s", sig, trimPreview(stderr)))
+				} else {
+					return fmt.Errorf("http server emitted crash/traceback (%s): %s", sig, trimPreview(stderr))
+				}
 			}
 		}
 
@@ -332,20 +337,31 @@ func Execute(ctx context.Context, prepared *Prepared, c *schema.Cassette, opts R
 			if leaked := stopHTTPServer(srv, shutdownDuration(m), true); leaked {
 				tracker.leakedProcesses++
 			}
-			// Crash signatures, signals, usage errors, or parent cancel ALWAYS fail closed (exit 2).
+			// Parent cancel and CLI usage errors ALWAYS fail closed (exit 2), even post-fault.
 			if ctx.Err() != nil {
 				return fmt.Errorf("http server startup canceled: %w", ctx.Err())
 			}
-			if sig := detectCrashSignature(stderr + "\n" + stdout); sig != "" {
-				return fmt.Errorf("http server crashed during startup (%s): %s", sig, trimPreview(combined))
-			}
-			if detectUsageError(stderr) {
+			if detectUsageError(stderr, extractExitCode(srv.exitErr)) {
 				return fmt.Errorf("http server usage/flag error: %s", trimPreview(stderr))
 			}
+			if sig := detectCrashSignature(stderr + "\n" + stdout); sig != "" {
+				if tracker.anyFaultTriggered {
+					tracker.pendingOnDiskRecovery = false
+					recordPostFaultCrash(tracker, fmt.Sprintf("http server crashed during post-fault startup (%s): %s", sig, trimPreview(combined)))
+					return nil
+				}
+				return fmt.Errorf("http server crashed during startup (%s): %s", sig, trimPreview(combined))
+			}
 			if srv.done && isSignaledExit(srv.exitErr) {
+				if tracker.anyFaultTriggered {
+					tracker.pendingOnDiskRecovery = false
+					recordPostFaultCrash(tracker, fmt.Sprintf("http server terminated by signal during post-fault startup (%v): %s", srv.exitErr, trimPreview(combined)))
+					return nil
+				}
 				return fmt.Errorf("http server terminated by signal during startup: %v: %s", srv.exitErr, trimPreview(combined))
 			}
 			if tracker.anyFaultTriggered {
+				tracker.pendingOnDiskRecovery = false
 				tracker.recoveryFailed = true
 				tracker.postFaultFailures++
 				if tracker.recoveryReason == "" {
@@ -390,6 +406,8 @@ func Execute(ctx context.Context, prepared *Prepared, c *schema.Cassette, opts R
 			return runHTTPStep(ctx, prepared, st, stepIdx, activeFault, baseVars(), httpClient, healthURL, baseURL, stepTimeout, &activeServer, ensureHTTPServer, tracker)
 		case schema.TargetAdapterGoTest:
 			return runGoTestStep(ctx, prepared, mode, c, st, stepIdx, activeFault, baseVars(), stateDir, runDir, homeDir, tmpDir, stepTimeout, readOnlySet, tracker)
+		case schema.TargetAdapterRustTest:
+			return runRustTestStep(ctx, prepared, mode, c, st, stepIdx, activeFault, baseVars(), stateDir, runDir, homeDir, tmpDir, stepTimeout, readOnlySet, tracker)
 		default:
 			return schema.FaultEvent{}, false, fmt.Errorf("unsupported adapter %q", m.Adapter)
 		}
@@ -507,6 +525,51 @@ func Execute(ctx context.Context, prepared *Prepared, c *schema.Cassette, opts R
 				} else {
 					armFault(idx, st)
 				}
+
+			case fault.KindOverwrite:
+				relPath := st.Path
+				if relPath == "" && len(m.StateFiles) > 0 {
+					relPath = m.StateFiles[0].Path
+				}
+				payload, err := fault.DecodeOverwritePayload(st.Hex, st.Base64)
+				if err != nil {
+					return finish(sandbox.RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
+				}
+				if err := fault.InjectOverwrite(stateDir, relPath, st.Offset, payload); err != nil {
+					return finish(sandbox.RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
+				}
+				tracker.anyFaultTriggered = true
+				tracker.pendingOnDiskRecovery = true
+				faultsApplied = append(faultsApplied, schema.FaultEvent{
+					StepIndex: idx,
+					Kind:      fault.KindOverwrite,
+					Path:      relPath,
+					Triggered: true,
+					Detail:    fmt.Sprintf("overwrote %d byte(s) in %s at offset %d", len(payload), relPath, st.Offset),
+				})
+
+			case fault.KindBitflip:
+				relPath := st.Path
+				if relPath == "" && len(m.StateFiles) > 0 {
+					relPath = m.StateFiles[0].Path
+				}
+				mask, err := fault.ParseBitflipMask(st.Mask)
+				if err != nil {
+					return finish(sandbox.RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
+				}
+				before, after, err := fault.InjectBitflip(stateDir, relPath, st.Offset, mask)
+				if err != nil {
+					return finish(sandbox.RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
+				}
+				tracker.anyFaultTriggered = true
+				tracker.pendingOnDiskRecovery = true
+				faultsApplied = append(faultsApplied, schema.FaultEvent{
+					StepIndex: idx,
+					Kind:      fault.KindBitflip,
+					Path:      relPath,
+					Triggered: true,
+					Detail:    fmt.Sprintf("flipped bits in %s at offset %d (mask=0x%02x, 0x%02x->0x%02x)", relPath, st.Offset, mask, before, after),
+				})
 
 			case fault.KindStaleSocket:
 				relPath := st.Path
@@ -631,7 +694,11 @@ func Execute(ctx context.Context, prepared *Prepared, c *schema.Cassette, opts R
 					}
 					activeServer = nil
 					if crashErr != nil {
-						return finish(sandbox.RunResult{HarnessErr: crashErr, ErrorDetail: crashErr.Error(), FaultsApplied: faultsApplied})
+						if tracker.anyFaultTriggered {
+							recordPostFaultCrash(tracker, crashErr.Error())
+						} else {
+							return finish(sandbox.RunResult{HarnessErr: crashErr, ErrorDetail: crashErr.Error(), FaultsApplied: faultsApplied})
+						}
 					}
 					if killed {
 						tracker.anyFaultTriggered = true
@@ -683,8 +750,12 @@ func Execute(ctx context.Context, prepared *Prepared, c *schema.Cassette, opts R
 		stderr := srv.stderrBuf.String()
 		stdout := srv.stdoutBuf.String()
 		if sig := detectCrashSignature(stderr + "\n" + stdout); sig != "" {
-			err := fmt.Errorf("http server emitted crash/traceback (%s): %s", sig, trimPreview(stderr))
-			return finish(sandbox.RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
+			if tracker.anyFaultTriggered {
+				recordPostFaultCrash(tracker, fmt.Sprintf("http server crashed during post-fault teardown (%s): %s", sig, trimPreview(stderr)))
+			} else {
+				err := fmt.Errorf("http server emitted crash/traceback (%s): %s", sig, trimPreview(stderr))
+				return finish(sandbox.RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
+			}
 		}
 	}
 
@@ -754,12 +825,35 @@ func runCLIStep(
 	tracker.stepsExecuted++
 	tracker.pendingOnDiskRecovery = false
 
-	// Crash/traceback in stderr is ALWAYS a harness error (exit 2) — NEVER confirmed!
-	if sig := detectCrashSignature(sr.Stderr); sig != "" {
-		return schema.FaultEvent{}, false, fmt.Errorf("step %d (%s) emitted crash/traceback (%s): %s", stepIdx, st.Op, sig, trimPreview(sr.Stderr))
-	}
-	if detectUsageError(sr.Stderr) {
+	// Driver/CLI usage errors ALWAYS fail closed (exit 2), even post-fault.
+	if detectUsageError(sr.Stderr, sr.ExitCode) {
 		return schema.FaultEvent{}, false, fmt.Errorf("step %d (%s) usage/flag error: %s", stepIdx, st.Op, trimPreview(sr.Stderr))
+	}
+	// Pre-fault crash/traceback ALWAYS fails closed (exit 2); post-fault recovery crashes
+	// feed into target_contract recovery_failed (exit 1) so shrink can minimize them.
+	if sig := detectCrashSignature(sr.Stderr); sig != "" {
+		faultActive := tracker.anyFaultTriggered || (activeFault != nil && sr.FaultTriggered)
+		if !faultActive {
+			return schema.FaultEvent{}, false, fmt.Errorf("step %d (%s) emitted crash/traceback (%s): %s", stepIdx, st.Op, sig, trimPreview(sr.Stderr))
+		}
+		var ev schema.FaultEvent
+		hasEv := false
+		if activeFault != nil {
+			hasEv = true
+			ev = schema.FaultEvent{
+				StepIndex: activeFault.stepIndex,
+				Kind:      activeFault.step.Kind,
+				At:        activeFault.step.At,
+				Path:      activeFault.step.Path,
+				Triggered: sr.FaultTriggered,
+				Detail:    sr.FaultDetail,
+			}
+			if sr.FaultTriggered {
+				tracker.anyFaultTriggered = true
+			}
+		}
+		recordPostFaultCrash(tracker, fmt.Sprintf("step %d (%s) crashed after fault (%s): %s", stepIdx, st.Op, sig, trimPreview(sr.Stderr)))
+		return ev, hasEv, nil
 	}
 
 	var ev schema.FaultEvent
@@ -833,6 +927,10 @@ func runCLIStep(
 		return ev, hasEv, fmt.Errorf("step %d (%s) timed out unexpectedly", stepIdx, st.Op)
 	}
 	if sr.KilledBySIGKILL || sr.Signal != 0 {
+		if tracker.anyFaultTriggered && !sr.KilledBySIGKILL {
+			recordPostFaultCrash(tracker, fmt.Sprintf("step %d (%s) terminated by signal %v after fault: %s", stepIdx, st.Op, sr.Signal, trimPreview(sr.Stderr)))
+			return ev, hasEv, nil
+		}
 		return ev, hasEv, fmt.Errorf("step %d (%s) terminated unexpectedly by signal %v", stepIdx, st.Op, sr.Signal)
 	}
 	if sr.ExitCode != 0 {
@@ -902,7 +1000,11 @@ func runHTTPStep(
 			stderr := srv.stderrBuf.String()
 			stdout := srv.stdoutBuf.String()
 			if sig := detectCrashSignature(stderr + "\n" + stdout); sig != "" {
-				return schema.FaultEvent{}, false, fmt.Errorf("http server emitted crash/traceback during stop (%s): %s", sig, trimPreview(stderr))
+				if tracker.anyFaultTriggered {
+					recordPostFaultCrash(tracker, fmt.Sprintf("http server crashed during post-fault stop (%s): %s", sig, trimPreview(stderr)))
+				} else {
+					return schema.FaultEvent{}, false, fmt.Errorf("http server emitted crash/traceback during stop (%s): %s", sig, trimPreview(stderr))
+				}
 			}
 		}
 		if activeFault != nil {
@@ -929,7 +1031,11 @@ func runHTTPStep(
 			stderr := srv.stderrBuf.String()
 			stdout := srv.stdoutBuf.String()
 			if sig := detectCrashSignature(stderr + "\n" + stdout); sig != "" {
-				return schema.FaultEvent{}, false, fmt.Errorf("http server emitted crash/traceback during restart teardown (%s): %s", sig, trimPreview(stderr))
+				if tracker.anyFaultTriggered {
+					recordPostFaultCrash(tracker, fmt.Sprintf("http server crashed during post-fault restart teardown (%s): %s", sig, trimPreview(stderr)))
+				} else {
+					return schema.FaultEvent{}, false, fmt.Errorf("http server emitted crash/traceback during restart teardown (%s): %s", sig, trimPreview(stderr))
+				}
 			}
 		}
 		if err := ensureServer(); err != nil {
@@ -951,6 +1057,17 @@ func runHTTPStep(
 	// If a prior post-fault start/restart already recorded recovery failure, do not mask it with a transport error.
 	if tracker.recoveryFailed && *activeServer == nil {
 		tracker.stepsExecuted++
+		tracker.pendingOnDiskRecovery = false
+		if activeFault != nil {
+			return schema.FaultEvent{
+				StepIndex: activeFault.stepIndex,
+				Kind:      activeFault.step.Kind,
+				At:        activeFault.step.At,
+				Path:      activeFault.step.Path,
+				Triggered: false,
+				Detail:    "HTTP request skipped after post-fault server recovery failure",
+			}, true, nil
+		}
 		return schema.FaultEvent{}, false, nil
 	}
 
@@ -959,6 +1076,17 @@ func runHTTPStep(
 	}
 	if tracker.recoveryFailed && *activeServer == nil {
 		tracker.stepsExecuted++
+		tracker.pendingOnDiskRecovery = false
+		if activeFault != nil {
+			return schema.FaultEvent{
+				StepIndex: activeFault.stepIndex,
+				Kind:      activeFault.step.Kind,
+				At:        activeFault.step.At,
+				Path:      activeFault.step.Path,
+				Triggered: false,
+				Detail:    "HTTP request skipped after post-fault startup recovery failure",
+			}, true, nil
+		}
 		return schema.FaultEvent{}, false, nil
 	}
 
@@ -1000,8 +1128,23 @@ func runHTTPStep(
 
 	// Check if server emitted a crash signature while servicing the request.
 	if *activeServer != nil {
-		if sig := detectCrashSignature((*activeServer).stderrBuf.String()); sig != "" {
-			return schema.FaultEvent{}, false, fmt.Errorf("step %d (%s) server crashed (%s): %s", stepIdx, st.Op, sig, trimPreview((*activeServer).stderrBuf.String()))
+		srvStderr := (*activeServer).stderrBuf.String()
+		srvStdout := (*activeServer).stdoutBuf.String()
+		if sig := detectCrashSignature(srvStderr + "\n" + srvStdout); sig != "" {
+			if tracker.anyFaultTriggered {
+				srv := *activeServer
+				*activeServer = nil
+				if leaked := stopHTTPServer(srv, shutdownDuration(m), true); leaked {
+					tracker.leakedProcesses++
+				}
+				recordPostFaultCrash(tracker, fmt.Sprintf("step %d (%s) server crashed after fault (%s): %s", stepIdx, st.Op, sig, trimPreview(srvStderr)))
+				if reqErr == nil && resp != nil {
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxHTTPResponseBytes))
+					_ = resp.Body.Close()
+				}
+				return schema.FaultEvent{}, false, nil
+			}
+			return schema.FaultEvent{}, false, fmt.Errorf("step %d (%s) server crashed (%s): %s", stepIdx, st.Op, sig, trimPreview(srvStderr))
 		}
 	}
 
@@ -1110,11 +1253,34 @@ func runGoTestStep(
 	}
 
 	combined := sr.Stdout + "\n" + sr.Stderr
-	if sig := detectCrashSignature(combined); sig != "" {
-		return schema.FaultEvent{}, false, fmt.Errorf("step %d (%s) go-test emitted crash/traceback (%s): %s", stepIdx, st.Op, sig, trimPreview(combined))
-	}
-	if detectUsageError(combined) {
+	if detectUsageError(combined, sr.ExitCode) {
 		return schema.FaultEvent{}, false, fmt.Errorf("step %d (%s) go-test flag/regexp error: %s", stepIdx, st.Op, trimPreview(combined))
+	}
+	if sig := detectCrashSignature(combined); sig != "" {
+		faultActive := tracker.anyFaultTriggered || (activeFault != nil && sr.FaultTriggered)
+		if !faultActive {
+			return schema.FaultEvent{}, false, fmt.Errorf("step %d (%s) go-test emitted crash/traceback (%s): %s", stepIdx, st.Op, sig, trimPreview(combined))
+		}
+		var ev schema.FaultEvent
+		hasEv := false
+		if activeFault != nil {
+			hasEv = true
+			ev = schema.FaultEvent{
+				StepIndex: activeFault.stepIndex,
+				Kind:      activeFault.step.Kind,
+				At:        activeFault.step.At,
+				Path:      activeFault.step.Path,
+				Triggered: sr.FaultTriggered,
+				Detail:    sr.FaultDetail,
+			}
+			if sr.FaultTriggered {
+				tracker.anyFaultTriggered = true
+			}
+		}
+		tracker.stepsExecuted++
+		tracker.pendingOnDiskRecovery = false
+		recordPostFaultCrash(tracker, fmt.Sprintf("step %d (%s) go-test crashed after fault (%s): %s", stepIdx, st.Op, sig, trimPreview(combined)))
+		return ev, hasEv, nil
 	}
 
 	var ev schema.FaultEvent
@@ -1189,6 +1355,12 @@ func runGoTestStep(
 		return ev, hasEv, fmt.Errorf("step %d (%s) go-test timed out unexpectedly", stepIdx, st.Op)
 	}
 	if sr.KilledBySIGKILL || sr.Signal != 0 {
+		if tracker.anyFaultTriggered && !sr.KilledBySIGKILL {
+			tracker.stepsExecuted++
+			tracker.pendingOnDiskRecovery = false
+			recordPostFaultCrash(tracker, fmt.Sprintf("step %d (%s) go-test terminated by signal %v after fault: %s", stepIdx, st.Op, sr.Signal, trimPreview(combined)))
+			return ev, hasEv, nil
+		}
 		return ev, hasEv, fmt.Errorf("step %d (%s) go-test terminated unexpectedly by signal %v", stepIdx, st.Op, sr.Signal)
 	}
 
@@ -1262,6 +1434,228 @@ func parseGoTestOutput(out string) goTestParseResult {
 			}
 		case strings.Contains(line, "testing: warning: no tests to run"):
 			res.noTests = true
+		}
+	}
+	return res
+}
+
+func runRustTestStep(
+	ctx context.Context,
+	prepared *Prepared,
+	mode string,
+	c *schema.Cassette,
+	st schema.Step,
+	stepIdx int,
+	activeFault *armedFault,
+	bVars map[string]string,
+	stateDir, runDir, homeDir, tmpDir string,
+	stepTimeout time.Duration,
+	readOnlySet map[string]struct{},
+	tracker *runTracker,
+) (schema.FaultEvent, bool, error) {
+	m := prepared.Manifest
+	if st.Op == "restart" {
+		if _, hasTpl := m.StepTemplates["restart"]; !hasTpl {
+			if activeFault != nil {
+				return schema.FaultEvent{
+					StepIndex: activeFault.stepIndex,
+					Kind:      activeFault.step.Kind,
+					At:        activeFault.step.At,
+					Triggered: false,
+					Detail:    "restart boundary had no command to trigger armed fault",
+				}, true, nil
+			}
+			return schema.FaultEvent{}, false, nil
+		}
+	}
+
+	vars := stepVars(bVars, st)
+	argv := buildRustTestArgv(prepared, mode, st, vars)
+	if len(argv) == 0 {
+		return schema.FaultEvent{}, false, errors.New("rust-test target resolved empty argv")
+	}
+
+	env := buildTargetEnv(prepared, mode, vars, stateDir, runDir, homeDir, tmpDir, c.Seed, &st, "")
+	sr, err := execManagedSubprocess(ctx, managedExecConfig{
+		Argv:    argv,
+		Dir:     stateDir,
+		Env:     env,
+		Timeout: stepTimeout,
+		Armed:   activeFault,
+	})
+	if err != nil {
+		return schema.FaultEvent{}, false, err
+	}
+	if sr.Leaked {
+		tracker.leakedProcesses++
+	}
+
+	combined := sr.Stdout + "\n" + sr.Stderr
+	if detectUsageError(sr.Stderr, sr.ExitCode) || detectUsageError(combined, sr.ExitCode) {
+		return schema.FaultEvent{}, false, fmt.Errorf("step %d (%s) rust-test usage/option error: %s", stepIdx, st.Op, trimPreview(combined))
+	}
+
+	var ev schema.FaultEvent
+	hasEv := false
+	if activeFault != nil {
+		hasEv = true
+		ev = schema.FaultEvent{
+			StepIndex: activeFault.stepIndex,
+			Kind:      activeFault.step.Kind,
+			At:        activeFault.step.At,
+			Path:      activeFault.step.Path,
+			Triggered: sr.FaultTriggered,
+			Detail:    sr.FaultDetail,
+		}
+		if sr.FaultTriggered {
+			tracker.anyFaultTriggered = true
+		}
+
+		switch activeFault.step.Kind {
+		case fault.KindSIGKILL, fault.KindPartialWrite:
+			if sr.FaultTriggered {
+				if !sr.KilledBySIGKILL {
+					return ev, true, fmt.Errorf("step %d (%s) armed %s did not terminate via SIGKILL (exit=%d)", stepIdx, st.Op, activeFault.step.Kind, sr.ExitCode)
+				}
+				tracker.stepsExecuted++
+				recordInDoubtStep(tracker, st)
+				return ev, true, nil
+			}
+		case fault.KindTimeout:
+			if sr.FaultTriggered && sr.TimedOut {
+				tracker.timeoutFaults++
+				tracker.stepsExecuted++
+				recordInDoubtStep(tracker, st)
+				return ev, true, nil
+			}
+		case fault.KindFailpoint:
+			if sr.FaultTriggered {
+				if sr.TimedOut || sr.KilledBySIGKILL || sr.Signal != 0 {
+					return ev, true, fmt.Errorf("step %d (%s) terminated abnormally after failpoint activation", stepIdx, st.Op)
+				}
+				tracker.stepsExecuted++
+				recordInDoubtStep(tracker, st)
+				return ev, true, nil
+			}
+		case fault.KindClosedPipe:
+			if sr.FaultTriggered {
+				if sr.TimedOut {
+					return ev, true, fmt.Errorf("step %d (%s) timed out unexpectedly after closed_pipe", stepIdx, st.Op)
+				}
+				tracker.epipeRuns++
+				tracker.stepsExecuted++
+				if sr.Signal != 0 {
+					if sr.Signal == syscall.SIGPIPE && activeFault.step.At == "" {
+						tracker.epipeSignaledSIGPIPE++
+						recordInDoubtStep(tracker, st)
+						return ev, true, nil
+					}
+					return ev, true, fmt.Errorf("step %d (%s) terminated unexpectedly by signal %v after closed_pipe", stepIdx, st.Op, sr.Signal)
+				}
+				if sr.ExitCode == 0 {
+					tracker.epipeSilentZeroExits++
+				} else {
+					tracker.epipeNonZeroExits++
+				}
+				recordInDoubtStep(tracker, st)
+				return ev, true, nil
+			}
+		}
+	}
+
+	if sr.TimedOut {
+		return ev, hasEv, fmt.Errorf("step %d (%s) rust-test timed out unexpectedly", stepIdx, st.Op)
+	}
+	if sr.KilledBySIGKILL || sr.Signal != 0 {
+		if tracker.anyFaultTriggered && !sr.KilledBySIGKILL {
+			tracker.stepsExecuted++
+			tracker.pendingOnDiskRecovery = false
+			recordPostFaultCrash(tracker, fmt.Sprintf("step %d (%s) rust-test terminated by signal %v after fault: %s", stepIdx, st.Op, sr.Signal, trimPreview(combined)))
+			return ev, hasEv, nil
+		}
+		return ev, hasEv, fmt.Errorf("step %d (%s) rust-test terminated unexpectedly by signal %v", stepIdx, st.Op, sr.Signal)
+	}
+
+	parsed := parseRustTestOutput(combined)
+	if parsed.noTests && parsed.runCount == 0 {
+		// Matched zero tests: leave stepsExecuted unchanged so oracle returns inconclusive (exit 3).
+		return ev, hasEv, nil
+	}
+
+	// If libtest never ran any test and emitted a crash signature (e.g. startup panic outside harness),
+	// classify pre-fault crashes as error (exit 2) and post-fault crashes as recovery failure (exit 1).
+	if parsed.runCount == 0 {
+		if sig := detectCrashSignature(combined); sig != "" {
+			if !tracker.anyFaultTriggered {
+				return ev, hasEv, fmt.Errorf("step %d (%s) rust-test emitted crash/traceback (%s): %s", stepIdx, st.Op, sig, trimPreview(combined))
+			}
+			tracker.stepsExecuted++
+			tracker.pendingOnDiskRecovery = false
+			recordPostFaultCrash(tracker, fmt.Sprintf("step %d (%s) rust-test crashed after fault (%s): %s", stepIdx, st.Op, sig, trimPreview(combined)))
+			return ev, hasEv, nil
+		}
+	}
+
+	tracker.testsRun += parsed.runCount
+	tracker.testsPassed += parsed.passCount
+	tracker.testsFailed += parsed.failCount
+	tracker.failedTests = append(tracker.failedTests, parsed.failedNames...)
+
+	if parsed.passCount+parsed.failCount > 0 {
+		tracker.stepsExecuted++
+		tracker.pendingOnDiskRecovery = false
+	}
+
+	if sr.ExitCode != 0 {
+		if parsed.failCount > 0 {
+			// Deterministic Rust libtest failure ("test ... FAILED") feeds cleanly into oracle confirmed (exit 1).
+			return ev, hasEv, nil
+		}
+		if len(readOnlySet) > 0 && strings.Contains(strings.ToLower(combined), "permission denied") {
+			tracker.stepsExecuted++
+			tracker.pendingOnDiskRecovery = false
+			return ev, hasEv, nil
+		}
+		if tracker.anyFaultTriggered {
+			tracker.stepsExecuted++
+			tracker.pendingOnDiskRecovery = false
+			tracker.postFaultFailures++
+			tracker.recoveryFailed = true
+			if tracker.recoveryReason == "" {
+				tracker.recoveryReason = fmt.Sprintf("rust-test exited %d after fault: %s", sr.ExitCode, trimPreview(combined))
+			}
+			return ev, hasEv, nil
+		}
+		return ev, hasEv, fmt.Errorf("step %d (%s) rust-test exited %d without test failure output: %s", stepIdx, st.Op, sr.ExitCode, trimPreview(combined))
+	}
+
+	recordAckedStep(tracker, st)
+	return ev, hasEv, nil
+}
+
+func parseRustTestOutput(out string) goTestParseResult {
+	var res goTestParseResult
+	sc := bufio.NewScanner(strings.NewReader(out))
+	sc.Buffer(make([]byte, 0, 64*1024), maxCapturedOutput+1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		switch {
+		case line == "running 0 tests":
+			res.noTests = true
+		case strings.HasPrefix(line, "test ") && strings.HasSuffix(line, " ... ok"):
+			res.runCount++
+			res.passCount++
+		case strings.HasPrefix(line, "test ") && strings.HasSuffix(line, " ... FAILED"):
+			res.runCount++
+			res.failCount++
+			name := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(line, "test "), " ... FAILED"))
+			if name != "" {
+				res.failedNames = append(res.failedNames, name)
+			}
+		case strings.HasPrefix(line, "test result:") && strings.Contains(line, "0 passed; 0 failed;"):
+			if res.runCount == 0 {
+				res.noTests = true
+			}
 		}
 	}
 	return res
@@ -1789,6 +2183,7 @@ func buildObservation(
 		"missing_required_state_files": float64(sfRes.missingRequired),
 		"duplicate_applies":            float64(sfRes.duplicateApplies),
 		"post_fault_failures":          float64(tracker.postFaultFailures),
+		"post_fault_crashes":           float64(tracker.postFaultCrashes),
 		"epipe_runs":                   float64(tracker.epipeRuns),
 		"epipe_silent_zero_exits":      float64(tracker.epipeSilentZeroExits),
 		"epipe_nonzero_exits":          float64(tracker.epipeNonZeroExits),
@@ -1894,6 +2289,7 @@ func buildObservation(
 			"missing_required_state_files": {},
 			"duplicate_applies":            {},
 			"post_fault_failures":          {},
+			"post_fault_crashes":           {},
 			"http_5xx_count":               {},
 			"http_status_mismatches":       {},
 			"tests_failed":                 {},
@@ -2322,6 +2718,49 @@ func buildGoTestArgv(prepared *Prepared, mode string, st schema.Step, vars map[s
 	return base
 }
 
+func buildRustTestArgv(prepared *Prepared, mode string, st schema.Step, vars map[string]string) []string {
+	m := prepared.Manifest
+	var base []string
+	if len(m.Command) > 0 {
+		base = expandSlice(m.Command, vars)
+	} else if prepared.BinaryPath != "" {
+		base = []string{prepared.BinaryPath}
+	}
+	if len(base) == 0 {
+		return nil
+	}
+	base[0] = resolveCommandBinary(base[0], prepared.WorkDir)
+
+	if tpl, ok := m.StepTemplates[st.Op]; ok && tpl.Args != nil {
+		base = append(base, expandSlice(tpl.Args, vars)...)
+	} else if tpl, ok := m.StepTemplates["*"]; ok && tpl.Args != nil {
+		base = append(base, expandSlice(tpl.Args, vars)...)
+	} else {
+		pattern := ""
+		if m.RustTest != nil && strings.TrimSpace(m.RustTest.TestPattern) != "" {
+			pattern = strings.TrimSpace(m.RustTest.TestPattern)
+		}
+		if st.Key != "" {
+			pattern = st.Key
+		} else if runArg := strings.TrimSpace(st.Args["run"]); runArg != "" {
+			pattern = runArg
+		}
+		base = append(base, "--test-threads=1")
+		if pattern != "" {
+			base = append(base, pattern)
+		}
+	}
+	if len(m.Args) > 0 {
+		base = append(base, expandSlice(m.Args, vars)...)
+	}
+	if mode != "" {
+		if ov, ok := m.Modes[mode]; ok && len(ov.Args) > 0 {
+			base = append(base, expandSlice(ov.Args, vars)...)
+		}
+	}
+	return base
+}
+
 func buildHTTPRequestSpec(
 	m *schema.TargetManifest,
 	st schema.Step,
@@ -2335,7 +2774,7 @@ func buildHTTPRequestSpec(
 		}
 	}
 
-	if st.Op == "health" || st.Op == "healthz" {
+	if (st.Op == "health" || st.Op == "healthz") && st.Path == "" && st.URLPath == "" && strings.TrimSpace(st.Args["path"]) == "" {
 		return http.MethodGet, healthURL, "", headers, 0, nil
 	}
 
@@ -2351,14 +2790,20 @@ func buildHTTPRequestSpec(
 	}
 
 	switch strings.ToLower(st.Op) {
-	case "get":
+	case "get", "health", "healthz":
 		method = http.MethodGet
 	case "post":
 		method = http.MethodPost
 	case "put":
 		method = http.MethodPut
+	case "patch":
+		method = http.MethodPatch
 	case "delete":
 		method = http.MethodDelete
+	case "head":
+		method = http.MethodHead
+	case "options":
+		method = http.MethodOptions
 	}
 
 	if tpl, ok := m.StepTemplates[st.Op]; ok {
@@ -2395,6 +2840,12 @@ func buildHTTPRequestSpec(
 		}
 	}
 
+	if strings.HasPrefix(st.Path, "/") {
+		reqPath = expandString(st.Path, vars)
+	}
+	if st.URLPath != "" {
+		reqPath = expandString(st.URLPath, vars)
+	}
 	if mOverride := strings.ToUpper(strings.TrimSpace(st.Args["method"])); mOverride != "" {
 		method = mOverride
 	}
@@ -2435,6 +2886,9 @@ func buildHTTPRequestSpec(
 
 	if !strings.HasPrefix(reqPath, "/") {
 		reqPath = "/" + reqPath
+	}
+	if err := schema.ValidateURLPath(reqPath); err != nil {
+		return "", "", "", nil, 0, fmt.Errorf("invalid HTTP request path: %w", err)
 	}
 	fullURL = strings.TrimRight(baseURL, "/") + reqPath
 	return method, fullURL, body, headers, expectStatus, nil
@@ -2613,6 +3067,11 @@ func stepVars(base map[string]string, st schema.Step) map[string]string {
 	out["KEY_JSON"] = escapeJSONStringContent(st.Key)
 	out["VALUE_JSON"] = escapeJSONStringContent(st.Value)
 	out["PATH"] = st.Path
+	urlPath := st.URLPath
+	if urlPath == "" && strings.HasPrefix(st.Path, "/") {
+		urlPath = st.Path
+	}
+	out["URL_PATH"] = urlPath
 	out["GENERATION"] = strconv.FormatInt(st.Generation, 10)
 	out["BYTES"] = strconv.Itoa(st.Bytes)
 	out["COUNT"] = strconv.Itoa(st.Count)
@@ -2648,6 +3107,9 @@ func expandSlice(in []string, vars map[string]string) []string {
 
 var crashSignatures = []string{
 	"panic:",
+	"panicked at",
+	"RUST_BACKTRACE",
+	"stack backtrace:",
 	"fatal error:",
 	"runtime error:",
 	"Traceback (most recent call last):",
@@ -2665,11 +3127,49 @@ func detectCrashSignature(s string) string {
 	return ""
 }
 
-func detectUsageError(stderr string) bool {
+func detectUsageError(stderr string, exitCode int) bool {
 	low := strings.ToLower(stderr)
-	return strings.Contains(low, "flag provided but not defined") ||
-		strings.Contains(low, "unknown flag:") ||
-		strings.Contains(low, "error parsing regexp")
+	for _, pat := range []string{
+		"flag provided but not defined",
+		"unknown flag:",
+		"unknown shorthand flag:",
+		"error parsing regexp",
+		"error: unexpected argument",
+		"error: unrecognized subcommand",
+		"error: invalid value",
+		"error: the following required arguments were not provided",
+		"unknown op:",
+		"unknown command:",
+		"unknown subcommand",
+		"unrecognized option",
+		"invalid option --",
+		"illegal option --",
+	} {
+		if strings.Contains(low, pat) {
+			return true
+		}
+	}
+	if exitCode == 2 && strings.Contains(low, "usage:") {
+		return true
+	}
+	return false
+}
+
+func recordPostFaultCrash(tracker *runTracker, reason string) {
+	tracker.recoveryFailed = true
+	tracker.postFaultFailures++
+	tracker.postFaultCrashes++
+	if tracker.recoveryReason == "" {
+		tracker.recoveryReason = reason
+	}
+}
+
+func extractExitCode(err error) int {
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.ExitCode()
+	}
+	return 0
 }
 
 func isSignaledExit(err error) bool {

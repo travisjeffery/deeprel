@@ -381,6 +381,39 @@ func Execute(ctx context.Context, c *schema.Cassette, opts RunOptions) RunResult
 					armFault(idx, st)
 				}
 
+			case fault.KindOverwrite:
+				payload, err := fault.DecodeOverwritePayload(st.Hex, st.Base64)
+				if err != nil {
+					return finish(RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
+				}
+				if err := fault.InjectOverwrite(stateDir, st.Path, st.Offset, payload); err != nil {
+					return finish(RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
+				}
+				faultsApplied = append(faultsApplied, schema.FaultEvent{
+					StepIndex: idx,
+					Kind:      fault.KindOverwrite,
+					Path:      st.Path,
+					Triggered: true,
+					Detail:    fmt.Sprintf("overwrote %d byte(s) in %s at offset %d", len(payload), st.Path, st.Offset),
+				})
+
+			case fault.KindBitflip:
+				mask, err := fault.ParseBitflipMask(st.Mask)
+				if err != nil {
+					return finish(RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
+				}
+				before, after, err := fault.InjectBitflip(stateDir, st.Path, st.Offset, mask)
+				if err != nil {
+					return finish(RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
+				}
+				faultsApplied = append(faultsApplied, schema.FaultEvent{
+					StepIndex: idx,
+					Kind:      fault.KindBitflip,
+					Path:      st.Path,
+					Triggered: true,
+					Detail:    fmt.Sprintf("flipped bits in %s at offset %d (mask=0x%02x, 0x%02x->0x%02x)", st.Path, st.Offset, mask, before, after),
+				})
+
 			case fault.KindStaleSocket:
 				if _, err := fault.InjectStaleSocket(stateDir, st.Path); err != nil {
 					return finish(RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
@@ -856,6 +889,9 @@ func scrubbedRunEnv(cfg subprocessConfig) []string {
 
 var crashSignatures = []string{
 	"panic:",
+	"panicked at",
+	"RUST_BACKTRACE",
+	"stack backtrace:",
 	"fatal error:",
 	"runtime error:",
 	"Traceback (most recent call last):",

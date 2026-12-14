@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -1685,6 +1686,775 @@ func main() {
 		}
 		if !sawUntriggeredStop {
 			t.Fatalf("expected untriggered FaultEvent when stop consumed armed timeout, got %+v", res.FaultsApplied)
+		}
+	})
+}
+
+func TestRustCrashAndUsageClassificationAndPostFaultShrinking(t *testing.T) {
+	ctx := context.Background()
+	work := t.TempDir()
+
+	// Driver script simulating Rust panic signatures, clap usage errors, and binary WAL corruption recovery.
+	driverPath := filepath.Join(work, "rust-sim.sh")
+	driverSrc := `#!/bin/sh
+set -eu
+mode="${DEEPREL_MODE:-buggy}"
+op="${DEEPREL_STEP_OP:-}"
+wal="$DEEPREL_STATE_DIR/wal.bin"
+case "$op" in
+  seed)
+    printf 'MAGIC001' > "$wal"
+    ;;
+  prefault_rust_panic)
+    printf "thread 'main' panicked at src/main.rs:42:9:\nunexpected startup invariant\nnote: run with RUST_BACKTRACE=1 environment variable to display a backtrace\n" >&2
+    exit 101
+    ;;
+  clap_usage_err)
+    printf "error: unexpected argument '--bogus' found\n\nUsage: rust-sim [OPTIONS]\n" >&2
+    exit 2
+    ;;
+  unknown_op_err)
+    printf "unknown op: bogus\n" >&2
+    exit 2
+    ;;
+  recover)
+    if [ ! -f "$wal" ]; then
+      exit 0
+    fi
+    hdr="$(cat "$wal")"
+    if [ "$hdr" != "MAGIC001" ]; then
+      if [ "$mode" = "fixed" ]; then
+        printf 'MAGIC001' > "$wal"
+        exit 0
+      fi
+      printf "thread 'tokio-rt-worker' panicked at src/storage.rs:88:13:\ncorrupt WAL header\nstack backtrace:\n   0: storage::open\n" >&2
+      exit 101
+    fi
+    ;;
+  *)
+    printf "unknown op: %s\n" "$op" >&2
+    exit 2
+    ;;
+esac
+`
+	if err := os.WriteFile(driverPath, []byte(driverSrc), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	manifestPath := filepath.Join(work, "deeprel-target.json")
+	m := &schema.TargetManifest{
+		Schema:     1,
+		Kind:       "deeprel-target",
+		Name:       "rust-crash-sim",
+		Adapter:    schema.TargetAdapterCLI,
+		WorkDir:    work,
+		Command:    []string{driverPath},
+		StateFiles: []schema.TargetStateFile{{Path: "wal.bin", Format: "non_empty"}},
+		StepTemplates: map[string]schema.TargetStepTemplate{
+			"*": {Args: []string{}},
+		},
+		Oracle: &schema.OracleSpec{
+			Invariant:             oracle.InvariantTargetContract,
+			RequireFaultTriggered: true,
+		},
+	}
+	prep, err := target.Prepare(ctx, m, manifestPath)
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	defer prep.Close()
+
+	eval := func(c *schema.Cassette, mode string) schema.Verdict {
+		res := target.Execute(ctx, prep, c, target.RunOptions{Mode: mode, StepTimeout: 5 * time.Second})
+		eff := target.EffectiveCassetteForOracle(c, m)
+		return oracle.Evaluate(eff, res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+	}
+
+	// 1. Pre-fault Rust panic MUST fail closed as error (exit 2), NEVER confirmed.
+	prePanic := &schema.Cassette{
+		Schema: 1,
+		Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract},
+		Steps:  []schema.Step{{Op: "prefault_rust_panic"}},
+	}
+	if v := eval(prePanic, "buggy"); v.Status != schema.StatusError || v.ExitCode != schema.ExitError {
+		t.Fatalf("pre-fault Rust panic expected error/2, got %s/%d: %s", v.Status, v.ExitCode, v.Summary)
+	}
+
+	// 2. Rust clap usage error & unknown op MUST fail closed as error (exit 2) EVEN AFTER a fault!
+	for _, usageOp := range []string{"clap_usage_err", "unknown_op_err"} {
+		postUsage := &schema.Cassette{
+			Schema: 1,
+			Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: true},
+			Steps: []schema.Step{
+				{Op: "seed"},
+				{Op: "fault", Kind: "bitflip", Path: "wal.bin", Offset: 0, Mask: "0x01"},
+				{Op: usageOp},
+			},
+		}
+		if v := eval(postUsage, "buggy"); v.Status != schema.StatusError || v.ExitCode != schema.ExitError {
+			t.Fatalf("post-fault usage error (%s) expected error/2, got %s/%d: %s", usageOp, v.Status, v.ExitCode, v.Summary)
+		}
+	}
+
+	// 3. Post-fault Rust panic during recovery MUST classify as confirmed (exit 1) so shrink works!
+	bloated := &schema.Cassette{
+		Schema:  1,
+		ID:      "rust-post-fault-panic",
+		Fixture: m.Name,
+		Oracle:  &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: true},
+		Steps: []schema.Step{
+			{Op: "noop"},
+			{Op: "seed"},
+			{Op: "noop"},
+			{Op: "fault", Kind: "overwrite", Path: "wal.bin", Offset: 0, Hex: "deadbeef"},
+			{Op: "noop"},
+			{Op: "recover"},
+			{Op: "noop"},
+		},
+	}
+	vBuggy := eval(bloated, "buggy")
+	if vBuggy.Status != schema.StatusConfirmed || vBuggy.ExitCode != schema.ExitConfirmed {
+		t.Fatalf("post-fault Rust recovery panic expected confirmed/1, got %s/%d: %s", vBuggy.Status, vBuggy.ExitCode, vBuggy.Summary)
+	}
+	if vBuggy.Observation == nil || vBuggy.Observation.Metrics["post_fault_crashes"] < 1 {
+		t.Fatalf("expected post_fault_crashes >= 1 in observation, got %+v", vBuggy.Observation)
+	}
+	if vFixed := eval(bloated, "fixed"); vFixed.Status != schema.StatusRefuted || vFixed.ExitCode != schema.ExitPass {
+		t.Fatalf("fixed recovery expected refuted/0, got %s/%d: %s", vFixed.Status, vFixed.ExitCode, vFixed.Summary)
+	}
+
+	// Shrink MUST reduce bloated cassette cleanly to 1-minimal [seed, fault:overwrite, recover]!
+	sres, err := shrink.Minimize(ctx, bloated, func(_ context.Context, steps []schema.Step) schema.Verdict {
+		cand := *bloated
+		cand.Steps = steps
+		return eval(&cand, "buggy")
+	}, shrink.Options{MaxEvaluations: 64})
+	if err != nil {
+		t.Fatalf("shrink post-fault panic: %v", err)
+	}
+	if !sres.Stats.OneMinimal || len(sres.Cassette.Steps) != 3 {
+		t.Fatalf("expected 1-minimal 3-step cassette [seed, fault:overwrite, recover], got stats=%+v steps=%+v", sres.Stats, sres.Cassette.Steps)
+	}
+
+	// 4. Post-fault HTTP server restart panic MUST classify as confirmed (exit 1) and shrink cleanly,
+	// while pre-fault HTTP startup panic MUST fail closed as error (exit 2); also verifies leading '/' step.Path and url_path!
+	httpRepo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(httpRepo, "go.mod"), []byte("module example.com/httpcrash\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	httpSrc := `package main
+
+import (
+	"flag"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+)
+
+func main() {
+	mode := flag.String("mode", "buggy", "")
+	flag.Parse()
+
+	stateDir := os.Getenv("DEEPREL_STATE_DIR")
+	logPath := filepath.Join(stateDir, "raft.log")
+	if os.Getenv("FORCE_PREFAULT_PANIC") == "1" {
+		fmt.Fprintln(os.Stderr, "thread 'main' panicked at src/main.rs:10:5: startup panic")
+		os.Exit(101)
+	}
+	if raw, err := os.ReadFile(logPath); err == nil {
+		if string(raw) != "VALID_RAFT_ENTRY" {
+			if *mode == "fixed" {
+				_ = os.WriteFile(logPath, []byte("VALID_RAFT_ENTRY"), 0o644)
+			} else {
+				fmt.Fprintln(os.Stderr, "thread 'tokio-rt-worker' panicked at src/raft.rs:145:9: corrupt raft log")
+				os.Exit(101)
+			}
+		}
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("/write", func(w http.ResponseWriter, r *http.Request) {
+		_ = os.WriteFile(logPath, []byte("VALID_RAFT_ENTRY"), 0o644)
+		w.WriteHeader(http.StatusOK)
+	})
+	_ = http.ListenAndServe(os.Getenv("ADDR"), mux)
+}
+`
+	if err := os.WriteFile(filepath.Join(httpRepo, "main.go"), []byte(httpSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	httpManifest := &schema.TargetManifest{
+		Schema:  1,
+		Kind:    "deeprel-target",
+		Name:    "http-rust-panic",
+		Adapter: schema.TargetAdapterHTTP,
+		WorkDir: httpRepo,
+		Build:   &schema.TargetBuildSpec{Cmd: []string{"go", "build", "-buildvcs=false", "-o", "${BIN}", "."}},
+		Command: []string{"${BIN}"},
+		Modes: map[string]schema.TargetModeOverride{
+			"buggy":   {Args: []string{"--mode", "buggy"}},
+			"fixed":   {Args: []string{"--mode", "fixed"}},
+			"preboom": {Args: []string{"--mode", "buggy"}, Env: map[string]string{"FORCE_PREFAULT_PANIC": "1"}},
+		},
+		HTTP: &schema.TargetHTTPSpec{
+			HealthURL:      "http://127.0.0.1:${PORT}/healthz",
+			ReadyTimeoutMS: 3000,
+			DefaultMethod:  "POST",
+			DefaultPath:    "/write",
+		},
+		StateFiles: []schema.TargetStateFile{{Path: "raft.log", Format: "non_empty"}},
+		Oracle:     &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: true},
+	}
+	httpPrep, err := target.Prepare(ctx, httpManifest, filepath.Join(httpRepo, "deeprel-target.json"))
+	if err != nil {
+		t.Fatalf("Prepare http crash server: %v", err)
+	}
+	defer httpPrep.Close()
+
+	evalHTTP := func(c *schema.Cassette, mode string) schema.Verdict {
+		res := target.Execute(ctx, httpPrep, c, target.RunOptions{Mode: mode, StepTimeout: 5 * time.Second})
+		eff := target.EffectiveCassetteForOracle(c, httpManifest)
+		return oracle.Evaluate(eff, res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+	}
+
+	// Pre-fault HTTP startup Rust panic -> error/2.
+	httpPreBoom := &schema.Cassette{
+		Schema: 1,
+		Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract},
+		Steps:  []schema.Step{{Op: "start"}},
+	}
+	if v := evalHTTP(httpPreBoom, "preboom"); v.Status != schema.StatusError || v.ExitCode != schema.ExitError {
+		t.Fatalf("pre-fault HTTP startup panic expected error/2, got %s/%d: %s", v.Status, v.ExitCode, v.Summary)
+	}
+
+	// Post-fault HTTP restart Rust panic using leading '/' step.Path (/write, /healthz) and url_path!
+	httpPostPanic := &schema.Cassette{
+		Schema: 1,
+		Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: true},
+		Steps: []schema.Step{
+			{Op: "start"},
+			{Op: "get", Path: "/healthz"},
+			{Op: "request", URLPath: "/write", Args: map[string]string{"method": "POST"}},
+			{Op: "fault", Kind: "sigkill"},
+			{Op: "fault", Kind: "bitflip", Path: "raft.log", Offset: 0, Mask: "0x01"},
+			{Op: "restart"},
+		},
+	}
+	if v := evalHTTP(httpPostPanic, "buggy"); v.Status != schema.StatusConfirmed || v.ExitCode != schema.ExitConfirmed {
+		t.Fatalf("post-fault HTTP restart Rust panic expected confirmed/1, got %s/%d: %s", v.Status, v.ExitCode, v.Summary)
+	}
+	if v := evalHTTP(httpPostPanic, "fixed"); v.Status != schema.StatusRefuted || v.ExitCode != schema.ExitPass {
+		t.Fatalf("post-fault HTTP restart fixed expected refuted/0, got %s/%d: %s", v.Status, v.ExitCode, v.Summary)
+	}
+
+	// On-disk fault directly followed by an HTTP request step (NO explicit start/restart):
+	// ensureServer() post-fault startup crash MUST clear pendingOnDiskRecovery so oracle
+	// returns confirmed (exit 1) rather than inconclusive (exit 3).
+	httpDirectAfterDiskFault := &schema.Cassette{
+		Schema: 1,
+		Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: true},
+		Steps: []schema.Step{
+			{Op: "start"},
+			{Op: "request", URLPath: "/write", Args: map[string]string{"method": "POST"}},
+			{Op: "stop"},
+			{Op: "fault", Kind: "bitflip", Path: "raft.log", Offset: 0, Mask: "0x01"},
+			{Op: "get", Path: "/healthz"},
+		},
+	}
+	vDirect := evalHTTP(httpDirectAfterDiskFault, "buggy")
+	if vDirect.Status != schema.StatusConfirmed || vDirect.ExitCode != schema.ExitConfirmed {
+		t.Fatalf("post-fault HTTP startup crash on direct GET expected confirmed/1, got %s/%d: %s (obs=%+v)", vDirect.Status, vDirect.ExitCode, vDirect.Summary, vDirect.Observation)
+	}
+	if vDirect.Observation == nil || !vDirect.Observation.Exercised {
+		t.Fatalf("expected exercised=true after post-fault HTTP startup crash, got obs=%+v", vDirect.Observation)
+	}
+	if vDirectFixed := evalHTTP(httpDirectAfterDiskFault, "fixed"); vDirectFixed.Status != schema.StatusRefuted || vDirectFixed.ExitCode != schema.ExitPass {
+		t.Fatalf("post-fault HTTP startup recovery on direct GET fixed expected refuted/0, got %s/%d: %s", vDirectFixed.Status, vDirectFixed.ExitCode, vDirectFixed.Summary)
+	}
+
+	// Relative st.Path (e.g. "raft/log.json") MUST NOT clobber step_templates["*"].Path ("/step");
+	// only leading-slash st.Path or explicit st.URLPath overrides the request URL path.
+	tplServerDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tplServerDir, "go.mod"), []byte("module example.com/tplsrv\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tplServerSrc := `package main
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+)
+
+func main() {
+	addr := os.Getenv("ADDR")
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/step", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if !strings.Contains(string(body), "raft/log.json") {
+			http.Error(w, "missing logical path in body", http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/custom", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	if err := http.ListenAndServe(addr, mux); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(tplServerDir, "main.go"), []byte(tplServerSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tplManifest := &schema.TargetManifest{
+		Schema:  1,
+		Kind:    "deeprel-target",
+		Name:    "tpl-http-target",
+		Adapter: schema.TargetAdapterHTTP,
+		WorkDir: tplServerDir,
+		Build:   &schema.TargetBuildSpec{Cmd: []string{"go", "build", "-buildvcs=false", "-o", "${BIN}", "."}},
+		Command: []string{"${BIN}"},
+		HTTP: &schema.TargetHTTPSpec{
+			HealthURL:      "http://127.0.0.1:${PORT}/healthz",
+			ReadyTimeoutMS: 5000,
+			DefaultMethod:  "POST",
+			DefaultPath:    "/step",
+		},
+		StepTemplates: map[string]schema.TargetStepTemplate{
+			"*": {
+				Method:       "POST",
+				Path:         "/step",
+				Body:         `{"op":"${OP}","path":"${PATH}"}`,
+				ExpectStatus: 200,
+			},
+		},
+		Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract},
+	}
+	tplPrep, err := target.Prepare(ctx, tplManifest, filepath.Join(tplServerDir, "deeprel-target.json"))
+	if err != nil {
+		t.Fatalf("Prepare tpl-http-target: %v", err)
+	}
+	defer tplPrep.Close()
+	relPathCas := &schema.Cassette{
+		Schema: 1,
+		Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract},
+		Steps: []schema.Step{
+			{Op: "apply", Path: "raft/log.json"},
+			{Op: "apply", URLPath: "/custom", Path: "raft/log.json"},
+			{Op: "get", Path: "/custom"},
+		},
+	}
+	tplRes := target.Execute(ctx, tplPrep, relPathCas, target.RunOptions{StepTimeout: 5 * time.Second})
+	tplVerdict := oracle.Evaluate(relPathCas, tplRes.Observation, tplRes.FaultsApplied, tplRes.HarnessErr, tplRes.ErrorDetail, tplRes.Duration.Milliseconds())
+	if tplVerdict.Status != schema.StatusRefuted || tplVerdict.ExitCode != schema.ExitPass {
+		t.Fatalf("relative step.Path must preserve step_templates path /step and return refuted/0, got %s/%d: %s (obs=%+v)", tplVerdict.Status, tplVerdict.ExitCode, tplVerdict.Summary, tplVerdict.Observation)
+	}
+}
+
+func TestCargoRustOnboardingBuildEnvBinaryFaultsAndRustTestAdapter(t *testing.T) {
+	if _, err := exec.LookPath("cargo"); err != nil {
+		t.Skip("cargo not installed in PATH")
+	}
+	ctx := context.Background()
+
+	// 1. Cargo workspace with a binary crate + target/.rustc_info.json artifact (skipped during init-target).
+	t.Run("cargo_workspace_cli_build_env_and_binary_faults", func(t *testing.T) {
+		repo := t.TempDir()
+		mustWrite := func(rel, body string) {
+			t.Helper()
+			full := filepath.Join(repo, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		mustWrite("Cargo.toml", `[workspace]
+members = ["crates/waltool"]
+resolver = "2"
+`)
+		mustWrite("crates/waltool/Cargo.toml", `[package]
+name = "waltool"
+version = "0.1.0"
+edition = "2021"
+`)
+		// Build script checks that pass_env reached cargo build!
+		mustWrite("crates/waltool/build.rs", `fn main() {
+    if let Ok(v) = std::env::var("DEEPREL_CUSTOM_BUILD_MARKER") {
+        println!("cargo:rustc-env=CUSTOM_MARKER={v}");
+    }
+}
+`)
+		mustWrite("crates/waltool/src/main.rs", `use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+fn main() {
+    let state_dir = PathBuf::from(env::var("DEEPREL_STATE_DIR").unwrap_or_else(|_| ".".into()));
+    let mode = env::var("DEEPREL_MODE").unwrap_or_else(|_| "buggy".into());
+    let op = env::var("DEEPREL_STEP_OP").unwrap_or_default();
+    let wal_path = state_dir.join("segment.bin");
+
+    // Verify custom pass_env survived build.rs when configured.
+    if op == "check_marker" {
+        let got = option_env!("CUSTOM_MARKER").unwrap_or("");
+        if got != "preserved-ok" {
+            eprintln!("missing build pass_env marker: got={got:?}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    match op.as_str() {
+        "seed" => {
+            fs::write(&wal_path, b"\x00\x00\x00\x01DATA").expect("write segment");
+        }
+        "recover" => {
+            let bytes = fs::read(&wal_path).expect("read segment");
+            if bytes.len() < 8 || &bytes[0..4] != b"\x00\x00\x00\x01" {
+                if mode == "fixed" {
+                    fs::write(&wal_path, b"\x00\x00\x00\x01DATA").expect("repair segment");
+                    return;
+                }
+                panic!("corrupt segment magic header: {:x?}", &bytes[..bytes.len().min(4)]);
+            }
+        }
+        other => {
+            eprintln!("unknown op: {other}");
+            std::process::exit(2);
+        }
+    }
+}
+`)
+		// Pre-existing Cargo build artifact under target/ must be skipped by init-target!
+		mustWrite("target/.rustc_info.json", `{"rustc":"1.0"}`)
+
+		outDir := filepath.Join(t.TempDir(), "cargo-scaffold")
+		rep, err := target.Init(ctx, target.InitOptions{
+			RepoDir:    repo,
+			Kind:       "auto",
+			OutDir:     outDir,
+			StateFiles: []string{"segment.bin:non_empty"},
+		})
+		if err != nil {
+			t.Fatalf("target.Init cargo workspace: %v", err)
+		}
+		if rep.Adapter != schema.TargetAdapterCLI || rep.DetectedFrom != "cargo-bin" {
+			t.Fatalf("expected cargo-bin CLI auto-detection, got adapter=%q detected_from=%q", rep.Adapter, rep.DetectedFrom)
+		}
+		if !strings.Contains(rep.Commands["replay"], "deeprel_regression_test.rs") {
+			t.Fatalf("expected Cargo init-target replay command to suggest .rs regression test, got %q", rep.Commands["replay"])
+		}
+
+		m, absPath, err := target.LoadManifest(rep.ManifestPath)
+		if err != nil {
+			t.Fatalf("LoadManifest: %v", err)
+		}
+		if m.Build == nil || m.Build.Binary != "target/debug/waltool" {
+			t.Fatalf("expected Cargo build.binary=target/debug/waltool, got %+v", m.Build)
+		}
+
+		// Configure pass_env + explicit CARGO_TARGET_DIR override to verify scrubbedBuildEnv and binary resolution!
+		customTargetDir := filepath.Join(t.TempDir(), "cargo-target-out")
+		t.Setenv("CARGO_TARGET_DIR", customTargetDir)
+		t.Setenv("DEEPREL_CUSTOM_BUILD_MARKER", "preserved-ok")
+		m.PassEnv = append(m.PassEnv, "DEEPREL_CUSTOM_BUILD_MARKER")
+		m.StepTemplates = map[string]schema.TargetStepTemplate{"*": {Args: []string{}}}
+
+		prep, err := target.Prepare(ctx, m, absPath)
+		if err != nil {
+			t.Fatalf("Prepare cargo binary with CARGO_TARGET_DIR: %v", err)
+		}
+		defer prep.Close()
+		if !strings.HasPrefix(prep.BinaryPath, customTargetDir) {
+			t.Fatalf("expected resolved Cargo BinaryPath inside CARGO_TARGET_DIR %q, got %q", customTargetDir, prep.BinaryPath)
+		}
+
+		eval := func(c *schema.Cassette, mode string) schema.Verdict {
+			res := target.Execute(ctx, prep, c, target.RunOptions{Mode: mode, StepTimeout: 10 * time.Second})
+			eff := target.EffectiveCassetteForOracle(c, m)
+			return oracle.Evaluate(eff, res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+		}
+
+		// Verify pass_env reached build.rs during Prepare!
+		markerCas := &schema.Cassette{
+			Schema: 1,
+			Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: false},
+			Steps:  []schema.Step{{Op: "check_marker"}},
+		}
+		if v := eval(markerCas, "fixed"); v.Status != schema.StatusRefuted {
+			t.Fatalf("pass_env build marker check expected refuted, got %s: %s", v.Status, v.Summary)
+		}
+
+		// fault:overwrite (base64) + fault:bitflip with require_fault_triggered: true -> buggy confirmed (exit 1), fixed refuted (exit 0), shrink to 1-minimal!
+		overwriteCas := &schema.Cassette{
+			Schema: 1,
+			ID:     "cargo-overwrite-bloated",
+			Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: true},
+			Steps: []schema.Step{
+				{Op: "noop"},
+				{Op: "seed"},
+				{Op: "fault", Kind: "overwrite", Path: "segment.bin", Offset: 0, Base64: "3q2+7w=="},
+				{Op: "noop"},
+				{Op: "recover"},
+			},
+		}
+		if v := eval(overwriteCas, "buggy"); v.Status != schema.StatusConfirmed || v.ExitCode != schema.ExitConfirmed {
+			t.Fatalf("cargo overwrite buggy expected confirmed/1, got %s/%d: %s", v.Status, v.ExitCode, v.Summary)
+		}
+		if v := eval(overwriteCas, "fixed"); v.Status != schema.StatusRefuted || v.ExitCode != schema.ExitPass {
+			t.Fatalf("cargo overwrite fixed expected refuted/0, got %s/%d: %s", v.Status, v.ExitCode, v.Summary)
+		}
+
+		sres, err := shrink.Minimize(ctx, overwriteCas, func(_ context.Context, steps []schema.Step) schema.Verdict {
+			cand := *overwriteCas
+			cand.Steps = steps
+			return eval(&cand, "buggy")
+		}, shrink.Options{MaxEvaluations: 64})
+		if err != nil {
+			t.Fatalf("shrink cargo overwrite: %v", err)
+		}
+		if !sres.Stats.OneMinimal || len(sres.Cassette.Steps) != 3 {
+			t.Fatalf("expected 1-minimal 3-step cassette [seed, fault:overwrite, recover], got stats=%+v steps=%+v", sres.Stats, sres.Cassette.Steps)
+		}
+
+		bitflipCas := &schema.Cassette{
+			Schema: 1,
+			Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: true},
+			Steps: []schema.Step{
+				{Op: "seed"},
+				{Op: "fault", Kind: "bitflip", Path: "segment.bin", Offset: 3, Mask: "0x01"},
+				{Op: "recover"},
+			},
+		}
+		if v := eval(bitflipCas, "buggy"); v.Status != schema.StatusConfirmed {
+			t.Fatalf("cargo bitflip buggy expected confirmed, got %s: %s", v.Status, v.Summary)
+		}
+		if v := eval(bitflipCas, "fixed"); v.Status != schema.StatusRefuted {
+			t.Fatalf("cargo bitflip fixed expected refuted, got %s: %s", v.Status, v.Summary)
+		}
+	})
+
+	// 2. Test-only Cargo library crate auto-detected as rust-test adapter!
+	t.Run("cargo_library_rust_test_adapter_end_to_end", func(t *testing.T) {
+		repo := t.TempDir()
+		mustWrite := func(rel, body string) {
+			t.Helper()
+			full := filepath.Join(repo, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		mustWrite("Cargo.toml", `[package]
+name = "durable_lib"
+version = "0.1.0"
+edition = "2021"
+`)
+		mustWrite("src/lib.rs", `use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+pub fn append_and_verify(state_dir: &PathBuf, mode: &str) -> Result<(), String> {
+    let p = state_dir.join("wal.bin");
+    if let Ok(raw) = fs::read(&p) {
+        if raw.len() != 8 || &raw[0..4] != b"WAL1" {
+            if mode != "fixed" {
+                return Err(format!("corrupt wal bytes: {:x?}", raw));
+            }
+        }
+    }
+    fs::write(&p, b"WAL1\x00\x00\x00\x01").map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durable_wal_recovery() {
+        let dir = PathBuf::from(env::var("DEEPREL_STATE_DIR").unwrap_or_else(|_| ".".into()));
+        let mode = env::var("DEEPREL_MODE").unwrap_or_else(|_| "buggy".into());
+        append_and_verify(&dir, &mode).expect("wal recovery failed");
+    }
+}
+`)
+
+		outDir := filepath.Join(t.TempDir(), "rust-test-scaffold")
+		rep, err := target.Init(ctx, target.InitOptions{
+			RepoDir:     repo,
+			Kind:        "auto",
+			OutDir:      outDir,
+			TestPattern: "durable_wal_recovery",
+			StateFiles:  []string{"wal.bin:non_empty"},
+		})
+		if err != nil {
+			t.Fatalf("target.Init rust-test: %v", err)
+		}
+		if rep.Adapter != schema.TargetAdapterRustTest {
+			t.Fatalf("expected rust-test adapter, got %q (detected_from=%q)", rep.Adapter, rep.DetectedFrom)
+		}
+
+		m, absPath, err := target.LoadManifest(rep.ManifestPath)
+		if err != nil {
+			t.Fatalf("LoadManifest rust-test: %v", err)
+		}
+		prep, err := target.Prepare(ctx, m, absPath)
+		if err != nil {
+			t.Fatalf("Prepare rust-test: %v", err)
+		}
+		defer prep.Close()
+
+		eval := func(c *schema.Cassette, mode string) schema.Verdict {
+			res := target.Execute(ctx, prep, c, target.RunOptions{Mode: mode, StepTimeout: 10 * time.Second})
+			eff := target.EffectiveCassetteForOracle(c, m)
+			return oracle.Evaluate(eff, res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+		}
+
+		cas := &schema.Cassette{
+			Schema: 1,
+			ID:     "rust-test-bitflip",
+			Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: true},
+			Steps: []schema.Step{
+				{Op: "noop"},
+				{Op: "test", Key: "durable_wal_recovery"},
+				{Op: "fault", Kind: "bitflip", Path: "wal.bin", Offset: 0, Mask: "0x01"},
+				{Op: "noop"},
+				{Op: "test", Key: "durable_wal_recovery"},
+			},
+		}
+		if v := eval(cas, "buggy"); v.Status != schema.StatusConfirmed || v.ExitCode != schema.ExitConfirmed {
+			t.Fatalf("rust-test buggy expected confirmed/1, got %s/%d: %s", v.Status, v.ExitCode, v.Summary)
+		}
+		if v := eval(cas, "fixed"); v.Status != schema.StatusRefuted || v.ExitCode != schema.ExitPass {
+			t.Fatalf("rust-test fixed expected refuted/0, got %s/%d: %s", v.Status, v.ExitCode, v.Summary)
+		}
+
+		// Shrink to 1-minimal 3-step cassette!
+		sres, err := shrink.Minimize(ctx, cas, func(_ context.Context, steps []schema.Step) schema.Verdict {
+			cand := *cas
+			cand.Steps = steps
+			return eval(&cand, "buggy")
+		}, shrink.Options{MaxEvaluations: 64})
+		if err != nil {
+			t.Fatalf("shrink rust-test: %v", err)
+		}
+		if !sres.Stats.OneMinimal || len(sres.Cassette.Steps) != 3 {
+			t.Fatalf("expected 1-minimal 3-step rust-test cassette, got stats=%+v steps=%+v", sres.Stats, sres.Cassette.Steps)
+		}
+
+		// Unmatched test filter ("running 0 tests") -> inconclusive (exit 3).
+		noMatch := &schema.Cassette{
+			Schema: 1,
+			Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract},
+			Steps:  []schema.Step{{Op: "test", Key: "nonexistent_rust_test_name"}},
+		}
+		if v := eval(noMatch, "buggy"); v.Status != schema.StatusInconclusive || v.ExitCode != schema.ExitInconclusive {
+			t.Fatalf("rust-test no-match expected inconclusive/3, got %s/%d: %s", v.Status, v.ExitCode, v.Summary)
+		}
+	})
+
+	// 3. Cargo workspace --pkg normalization, HTTP mode --pkg honoring, and library-only crate rejection.
+	t.Run("cargo_workspace_pkg_selection_and_validation", func(t *testing.T) {
+		ws := t.TempDir()
+		mustWrite := func(rel, body string) {
+			t.Helper()
+			full := filepath.Join(ws, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mustWrite("Cargo.toml", "[workspace]\nmembers = [\"crates/alpha-cli\", \"crates/beta-srv\", \"crates/core-lib\"]\nresolver = \"2\"\n")
+		mustWrite("crates/alpha-cli/Cargo.toml", "[package]\nname = \"alpha-cli\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+		mustWrite("crates/alpha-cli/src/main.rs", "fn main() {}\n")
+		mustWrite("crates/beta-srv/Cargo.toml", "[package]\nname = \"beta-srv\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+		mustWrite("crates/beta-srv/src/main.rs", "fn main() {}\n")
+		mustWrite("crates/core-lib/Cargo.toml", "[package]\nname = \"core-lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+		mustWrite("crates/core-lib/src/lib.rs", "#[cfg(test)]\nmod tests { #[test] fn ok() {} }\n")
+
+		// CLI mode with leading ./ relative --pkg selects beta-srv (not primaryBin alpha-cli).
+		cliRep, err := target.Init(ctx, target.InitOptions{
+			RepoDir: ws,
+			Kind:    "cli",
+			Pkg:     "./crates/beta-srv",
+			OutDir:  filepath.Join(t.TempDir(), "cli-beta"),
+		})
+		if err != nil {
+			t.Fatalf("Init cli --pkg ./crates/beta-srv: %v", err)
+		}
+		cliMan, _, err := target.LoadManifest(cliRep.ManifestPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cliMan.Build == nil || cliMan.Build.Binary != "target/debug/beta-srv" {
+			t.Fatalf("expected beta-srv binary, got %+v", cliMan.Build)
+		}
+
+		// HTTP mode honors --pkg ./crates/beta-srv too.
+		httpRep, err := target.Init(ctx, target.InitOptions{
+			RepoDir: ws,
+			Kind:    "http",
+			Pkg:     "./crates/beta-srv",
+			OutDir:  filepath.Join(t.TempDir(), "http-beta"),
+		})
+		if err != nil {
+			t.Fatalf("Init http --pkg ./crates/beta-srv: %v", err)
+		}
+		httpMan, _, err := target.LoadManifest(httpRep.ManifestPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if httpMan.Build == nil || httpMan.Build.Binary != "target/debug/beta-srv" || !strings.Contains(strings.Join(httpMan.Build.Cmd, " "), "-p beta-srv --bin beta-srv") {
+			t.Fatalf("expected HTTP cargo build for beta-srv, got %+v", httpMan.Build)
+		}
+
+		// Library-only crate with --kind cli MUST fail closed instead of pairing core-lib with alpha-cli's binary.
+		if _, err := target.Init(ctx, target.InitOptions{
+			RepoDir: ws,
+			Kind:    "cli",
+			Pkg:     "crates/core-lib",
+			OutDir:  filepath.Join(t.TempDir(), "cli-lib"),
+		}); err == nil || !strings.Contains(err.Error(), "has no binary target") {
+			t.Fatalf("expected clear error for library-only crate in cli mode, got err=%v", err)
+		}
+
+		// Auto mode with --pkg ./crates/core-lib selects rust-test for core-lib.
+		autoRep, err := target.Init(ctx, target.InitOptions{
+			RepoDir: ws,
+			Kind:    "auto",
+			Pkg:     "./crates/core-lib",
+			OutDir:  filepath.Join(t.TempDir(), "auto-lib"),
+		})
+		if err != nil {
+			t.Fatalf("Init auto --pkg ./crates/core-lib: %v", err)
+		}
+		autoMan, _, err := target.LoadManifest(autoRep.ManifestPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if autoMan.Adapter != schema.TargetAdapterRustTest || autoMan.RustTest == nil || autoMan.RustTest.Package != "core-lib" {
+			t.Fatalf("expected rust-test adapter for core-lib, got adapter=%q rust_test=%+v", autoMan.Adapter, autoMan.RustTest)
 		}
 	})
 }
