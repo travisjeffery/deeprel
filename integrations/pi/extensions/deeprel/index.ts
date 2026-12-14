@@ -99,10 +99,18 @@ export function createDeeprelExtension(options: DeeprelExtensionOptions = {}) {
 
     const refreshUI = (ctx: PiExtensionContext): void => {
       if (!ctx.hasUI) return;
-      ctx.ui.setStatus(STATUS_KEY, formatStatusBar(state, runningOp));
+      const bar = formatStatusBar(state, runningOp);
+      ctx.ui.setStatus(STATUS_KEY, bar);
 
       if (!state.config || state.phase === "idle") {
         ctx.ui.setWidget(WIDGET_KEY, undefined);
+        return;
+      }
+
+      // Custom widget factories are TUI-only; fall back to plain string[] lines in RPC/other UI modes.
+      const isTui = ctx.mode === undefined || ctx.mode === "tui";
+      if (!isTui) {
+        ctx.ui.setWidget(WIDGET_KEY, bar ? [bar] : undefined);
         return;
       }
 
@@ -182,11 +190,11 @@ export function createDeeprelExtension(options: DeeprelExtensionOptions = {}) {
     pi.on("before_agent_start", async (event, ctx) => {
       const current = state.config ? state : loadCampaignState(ctx.cwd, stateDir);
       if (!current.config) return undefined;
+      if (current.phase === "idle" || current.phase === "stopped") {
+        return undefined;
+      }
       const st = getCampaignStats(current);
-      if (
-        st.confirmedOpen === 0 &&
-        (current.phase === "idle" || current.phase === "stopped" || current.phase === "completed")
-      ) {
+      if (current.phase === "completed" && st.confirmedOpen === 0) {
         return undefined;
       }
       const reminder =
@@ -860,6 +868,13 @@ export function createDeeprelExtension(options: DeeprelExtensionOptions = {}) {
     const openDashboard = async (ctx: PiExtensionContext): Promise<void> => {
       state = loadCampaignState(ctx.cwd, stateDir);
       if (!ctx.hasUI) return;
+      if (ctx.mode !== undefined && ctx.mode !== "tui") {
+        ctx.ui.notify(
+          "deeprel dashboard requires interactive TUI mode (use /deeprel status instead).",
+          "info",
+        );
+        return;
+      }
       if (!state.config) {
         ctx.ui.notify("No active deeprel campaign. Use /skill:deeprel or deeprel_campaign_init to begin.", "info");
         return;

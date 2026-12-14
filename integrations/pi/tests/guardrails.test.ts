@@ -246,6 +246,22 @@ describe("guardrails: tool_call interception and budget enforcement", () => {
         guardToolCall("edit", { path: ".deeprel/cassettes/retry.json" }, ws, completedWithOpen)?.block,
         true,
       );
+
+      // Stopping a campaign unconditionally deactivates guardToolCall even with open confirmed findings
+      const stoppedWithOpen = makeActiveState({
+        phase: "stopped",
+        stoppedReason: "stopped via /deeprel stop",
+        frozenFiles: state.frozenFiles,
+        findings: completedWithOpen.findings,
+      });
+      assert.equal(
+        guardToolCall("edit", { path: ".deeprel/cassettes/retry.json" }, ws, stoppedWithOpen),
+        undefined,
+      );
+      assert.equal(
+        guardToolCall("bash", { command: "rm -f .deeprel-pi/campaign.jsonl" }, ws, stoppedWithOpen),
+        undefined,
+      );
     } finally {
       rmSync(ws, { recursive: true, force: true });
     }

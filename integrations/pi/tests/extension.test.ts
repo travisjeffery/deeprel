@@ -298,4 +298,100 @@ describe("Pi extension wiring, UI rendering, commands, and hooks", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("/deeprel stop deactivates guardToolCall & before_agent_start even with open confirmed findings, and RPC mode uses string[] widgets", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "deeprel-pi-stop-"));
+    try {
+      assert.equal(runGit(dir, ["init"]).ok, true);
+      assert.equal(runGit(dir, ["config", "user.name", "Test Author"]).ok, true);
+      assert.equal(runGit(dir, ["config", "user.email", "test@example.com"]).ok, true);
+      assert.equal(runGit(dir, ["config", "commit.gpgsign", "false"]).ok, true);
+      mkdirSync(path.join(dir, ".deeprel", "cassettes"), { recursive: true });
+      const manifestPath = path.join(dir, ".deeprel", "deeprel-target.json");
+      const cassettePath = path.join(dir, ".deeprel", "cassettes", "bug.json");
+      writeFileSync(manifestPath, '{"schema":1,"kind":"deeprel-target"}\n');
+      writeFileSync(cassettePath, '{"schema":1,"id":"open-bug","steps":[{"op":"apply"}]}\n');
+      assert.equal(runGit(dir, ["add", "-A"]).ok, true);
+      assert.equal(runGit(dir, ["commit", "-m", "init"]).ok, true);
+
+      // Fake deeprel binary that returns confirmed (exit 1) for verify
+      const fakeBin = path.join(dir, "fake-deeprel.mjs");
+      writeFileSync(
+        fakeBin,
+        `#!/usr/bin/env node
+const v = {
+  schema: 1,
+  kind: "reliability-verdict",
+  status: "confirmed",
+  exit_code: 1,
+  cassette_id: "open-bug",
+  invariant: "idempotent_retry",
+  summary: "confirmed: duplicate apply",
+  violations: [{ invariant: "idempotent_retry", rule: "dup", expected: "0", actual: "1", message: "dup" }],
+  duration_ms: 5,
+};
+process.stdout.write(JSON.stringify(v) + "\\n");
+process.exit(1);
+`,
+      );
+      const { chmodSync } = await import("node:fs");
+      chmodSync(fakeBin, 0o755);
+      assert.equal(runGit(dir, ["add", "-A"]).ok, true);
+      assert.equal(runGit(dir, ["commit", "-m", "add fake bin"]).ok, true);
+
+      const h = createMockHarness(dir, true);
+      const initTool = h.tools.get("deeprel_campaign_init")!;
+      const verifyTool = h.tools.get("deeprel_verify")!;
+      const toolCallHandler = (h.handlers.get("tool_call") ?? [])[0];
+      const beforeHandler = (h.handlers.get("before_agent_start") ?? [])[0];
+
+      const initRes = await initTool.execute(
+        "tc-init",
+        { name: "Stop with open finding", target: ".deeprel/deeprel-target.json", deeprel_bin: fakeBin, max_iterations: 3 },
+        undefined,
+        undefined,
+        h.ctx,
+      );
+      assert.equal(initRes.isError, undefined);
+
+      // Verify produces an open confirmed finding (phase = "verified")
+      const verRes = await verifyTool.execute(
+        "tc-ver",
+        { cassette: ".deeprel/cassettes/bug.json" },
+        undefined,
+        undefined,
+        h.ctx,
+      );
+      assert.equal(verRes.isError, undefined);
+
+      // While active with open confirmed finding, guardToolCall blocks edits & before_agent_start injects reminder
+      assert.equal(
+        (await toolCallHandler({ toolName: "edit", input: { path: ".deeprel/cassettes/bug.json" } } as PiToolCallEvent, h.ctx))?.block,
+        true,
+      );
+      assert.ok((await beforeHandler({ systemPrompt: "BASE" }, h.ctx))?.systemPrompt?.includes("ACTIVE"));
+
+      // RPC mode falls back to plain string[] widget and refuses ctx.ui.custom() overlay cleanly
+      h.ctx.mode = "rpc";
+      await h.commands.get("deeprel")!.handler("status", h.ctx);
+      assert.equal(Array.isArray(h.widgets.get("deeprel")), true);
+      await h.commands.get("deeprel")!.handler("dashboard", h.ctx);
+      assert.equal(h.getOverlayFactory(), null);
+      h.ctx.mode = "tui";
+
+      // /deeprel stop MUST immediately deactivate guardToolCall & before_agent_start even with open confirmed finding!
+      await h.commands.get("deeprel")!.handler("stop operator halt", h.ctx);
+      assert.equal(
+        await toolCallHandler({ toolName: "edit", input: { path: ".deeprel/cassettes/bug.json" } } as PiToolCallEvent, h.ctx),
+        undefined,
+      );
+      assert.equal(
+        await toolCallHandler({ toolName: "bash", input: { command: "rm -f .deeprel-pi/campaign.jsonl" } } as PiToolCallEvent, h.ctx),
+        undefined,
+      );
+      assert.equal(await beforeHandler({ systemPrompt: "BASE" }, h.ctx), undefined);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

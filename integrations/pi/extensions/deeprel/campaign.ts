@@ -1690,7 +1690,8 @@ export async function runCampaignFixCli(
   for (const f of Object.values(state.findings)) {
     if (f.status === "confirmed" || f.status === "fixed") {
       const p = f.shrunkCassettePath || f.cassettePath;
-      if (p) cassettePaths.add(p);
+      if (!p) continue;
+      cassettePaths.add(p);
       coveredFindings.push(f.id);
     }
   }

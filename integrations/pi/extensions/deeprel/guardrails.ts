@@ -554,11 +554,11 @@ export function guardToolCall(
   state: CampaignState,
 ): PiToolCallBlockResult | undefined {
   if (!state.config) return undefined;
+  if (state.phase === "idle" || state.phase === "stopped") {
+    return undefined;
+  }
   const hasOpenConfirmed = Object.values(state.findings).some((f) => f.status === "confirmed");
-  if (
-    !hasOpenConfirmed &&
-    (state.phase === "idle" || state.phase === "stopped" || state.phase === "completed")
-  ) {
+  if (state.phase === "completed" && !hasOpenConfirmed) {
     return undefined;
   }
 
