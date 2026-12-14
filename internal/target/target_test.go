@@ -1951,6 +1951,117 @@ func main() {
 	if v := evalHTTP(httpPostPanic, "fixed"); v.Status != schema.StatusRefuted || v.ExitCode != schema.ExitPass {
 		t.Fatalf("post-fault HTTP restart fixed expected refuted/0, got %s/%d: %s", v.Status, v.ExitCode, v.Summary)
 	}
+
+	// On-disk fault directly followed by an HTTP request step (NO explicit start/restart):
+	// ensureServer() post-fault startup crash MUST clear pendingOnDiskRecovery so oracle
+	// returns confirmed (exit 1) rather than inconclusive (exit 3).
+	httpDirectAfterDiskFault := &schema.Cassette{
+		Schema: 1,
+		Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: true},
+		Steps: []schema.Step{
+			{Op: "start"},
+			{Op: "request", URLPath: "/write", Args: map[string]string{"method": "POST"}},
+			{Op: "stop"},
+			{Op: "fault", Kind: "bitflip", Path: "raft.log", Offset: 0, Mask: "0x01"},
+			{Op: "get", Path: "/healthz"},
+		},
+	}
+	vDirect := evalHTTP(httpDirectAfterDiskFault, "buggy")
+	if vDirect.Status != schema.StatusConfirmed || vDirect.ExitCode != schema.ExitConfirmed {
+		t.Fatalf("post-fault HTTP startup crash on direct GET expected confirmed/1, got %s/%d: %s (obs=%+v)", vDirect.Status, vDirect.ExitCode, vDirect.Summary, vDirect.Observation)
+	}
+	if vDirect.Observation == nil || !vDirect.Observation.Exercised {
+		t.Fatalf("expected exercised=true after post-fault HTTP startup crash, got obs=%+v", vDirect.Observation)
+	}
+	if vDirectFixed := evalHTTP(httpDirectAfterDiskFault, "fixed"); vDirectFixed.Status != schema.StatusRefuted || vDirectFixed.ExitCode != schema.ExitPass {
+		t.Fatalf("post-fault HTTP startup recovery on direct GET fixed expected refuted/0, got %s/%d: %s", vDirectFixed.Status, vDirectFixed.ExitCode, vDirectFixed.Summary)
+	}
+
+	// Relative st.Path (e.g. "raft/log.json") MUST NOT clobber step_templates["*"].Path ("/step");
+	// only leading-slash st.Path or explicit st.URLPath overrides the request URL path.
+	tplServerDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tplServerDir, "go.mod"), []byte("module example.com/tplsrv\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tplServerSrc := `package main
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+)
+
+func main() {
+	addr := os.Getenv("ADDR")
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/step", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if !strings.Contains(string(body), "raft/log.json") {
+			http.Error(w, "missing logical path in body", http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/custom", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	if err := http.ListenAndServe(addr, mux); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(tplServerDir, "main.go"), []byte(tplServerSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tplManifest := &schema.TargetManifest{
+		Schema:  1,
+		Kind:    "deeprel-target",
+		Name:    "tpl-http-target",
+		Adapter: schema.TargetAdapterHTTP,
+		WorkDir: tplServerDir,
+		Build:   &schema.TargetBuildSpec{Cmd: []string{"go", "build", "-buildvcs=false", "-o", "${BIN}", "."}},
+		Command: []string{"${BIN}"},
+		HTTP: &schema.TargetHTTPSpec{
+			HealthURL:      "http://127.0.0.1:${PORT}/healthz",
+			ReadyTimeoutMS: 5000,
+			DefaultMethod:  "POST",
+			DefaultPath:    "/step",
+		},
+		StepTemplates: map[string]schema.TargetStepTemplate{
+			"*": {
+				Method:       "POST",
+				Path:         "/step",
+				Body:         `{"op":"${OP}","path":"${PATH}"}`,
+				ExpectStatus: 200,
+			},
+		},
+		Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract},
+	}
+	tplPrep, err := target.Prepare(ctx, tplManifest, filepath.Join(tplServerDir, "deeprel-target.json"))
+	if err != nil {
+		t.Fatalf("Prepare tpl-http-target: %v", err)
+	}
+	defer tplPrep.Close()
+	relPathCas := &schema.Cassette{
+		Schema: 1,
+		Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract},
+		Steps: []schema.Step{
+			{Op: "apply", Path: "raft/log.json"},
+			{Op: "apply", URLPath: "/custom", Path: "raft/log.json"},
+			{Op: "get", Path: "/custom"},
+		},
+	}
+	tplRes := target.Execute(ctx, tplPrep, relPathCas, target.RunOptions{StepTimeout: 5 * time.Second})
+	tplVerdict := oracle.Evaluate(relPathCas, tplRes.Observation, tplRes.FaultsApplied, tplRes.HarnessErr, tplRes.ErrorDetail, tplRes.Duration.Milliseconds())
+	if tplVerdict.Status != schema.StatusRefuted || tplVerdict.ExitCode != schema.ExitPass {
+		t.Fatalf("relative step.Path must preserve step_templates path /step and return refuted/0, got %s/%d: %s (obs=%+v)", tplVerdict.Status, tplVerdict.ExitCode, tplVerdict.Summary, tplVerdict.Observation)
+	}
 }
 
 func TestCargoRustOnboardingBuildEnvBinaryFaultsAndRustTestAdapter(t *testing.T) {
@@ -2258,6 +2369,92 @@ mod tests {
 		}
 		if v := eval(noMatch, "buggy"); v.Status != schema.StatusInconclusive || v.ExitCode != schema.ExitInconclusive {
 			t.Fatalf("rust-test no-match expected inconclusive/3, got %s/%d: %s", v.Status, v.ExitCode, v.Summary)
+		}
+	})
+
+	// 3. Cargo workspace --pkg normalization, HTTP mode --pkg honoring, and library-only crate rejection.
+	t.Run("cargo_workspace_pkg_selection_and_validation", func(t *testing.T) {
+		ws := t.TempDir()
+		mustWrite := func(rel, body string) {
+			t.Helper()
+			full := filepath.Join(ws, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mustWrite("Cargo.toml", "[workspace]\nmembers = [\"crates/alpha-cli\", \"crates/beta-srv\", \"crates/core-lib\"]\nresolver = \"2\"\n")
+		mustWrite("crates/alpha-cli/Cargo.toml", "[package]\nname = \"alpha-cli\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+		mustWrite("crates/alpha-cli/src/main.rs", "fn main() {}\n")
+		mustWrite("crates/beta-srv/Cargo.toml", "[package]\nname = \"beta-srv\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+		mustWrite("crates/beta-srv/src/main.rs", "fn main() {}\n")
+		mustWrite("crates/core-lib/Cargo.toml", "[package]\nname = \"core-lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+		mustWrite("crates/core-lib/src/lib.rs", "#[cfg(test)]\nmod tests { #[test] fn ok() {} }\n")
+
+		// CLI mode with leading ./ relative --pkg selects beta-srv (not primaryBin alpha-cli).
+		cliRep, err := target.Init(ctx, target.InitOptions{
+			RepoDir: ws,
+			Kind:    "cli",
+			Pkg:     "./crates/beta-srv",
+			OutDir:  filepath.Join(t.TempDir(), "cli-beta"),
+		})
+		if err != nil {
+			t.Fatalf("Init cli --pkg ./crates/beta-srv: %v", err)
+		}
+		cliMan, _, err := target.LoadManifest(cliRep.ManifestPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cliMan.Build == nil || cliMan.Build.Binary != "target/debug/beta-srv" {
+			t.Fatalf("expected beta-srv binary, got %+v", cliMan.Build)
+		}
+
+		// HTTP mode honors --pkg ./crates/beta-srv too.
+		httpRep, err := target.Init(ctx, target.InitOptions{
+			RepoDir: ws,
+			Kind:    "http",
+			Pkg:     "./crates/beta-srv",
+			OutDir:  filepath.Join(t.TempDir(), "http-beta"),
+		})
+		if err != nil {
+			t.Fatalf("Init http --pkg ./crates/beta-srv: %v", err)
+		}
+		httpMan, _, err := target.LoadManifest(httpRep.ManifestPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if httpMan.Build == nil || httpMan.Build.Binary != "target/debug/beta-srv" || !strings.Contains(strings.Join(httpMan.Build.Cmd, " "), "-p beta-srv --bin beta-srv") {
+			t.Fatalf("expected HTTP cargo build for beta-srv, got %+v", httpMan.Build)
+		}
+
+		// Library-only crate with --kind cli MUST fail closed instead of pairing core-lib with alpha-cli's binary.
+		if _, err := target.Init(ctx, target.InitOptions{
+			RepoDir: ws,
+			Kind:    "cli",
+			Pkg:     "crates/core-lib",
+			OutDir:  filepath.Join(t.TempDir(), "cli-lib"),
+		}); err == nil || !strings.Contains(err.Error(), "has no binary target") {
+			t.Fatalf("expected clear error for library-only crate in cli mode, got err=%v", err)
+		}
+
+		// Auto mode with --pkg ./crates/core-lib selects rust-test for core-lib.
+		autoRep, err := target.Init(ctx, target.InitOptions{
+			RepoDir: ws,
+			Kind:    "auto",
+			Pkg:     "./crates/core-lib",
+			OutDir:  filepath.Join(t.TempDir(), "auto-lib"),
+		})
+		if err != nil {
+			t.Fatalf("Init auto --pkg ./crates/core-lib: %v", err)
+		}
+		autoMan, _, err := target.LoadManifest(autoRep.ManifestPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if autoMan.Adapter != schema.TargetAdapterRustTest || autoMan.RustTest == nil || autoMan.RustTest.Package != "core-lib" {
+			t.Fatalf("expected rust-test adapter for core-lib, got adapter=%q rust_test=%+v", autoMan.Adapter, autoMan.RustTest)
 		}
 	})
 }

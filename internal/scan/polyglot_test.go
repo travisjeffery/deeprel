@@ -711,6 +711,32 @@ impl Segment {
         f.read_exact(&mut buf).expect("header bytes");
         u64::from_be_bytes(buf)
     }
+
+    // Fixed-size array types [u8; N] in parameter and return signatures MUST NOT
+    // fool scanRustLineMeta into treating the function as a bodyless trait decl!
+    pub fn write_fixed_header(path: &Path, hdr: [u8; 8]) -> std::io::Result<()> {
+        fs::write(path, hdr)
+    }
+
+    pub fn read_fixed_header(
+        path: &Path,
+        seed: [u8; 4],
+    ) -> [u8; 8] {
+        let _ = seed;
+        let mut f = File::open(path).unwrap();
+        let mut buf = [0u8; 8];
+        f.read_exact(&mut buf).expect("fixed header");
+        buf
+    }
+}
+
+pub trait HeaderCodec {
+    fn encode_header(&self, hdr: [u8; 8]) -> [u8; 8];
+}
+
+#[cfg(not(test))]
+pub fn prod_cfg_write_meta(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    fs::write(path, data)
 }
 
 #[cfg(test)]
@@ -720,14 +746,37 @@ mod tests {
         "nested": { "ok": true }
     }"#;
 
+    // Non-#[test] helper inside #[cfg(test)] mod tests MUST be masked!
+    fn test_only_helper_without_test_attr() {
+        fs::write("helper_state.json", b"x").unwrap();
+        let f = File::create("helper_wal.log").unwrap();
+        f.set_len(8).unwrap();
+    }
+
     #[test]
     fn test_only_unwrap_and_write_ignored() {
         let _ = FIXTURE;
+        test_only_helper_without_test_attr();
         fs::write("test_state.json", b"ok").unwrap();
         let f = File::create("test_wal.log").unwrap();
         f.set_len(4).unwrap();
     }
+
+    #[test]
+    fn test_only_fixed_array_sig(_buf: [u8; 8]) {
+        fs::write("array_test_state.json", b"ok").unwrap();
+    }
 }
+
+#[cfg(all(test, feature = "extra"))]
+mod extra_tests {
+    use super::*;
+    fn test_only_cfg_all_helper() {
+        fs::write("extra_state.json", b"x").unwrap();
+    }
+}
+
+#[cfg(test)] mod inline_test_mod { use std::fs; fn test_only_inline_helper() { fs::write("inline_state.json", b"x").unwrap(); } }
 `)
 
 	// Clean Rust negative control MUST produce zero false positives.
@@ -812,9 +861,15 @@ pub fn recover_clean(path: &Path) -> io::Result<u64> {
 		"Segment::rotate_without_dir_sync",
 		"Segment::truncate_without_sync",
 		"Segment::recover_header",
+		"Segment::write_fixed_header",
+		"Segment::read_fixed_header",
+		"prod_cfg_write_meta",
 	} {
 		if !foundSymbols[wantSym] {
 			t.Errorf("expected Rust static finding for %s; got symbols=%v", wantSym, foundSymbols)
 		}
+	}
+	if foundSymbols["encode_header"] {
+		t.Errorf("bodyless trait method encode_header should not emit a finding: %v", foundSymbols)
 	}
 }

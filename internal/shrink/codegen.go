@@ -382,7 +382,33 @@ func rustRawString(s string) string {
 }
 
 func rustQuotedString(s string) string {
-	return strconv.Quote(s)
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		case 0:
+			b.WriteString(`\0`)
+		default:
+			if r >= 0x20 && r <= 0x7e {
+				b.WriteByte(byte(r))
+			} else {
+				fmt.Fprintf(&b, `\u{%x}`, r)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
 }
 
 func normalizeTestName(raw, fallbackBase string) string {

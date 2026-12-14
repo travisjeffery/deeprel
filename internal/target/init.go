@@ -169,6 +169,17 @@ func Init(_ context.Context, opts InitOptions) (*schema.InitTargetReport, error)
 		case det.goTestPkg != "":
 			kind = schema.TargetAdapterGoTest
 			detectedFrom = "go-test-pkg"
+		case det.cargo.hasCargo && opts.Pkg != "":
+			if cr := findCargoCrate(det.cargo, opts.Pkg); cr != nil && len(cr.binNames) == 0 {
+				kind = schema.TargetAdapterRustTest
+				detectedFrom = "cargo-test"
+			} else if det.cargo.primaryBin != "" {
+				kind = schema.TargetAdapterCLI
+				detectedFrom = "cargo-bin"
+			} else {
+				kind = schema.TargetAdapterRustTest
+				detectedFrom = "cargo-test"
+			}
 		case det.cargo.primaryBin != "":
 			kind = schema.TargetAdapterCLI
 			detectedFrom = "cargo-bin"
@@ -267,18 +278,9 @@ func Init(_ context.Context, opts InitOptions) (*schema.InitTargetReport, error)
 			}
 			manifest.Command = []string{"${BIN}"}
 		} else if det.cargo.hasCargo && det.cargo.primaryBin != "" {
-			binName := det.cargo.primaryBin
-			pkgName := det.cargo.primaryBinPkg
-			if reqPkg := strings.TrimSpace(opts.Pkg); reqPkg != "" {
-				for _, cr := range det.cargo.crates {
-					if cr.packageName == reqPkg || cr.relDir == reqPkg {
-						pkgName = cr.packageName
-						if len(cr.binNames) > 0 {
-							binName = cr.binNames[0]
-						}
-						break
-					}
-				}
+			pkgName, binName, err := selectCargoBinCrate(det.cargo, opts.Pkg)
+			if err != nil {
+				return nil, err
 			}
 			buildCmd := []string{"cargo", "build", "--offline"}
 			if det.cargo.isWorkspace && pkgName != "" {
@@ -308,10 +310,13 @@ func Init(_ context.Context, opts InitOptions) (*schema.InitTargetReport, error)
 			}
 			manifest.Command = []string{"${BIN}"}
 		} else if det.cargo.hasCargo && det.cargo.primaryBin != "" {
-			binName := det.cargo.primaryBin
+			pkgName, binName, err := selectCargoBinCrate(det.cargo, opts.Pkg)
+			if err != nil {
+				return nil, err
+			}
 			buildCmd := []string{"cargo", "build", "--offline"}
-			if det.cargo.isWorkspace && det.cargo.primaryBinPkg != "" {
-				buildCmd = append(buildCmd, "-p", det.cargo.primaryBinPkg)
+			if det.cargo.isWorkspace && pkgName != "" {
+				buildCmd = append(buildCmd, "-p", pkgName)
 			}
 			buildCmd = append(buildCmd, "--bin", binName)
 			manifest.Build = &schema.TargetBuildSpec{

@@ -181,6 +181,36 @@ func detectCargoRepo(repoDir string) cargoDetection {
 	return det
 }
 
+func findCargoCrate(det cargoDetection, rawPkg string) *cargoCrateInfo {
+	reqPkg := strings.TrimSpace(rawPkg)
+	if reqPkg == "" {
+		return nil
+	}
+	normReq := normalizeCleanRelPkg(reqPkg)
+	for i := range det.crates {
+		cr := &det.crates[i]
+		if cr.packageName == reqPkg || cr.relDir == normReq {
+			return cr
+		}
+	}
+	return nil
+}
+
+func selectCargoBinCrate(det cargoDetection, rawPkg string) (pkgName, binName string, err error) {
+	reqPkg := strings.TrimSpace(rawPkg)
+	if reqPkg == "" {
+		return det.primaryBinPkg, det.primaryBin, nil
+	}
+	cr := findCargoCrate(det, reqPkg)
+	if cr == nil {
+		return "", "", fmt.Errorf("cargo package %q not found in repository", reqPkg)
+	}
+	if len(cr.binNames) == 0 {
+		return "", "", fmt.Errorf("cargo package %q has no binary target (use --kind rust-test or select a binary crate)", cr.packageName)
+	}
+	return cr.packageName, cr.binNames[0], nil
+}
+
 func inspectCargoCrate(absDir, relDir string) (cargoCrateInfo, bool) {
 	raw, err := schema.ReadFileBounded(filepath.Join(absDir, "Cargo.toml"), maxDetectFileBytes)
 	if err != nil {

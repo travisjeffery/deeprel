@@ -22,7 +22,7 @@ type rustFuncScope struct {
 var (
 	reRustFnDecl       = regexp.MustCompile(`^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:"[^"]*"\s+)?)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b`)
 	reRustImplDecl     = regexp.MustCompile(`^\s*(?:unsafe\s+)?impl(?:<[^>]*>)?\s+(?:[A-Za-z0-9_:<>]+\s+for\s+)?([A-Za-z_][A-Za-z0-9_]*)`)
-	reRustTestAttr     = regexp.MustCompile(`^\s*#\[\s*(?:cfg\(\s*test\s*\)|cfg\(\s*all\([^)]*\btest\b[^)]*\)\s*\)|test|tokio::test|async_std::test|actix_rt::test|rstest)\b`)
+	reRustTestAttr     = regexp.MustCompile(`^\s*#\[\s*(?:cfg\(\s*test\s*\)|cfg\(\s*all\([^()]*\btest\b[^()]*\)\s*\)|(?:(?:tokio|async_std|actix_rt)::)?test\b|(?:rstest::)?rstest\b)`)
 	reRustFSWrite      = regexp.MustCompile(`\bfs::write\s*\(`)
 	reRustFSRename     = regexp.MustCompile(`\bfs::rename\s*\(`)
 	reRustSetLen       = regexp.MustCompile(`\.set_len\s*\(`)
@@ -67,9 +67,6 @@ func analyzeRustFile(relPath, src string) []schema.Candidate {
 
 	for _, sc := range scopes {
 		fnLower := strings.ToLower(sc.name)
-		if strings.Contains(fnLower, "fixed") {
-			continue
-		}
 
 		locAt := func(line int) schema.Location {
 			if line < 1 || line > len(origLines) {
@@ -87,7 +84,7 @@ func analyzeRustFile(relPath, src string) []schema.Candidate {
 			strings.Contains(sc.block, ".sync_data(") ||
 			reRustSyncCall.MatchString(sc.blockLow)
 		hasRename := reRustFSRename.MatchString(sc.block) || strings.Contains(sc.block, ".persist(")
-		durableHint := rustDurableHint(fnLower, sc.bodyLower)
+		durableHint := rustDurableHint(strings.ToLower(sc.symbol), sc.bodyLower)
 
 		// 1. partial-write-io-timeout: fs::write without atomic rename or fsync.
 		if reRustFSWrite.MatchString(sc.body) && !hasRename && !hasSync && durableHint {
@@ -256,15 +253,16 @@ func analyzeRustFile(relPath, src string) []schema.Candidate {
 	return out
 }
 
-func rustDurableHint(fnLower, bodyLower string) bool {
+func rustDurableHint(symLower, bodyLower string) bool {
 	for _, kw := range []string{
 		"state", "store", "log", "segment", "index", "wal", "raft", "meta",
+		"header", "journal", "block", "superblock", "catalog",
 		"checkpoint", "snapshot", "config", "ledger", "outbox", "manifest",
 		"lock", "pid", "commit", "persist", "save", "flush", "append",
 		"compact", "rotate", "recover", "seal", "vote", "term", "record",
 		".json", ".toml", ".yaml", ".yml", ".log", ".index", ".wal", ".bin", ".dat", ".state",
 	} {
-		if strings.Contains(fnLower, kw) || strings.Contains(bodyLower, kw) {
+		if strings.Contains(symLower, kw) || strings.Contains(bodyLower, kw) {
 			return true
 		}
 	}
@@ -387,12 +385,16 @@ type rustLineMeta struct {
 }
 
 // scanRustLineMeta computes per-line brace/delimiter metadata in one whole-file pass
-// so multi-line normal and raw Rust string literals never confuse brace depth tracking.
+// so multi-line normal and raw Rust string literals never confuse brace depth tracking,
+// and delimiters inside (...) or [...] (such as fixed-size array types [u8; 8]) never
+// set top-level firstDelim/hasSemi/hasOpen.
 func scanRustLineMeta(src string) []rustLineMeta {
 	lineCount := strings.Count(src, "\n") + 1
 	meta := make([]rustLineMeta, lineCount)
 	lineIdx := 0
 	n := len(src)
+	parenDepth := 0
+	bracketDepth := 0
 
 	for i := 0; i < n; i++ {
 		c := src[i]
@@ -439,18 +441,34 @@ func scanRustLineMeta(src string) []rustLineMeta {
 			break
 		}
 		switch c {
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case '[':
+			bracketDepth++
+		case ']':
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
 		case '{':
 			meta[lineIdx].braceDelta++
-			meta[lineIdx].hasOpen = true
-			if meta[lineIdx].firstDelim == 0 {
-				meta[lineIdx].firstDelim = '{'
+			if parenDepth == 0 && bracketDepth == 0 {
+				meta[lineIdx].hasOpen = true
+				if meta[lineIdx].firstDelim == 0 {
+					meta[lineIdx].firstDelim = '{'
+				}
 			}
 		case '}':
 			meta[lineIdx].braceDelta--
 		case ';':
-			meta[lineIdx].hasSemi = true
-			if meta[lineIdx].firstDelim == 0 {
-				meta[lineIdx].firstDelim = ';'
+			if parenDepth == 0 && bracketDepth == 0 {
+				meta[lineIdx].hasSemi = true
+				if meta[lineIdx].firstDelim == 0 {
+					meta[lineIdx].firstDelim = ';'
+				}
 			}
 		}
 	}
@@ -521,9 +539,9 @@ func extractRustFunctions(cleanLines []string, meta []rustLineMeta) []rustFuncSc
 					sym = implStack[len(implStack)-1].typeName + "::" + fnName
 				}
 				body := strings.Join(cleanLines[i:endLine+1], "\n")
-				block := body
-				if braceIdx := strings.IndexByte(body, '{'); braceIdx >= 0 {
-					block = body[braceIdx:]
+				block := strings.Join(cleanLines[openLine:endLine+1], "\n")
+				if braceIdx := strings.IndexByte(block, '{'); braceIdx >= 0 {
+					block = block[braceIdx:]
 				}
 				scopes = append(scopes, rustFuncScope{
 					name:      fnName,
@@ -561,30 +579,48 @@ func maskRustTestBlocks(clean string, meta []rustLineMeta) string {
 			continue
 		}
 		out[i] = ""
-		j := i + 1
-		for j < len(lines) {
-			t := strings.TrimSpace(lines[j])
-			if t == "" || strings.HasPrefix(t, "#[") {
-				out[j] = ""
-				j++
-				continue
-			}
-			break
-		}
-		if j >= len(lines) {
-			break
-		}
 		openLine := -1
 		semiLine := -1
-		for k := j; k < len(lines) && k <= j+20; k++ {
-			ch := meta[k].firstDelim
-			if ch == '{' {
-				openLine = k
+		j := i + 1
+		if meta[i].firstDelim == '{' {
+			openLine = i
+			j = i
+		} else if meta[i].firstDelim == ';' {
+			semiLine = i
+			j = i
+		} else {
+			for j < len(lines) {
+				t := strings.TrimSpace(lines[j])
+				if t == "" || strings.HasPrefix(t, "#[") {
+					out[j] = ""
+					if meta[j].firstDelim == '{' {
+						openLine = j
+						break
+					}
+					if meta[j].firstDelim == ';' {
+						semiLine = j
+						break
+					}
+					j++
+					continue
+				}
 				break
 			}
-			if ch == ';' {
-				semiLine = k
-				break
+			if openLine < 0 && semiLine < 0 {
+				if j >= len(lines) {
+					break
+				}
+				for k := j; k < len(lines) && k <= j+20; k++ {
+					ch := meta[k].firstDelim
+					if ch == '{' {
+						openLine = k
+						break
+					}
+					if ch == ';' {
+						semiLine = k
+						break
+					}
+				}
 			}
 		}
 		if semiLine >= 0 {

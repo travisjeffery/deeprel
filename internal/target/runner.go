@@ -346,6 +346,7 @@ func Execute(ctx context.Context, prepared *Prepared, c *schema.Cassette, opts R
 			}
 			if sig := detectCrashSignature(stderr + "\n" + stdout); sig != "" {
 				if tracker.anyFaultTriggered {
+					tracker.pendingOnDiskRecovery = false
 					recordPostFaultCrash(tracker, fmt.Sprintf("http server crashed during post-fault startup (%s): %s", sig, trimPreview(combined)))
 					return nil
 				}
@@ -353,12 +354,14 @@ func Execute(ctx context.Context, prepared *Prepared, c *schema.Cassette, opts R
 			}
 			if srv.done && isSignaledExit(srv.exitErr) {
 				if tracker.anyFaultTriggered {
+					tracker.pendingOnDiskRecovery = false
 					recordPostFaultCrash(tracker, fmt.Sprintf("http server terminated by signal during post-fault startup (%v): %s", srv.exitErr, trimPreview(combined)))
 					return nil
 				}
 				return fmt.Errorf("http server terminated by signal during startup: %v: %s", srv.exitErr, trimPreview(combined))
 			}
 			if tracker.anyFaultTriggered {
+				tracker.pendingOnDiskRecovery = false
 				tracker.recoveryFailed = true
 				tracker.postFaultFailures++
 				if tracker.recoveryReason == "" {
@@ -1054,6 +1057,17 @@ func runHTTPStep(
 	// If a prior post-fault start/restart already recorded recovery failure, do not mask it with a transport error.
 	if tracker.recoveryFailed && *activeServer == nil {
 		tracker.stepsExecuted++
+		tracker.pendingOnDiskRecovery = false
+		if activeFault != nil {
+			return schema.FaultEvent{
+				StepIndex: activeFault.stepIndex,
+				Kind:      activeFault.step.Kind,
+				At:        activeFault.step.At,
+				Path:      activeFault.step.Path,
+				Triggered: false,
+				Detail:    "HTTP request skipped after post-fault server recovery failure",
+			}, true, nil
+		}
 		return schema.FaultEvent{}, false, nil
 	}
 
@@ -1062,6 +1076,17 @@ func runHTTPStep(
 	}
 	if tracker.recoveryFailed && *activeServer == nil {
 		tracker.stepsExecuted++
+		tracker.pendingOnDiskRecovery = false
+		if activeFault != nil {
+			return schema.FaultEvent{
+				StepIndex: activeFault.stepIndex,
+				Kind:      activeFault.step.Kind,
+				At:        activeFault.step.At,
+				Path:      activeFault.step.Path,
+				Triggered: false,
+				Detail:    "HTTP request skipped after post-fault startup recovery failure",
+			}, true, nil
+		}
 		return schema.FaultEvent{}, false, nil
 	}
 
@@ -2815,7 +2840,7 @@ func buildHTTPRequestSpec(
 		}
 	}
 
-	if st.Path != "" {
+	if strings.HasPrefix(st.Path, "/") {
 		reqPath = expandString(st.Path, vars)
 	}
 	if st.URLPath != "" {

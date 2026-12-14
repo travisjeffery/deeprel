@@ -347,9 +347,10 @@ func TestGenerateRustRegressionTestCompilesAndSupportsTokio(t *testing.T) {
 		},
 	}
 
-	// 1. Standard #[test] via auto-detection on .rs extension.
+	// 1. Standard #[test] via auto-detection on .rs extension, including non-ASCII Unicode in DefaultMode.
 	code, err := shrink.GenerateRegressionTest(c, "tests/wal_repro.rs", shrink.TestGenOptions{
-		TestName: "WalBitflipRegression",
+		TestName:    "WalBitflipRegression",
+		DefaultMode: "café\tbuggy",
 	})
 	if err != nil {
 		t.Fatalf("GenerateRegressionTest(.rs): %v", err)
@@ -360,6 +361,9 @@ func TestGenerateRustRegressionTestCompilesAndSupportsTokio(t *testing.T) {
 	}
 	if !strings.Contains(src, `r##"`) {
 		t.Fatalf("expected collision-free raw string delimiter for payload containing \"#:\n%s", src)
+	}
+	if !strings.Contains(src, `"caf\u{e9}\tbuggy"`) {
+		t.Fatalf("expected Rust \\u{...} Unicode escape for non-ASCII DefaultMode:\n%s", src)
 	}
 
 	// Compile generated #[test] with real rustc (if installed) under -D warnings, zero external crates!
