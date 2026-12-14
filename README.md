@@ -9,7 +9,7 @@ See [docs/architecture.md](docs/architecture.md) for the full design specificati
 ## Architecture Overview
 
 1. **Stage 1 — Reliability Discovery (`deeprel scan`)**
-   Static Go AST/repository hazard scanner + pluggable `Scanner` interface (`mock`, OpenAI-compatible HTTP, or external CLI) targeting six failure classes (`crash-after-side-effect`, `non-idempotent-retry`, `lease-fence-regression`, `stale-restore-reopen`, `partial-write-io-timeout`, `state-machine-race`), clustered and deduplicated into **Reliability Candidate v1 JSON**.
+   Polyglot static repository hazard scanner (`.go` AST, `.js`/`.mjs`/`.ts`, systemd `.service`/`.timer`/`.socket`, and `.toml`/`.yaml`/`.yml`/`.json`/`.conf`/`.ini` config files, with repeatable `--include` filtering) + pluggable `Scanner` interface (`mock`, OpenAI-compatible HTTP, or external CLI via `--scanner-cmd`) targeting six failure classes (`crash-after-side-effect`, `non-idempotent-retry`, `lease-fence-regression`, `stale-restore-reopen`, `partial-write-io-timeout`, `state-machine-race`), clustered and deduplicated into **Reliability Candidate v1 JSON**.
 2. **Stage 2 — Deterministic Fault Verification, Shrinking & Replay (`deeprel verify | shrink | replay`)**
    Isolated per-run temporary sandboxes with scrubbed environments, bounded timeouts, and real fault primitives (`SIGKILL` + restart via deterministic failpoint pipes, retry/duplicate/reorder schedules, partial writes, file truncation, broken pipes / `EPIPE`, read-only directories, and controlled timeouts). Evaluated by a strict deterministic binary oracle (**zero LLM-as-verdict**) into **Reliability Verdict v1 JSON** and delta-shrunk into minimal **Cassette v1 JSON** (bidirectionally interoperable with `fault-cassette` Schema 1: `{"schema":1,"steps":[...]}`) plus generated Go regression tests (`--emit-test`).
 3. **Stage 3 — Opt-In Hardening Loop (`deeprel fix`)**
@@ -32,7 +32,7 @@ go test -race -count=1 ./...
 Run an end-to-end offline workflow against the bundled `fixtures/outbox-crash` target:
 
 ```bash
-# 1. Stage 1: discover reliability candidates
+# 1. Stage 1: discover reliability candidates (supports --include path/glob filters and polyglot targets)
 ./deeprel scan --target fixtures/outbox-crash --provider mock --out /tmp/scan.json --json
 
 # 2. Stage 2: verify a discovered candidate against buggy (exit 1: confirmed) vs fixed (exit 0: refuted)

@@ -13,15 +13,20 @@ var (
 		"kind":       {},
 		"target":     {},
 		"provider":   {},
+		"includes":   {},
 		"candidates": {},
 		"stats":      {},
 	}
 	allowedScanStatsKeys = map[string]struct{}{
-		"files_scanned":   {},
-		"go_files_parsed": {},
-		"raw_findings":    {},
-		"clustered_count": {},
-		"skipped_files":   {},
+		"files_scanned":         {},
+		"go_files_parsed":       {},
+		"js_files_scanned":      {},
+		"ts_files_scanned":      {},
+		"systemd_files_scanned": {},
+		"config_files_scanned":  {},
+		"raw_findings":          {},
+		"clustered_count":       {},
+		"skipped_files":         {},
 	}
 	allowedCandidateKeys = map[string]struct{}{
 		"id":                 {},
@@ -148,6 +153,9 @@ func ParseScanReport(raw []byte) (*ScanReport, error) {
 	if sr.Provider, _, err = optionalString(obj, "provider"); err != nil {
 		return nil, err
 	}
+	if sr.Includes, err = optionalStringSlice(obj, "includes"); err != nil {
+		return nil, err
+	}
 
 	if rawStats, exists := obj["stats"]; exists && rawStats != nil {
 		sObj, ok := rawStats.(map[string]any)
@@ -161,6 +169,18 @@ func ParseScanReport(raw []byte) (*ScanReport, error) {
 			return nil, err
 		}
 		if sr.Stats.GoFilesParsed, _, err = optionalInt(sObj, "go_files_parsed"); err != nil {
+			return nil, err
+		}
+		if sr.Stats.JSFilesScanned, _, err = optionalInt(sObj, "js_files_scanned"); err != nil {
+			return nil, err
+		}
+		if sr.Stats.TSFilesScanned, _, err = optionalInt(sObj, "ts_files_scanned"); err != nil {
+			return nil, err
+		}
+		if sr.Stats.SystemdFilesScanned, _, err = optionalInt(sObj, "systemd_files_scanned"); err != nil {
+			return nil, err
+		}
+		if sr.Stats.ConfigFilesScanned, _, err = optionalInt(sObj, "config_files_scanned"); err != nil {
 			return nil, err
 		}
 		if sr.Stats.RawFindings, _, err = optionalInt(sObj, "raw_findings"); err != nil {
