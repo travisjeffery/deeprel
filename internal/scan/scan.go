@@ -14,19 +14,27 @@ import (
 )
 
 const (
-	MaxScanFiles     = 512
-	MaxScanFileBytes = 512 << 10 // 512 KiB per file
+	MaxScanFiles              = 512
+	MaxScanFileBytes          = 512 << 10 // 512 KiB per file
+	DefaultSummaryFileBytes   = 16 << 10  // 16 KiB per file summary
+	DefaultSummaryTotalBytes  = 256 << 10 // 256 KiB total summary payload budget
+	MaxSummaryTotalBytesLimit = 2 << 20   // 2 MiB hard upper bound on summary payload budget
 )
 
-// FileSummary provides bounded repository context to pluggable Stage 1 LLM scanners.
+// FileSummary provides bounded, UTF-8-valid repository context to pluggable Stage 1 LLM scanners.
 type FileSummary struct {
-	Path    string `json:"path"`
-	Content string `json:"content"`
+	Path       string `json:"path"`
+	Language   string `json:"language,omitempty"`
+	TotalBytes int    `json:"total_bytes,omitempty"`
+	TotalLines int    `json:"total_lines,omitempty"`
+	Truncated  bool   `json:"truncated,omitempty"`
+	Content    string `json:"content"`
 }
 
 // Request is passed to a pluggable Stage 1 Scanner provider.
 type Request struct {
 	TargetRoot     string             `json:"target_root"`
+	Includes       []string           `json:"includes,omitempty"`
 	Files          []FileSummary      `json:"files"`
 	StaticFindings []schema.Candidate `json:"static_findings,omitempty"`
 }
@@ -39,11 +47,14 @@ type Scanner interface {
 
 // Options configures Stage 1 repository scanning.
 type Options struct {
-	TargetDir string
-	Provider  Scanner // optional; nil runs static analysis only
+	TargetDir            string
+	Includes             []string // optional path prefixes or globs (repeatable or comma-separated)
+	Provider             Scanner  // optional; nil runs static analysis only
+	MaxSummaryFileBytes  int      // optional per-file budget for FileSummary (default 16 KiB)
+	MaxSummaryTotalBytes int      // optional total budget across all FileSummary payloads (default 256 KiB)
 }
 
-// Run executes Stage 1 discovery: static repo/AST mapping, optional pluggable LLM scanning,
+// Run executes Stage 1 discovery: static polyglot repository mapping, optional pluggable LLM scanning,
 // and deterministic clustering/deduplication into Reliability Candidate v1 JSON.
 func Run(ctx context.Context, opts Options) (*schema.ScanReport, error) {
 	if err := schema.ValidateTargetPath(opts.TargetDir); err != nil {
@@ -54,7 +65,27 @@ func Run(ctx context.Context, opts Options) (*schema.ScanReport, error) {
 		return nil, fmt.Errorf("resolve scan target: %w", err)
 	}
 
-	staticFindings, summaries, stats, err := scanStatic(absTarget)
+	includes, err := normalizeIncludes(opts.Includes)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --include filter: %w", err)
+	}
+
+	fileBudget := opts.MaxSummaryFileBytes
+	if fileBudget <= 0 {
+		fileBudget = DefaultSummaryFileBytes
+	}
+	totalBudget := opts.MaxSummaryTotalBytes
+	if totalBudget <= 0 {
+		totalBudget = DefaultSummaryTotalBytes
+	}
+	if totalBudget > MaxSummaryTotalBytesLimit {
+		return nil, fmt.Errorf("max summary total bytes (%d) exceeds limit (%d)", totalBudget, MaxSummaryTotalBytesLimit)
+	}
+	if fileBudget > totalBudget {
+		fileBudget = totalBudget
+	}
+
+	staticFindings, summaries, stats, err := scanStatic(absTarget, includes, fileBudget, totalBudget)
 	if err != nil {
 		return nil, err
 	}
@@ -66,6 +97,7 @@ func Run(ctx context.Context, opts Options) (*schema.ScanReport, error) {
 		providerName = "static+" + opts.Provider.Name()
 		llmFindings, err := opts.Provider.Scan(ctx, Request{
 			TargetRoot:     absTarget,
+			Includes:       includes,
 			Files:          summaries,
 			StaticFindings: staticFindings,
 		})
@@ -92,6 +124,7 @@ func Run(ctx context.Context, opts Options) (*schema.ScanReport, error) {
 		Kind:       "reliability-scan",
 		Target:     opts.TargetDir,
 		Provider:   providerName,
+		Includes:   includes,
 		Candidates: clustered,
 		Stats:      stats,
 	}, nil
@@ -123,11 +156,11 @@ func ClusterAndDedupe(raw []schema.Candidate) []schema.Candidate {
 		if !ok {
 			b = &bucket{
 				class:      c.Class,
-				title:      c.Title,
-				summary:    c.Summary,
+				title:      strings.TrimSpace(c.Title),
+				summary:    strings.TrimSpace(c.Summary),
 				severity:   normalizeSeverity(c.Severity),
 				confidence: clampConfidence(c.Confidence),
-				invariant:  c.Invariant,
+				invariant:  strings.TrimSpace(c.Invariant),
 				schedule:   c.SuggestedSchedule,
 				locMap:     make(map[string]schema.Location),
 				sources:    make(map[string]struct{}),
@@ -137,25 +170,34 @@ func ClusterAndDedupe(raw []schema.Candidate) []schema.Candidate {
 		} else {
 			if severityRank(c.Severity) > severityRank(b.severity) {
 				b.severity = normalizeSeverity(c.Severity)
+				if strings.TrimSpace(c.Title) != "" {
+					b.title = strings.TrimSpace(c.Title)
+				}
+				if strings.TrimSpace(c.Summary) != "" {
+					b.summary = strings.TrimSpace(c.Summary)
+				}
 			}
 			if c.Confidence > b.confidence {
 				b.confidence = clampConfidence(c.Confidence)
 			}
-			if b.title == "" && c.Title != "" {
-				b.title = c.Title
+			if b.title == "" && strings.TrimSpace(c.Title) != "" {
+				b.title = strings.TrimSpace(c.Title)
 			}
-			if b.summary == "" && c.Summary != "" {
-				b.summary = c.Summary
+			if b.summary == "" && strings.TrimSpace(c.Summary) != "" {
+				b.summary = strings.TrimSpace(c.Summary)
 			}
-			if b.invariant == "" && c.Invariant != "" {
-				b.invariant = c.Invariant
+			if b.invariant == "" && strings.TrimSpace(c.Invariant) != "" {
+				b.invariant = strings.TrimSpace(c.Invariant)
 			}
 			if len(b.schedule) == 0 && len(c.SuggestedSchedule) > 0 {
 				b.schedule = c.SuggestedSchedule
 			}
 		}
 		for _, loc := range c.Locations {
-			loc.File = filepath.ToSlash(filepath.Clean(loc.File))
+			loc.File = normalizeLocationFile(loc.File)
+			if loc.Line < 0 {
+				loc.Line = 0
+			}
 			lk := fmt.Sprintf("%s:%d:%s", loc.File, loc.Line, loc.Symbol)
 			if _, exists := b.locMap[lk]; !exists {
 				b.locMap[lk] = loc
@@ -200,10 +242,15 @@ func ClusterAndDedupe(raw []schema.Candidate) []schema.Candidate {
 		sum := sha256.Sum256([]byte(key))
 		id := "cand-" + hex.EncodeToString(sum[:6])
 
+		title := b.title
+		if title == "" {
+			title = string(b.class) + " hazard"
+		}
+
 		out = append(out, schema.Candidate{
 			ID:                id,
 			Class:             b.class,
-			Title:             b.title,
+			Title:             title,
 			Summary:           b.summary,
 			Severity:          b.severity,
 			Confidence:        conf,
@@ -240,14 +287,24 @@ func clusterKey(c schema.Candidate) string {
 	sym := ""
 	lineBucket := 0
 	if len(c.Locations) > 0 {
-		file = filepath.ToSlash(filepath.Clean(c.Locations[0].File))
+		file = normalizeLocationFile(c.Locations[0].File)
 		sym = c.Locations[0].Symbol
-		lineBucket = c.Locations[0].Line / 15
+		if c.Locations[0].Line > 0 {
+			lineBucket = c.Locations[0].Line / 15
+		}
 	}
 	if sym != "" {
 		return fmt.Sprintf("%s|%s|%s", c.Class, file, sym)
 	}
 	return fmt.Sprintf("%s|%s|L%d", c.Class, file, lineBucket)
+}
+
+func normalizeLocationFile(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	return filepath.ToSlash(filepath.Clean(p))
 }
 
 func normalizeSeverity(s string) string {

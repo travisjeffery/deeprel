@@ -56,8 +56,8 @@ Stage 1 maps a repository and identifies candidate reliability hazards across si
 
 Discovery combines:
 
-1. **Static Repository Mapper**: parses Go ASTs (`go/parser`, `go/ast`) within safe file/byte bounds to flag structural hazard patterns and generate concrete seed fault schedules.
-2. **Pluggable Scanner Provider** (optional): augments static hits via a uniform `Scanner` interface (`mock`, OpenAI-compatible HTTP, or external CLI).
+1. **Static Polyglot Repository Mapper**: inspects Go ASTs (`go/parser`, `go/ast`), JavaScript/TypeScript (`.js`, `.mjs`, `.ts`), systemd unit files (`.service`, `.timer`, `.socket`), and configuration files (`.toml`, `.yaml`, `.yml`, `.json`, `.conf`, `.ini`) within safe file/byte bounds—skipping test files and VCS/vendor/build directories and supporting repeatable `--include` path/glob filters—to flag structural hazard patterns and build deterministically budgeted `FileSummary` payloads.
+2. **Pluggable Scanner Provider** (optional): augments static hits via a uniform `Scanner` interface (`mock`, OpenAI-compatible HTTP, or external CLI via `--scanner-cmd`).
 3. **Deterministic Clustering & Deduplication**: merges findings by `(class, file, symbol/line-cluster)`, assigns stable SHA-256 candidate IDs, sorts canonically, and emits **Reliability Candidate v1 JSON** (`schema: 1`, `kind: "reliability-scan"`).
 
 ### 1.2 Stage 2 — Deterministic Sandboxed Fault Verification & Shrinking
@@ -123,8 +123,10 @@ Stage 3 is explicitly opt-in and never alters a repository unless requested with
 ## 2. Full CLI Contract
 
 ```text
-deeprel scan   [--target DIR] [--provider none|mock|openai|cli] [--openai-url URL]
-               [--openai-model MODEL] [--openai-key-env ENV] [--cli-cmd CMD]
+deeprel scan   [--target DIR|FILE] [--include PATTERN ...] [--provider none|mock|openai|cli]
+               [--openai-url URL] [--openai-model MODEL] [--openai-key-env ENV]
+               [--scanner-cmd CMD | --cli-cmd CMD] [--timeout DURATION]
+               [--provider-env VAR ...] [--max-summary-bytes N]
                [--out FILE] [--json]
 
 deeprel verify --cassette FILE [--target DIR|BIN] [--mode buggy|fixed]

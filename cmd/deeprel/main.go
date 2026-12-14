@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/travisjeffery/deeprel/internal/fix"
 	"github.com/travisjeffery/deeprel/internal/oracle"
@@ -76,7 +77,7 @@ func usageText() string {
 	return `deeprel — agentic reliability discovery, deterministic fault verification, and hardening harness
 
 Usage:
-  deeprel scan   [--target DIR] [--provider none|mock|openai|cli] [--out FILE] [--json]
+  deeprel scan   [--target DIR|FILE] [--include PATTERN ...] [--provider none|mock|openai|cli] [--scanner-cmd CMD] [--out FILE] [--json]
   deeprel verify (--cassette FILE | --scan FILE [--candidate ID]) [--target DIR|BIN] [--mode buggy|fixed] [--out FILE] [--json]
   deeprel shrink --cassette FILE [--target DIR|BIN] [--mode buggy|fixed] [--max-iters N] [--out FILE] [--export-schema1 FILE] [--json]
   deeprel replay --cassette FILE [--target DIR|BIN] [--mode buggy|fixed] [--emit-test FILE] [--export-schema1 FILE] [--out FILE] [--json]
@@ -107,12 +108,19 @@ func (s *stringList) Set(v string) error {
 func cmdScan(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	targetDir := fs.String("target", ".", "directory or Go file to scan")
+	targetDir := fs.String("target", ".", "directory or supported file to scan")
+	var includes stringList
+	fs.Var(&includes, "include", "path prefix or glob filter (repeatable or comma-separated)")
 	providerName := fs.String("provider", "none", "optional LLM scanner provider: none, mock, openai, cli")
 	openaiURL := fs.String("openai-url", "", "OpenAI-compatible base URL")
 	openaiModel := fs.String("openai-model", "gpt-4o-mini", "OpenAI model name")
 	openaiKeyEnv := fs.String("openai-key-env", "OPENAI_API_KEY", "environment variable holding API key")
-	cliCmd := fs.String("cli-cmd", "", "external scanner command (space-separated argv, no shell)")
+	scannerCmd := fs.String("scanner-cmd", "", "external scanner command (space-separated argv, no shell)")
+	cliCmd := fs.String("cli-cmd", "", "alias for --scanner-cmd (space-separated argv, no shell)")
+	providerTimeout := fs.Duration("timeout", 60*time.Second, "timeout for external scanner provider")
+	var providerEnv stringList
+	fs.Var(&providerEnv, "provider-env", "parent env var name to pass through to --provider cli (repeatable or comma-separated)")
+	maxSummaryBytes := fs.Int("max-summary-bytes", scan.DefaultSummaryTotalBytes, "total byte budget for FileSummary context sent to scanner providers")
 	outFile := fs.String("out", "", "optional path to write scan JSON report")
 	asJSON := fs.Bool("json", false, "emit JSON output to stdout")
 
@@ -121,6 +129,14 @@ func cmdScan(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if fs.NArg() > 0 {
 		fmt.Fprintf(stderr, "deeprel scan: unexpected positional arguments: %v\n", fs.Args())
+		return schema.ExitError
+	}
+	if *providerTimeout <= 0 {
+		fmt.Fprintln(stderr, "deeprel scan: --timeout must be positive")
+		return schema.ExitError
+	}
+	if *maxSummaryBytes <= 0 || *maxSummaryBytes > scan.MaxSummaryTotalBytesLimit {
+		fmt.Fprintf(stderr, "deeprel scan: --max-summary-bytes must be between 1 and %d\n", scan.MaxSummaryTotalBytesLimit)
 		return schema.ExitError
 	}
 
@@ -139,22 +155,38 @@ func cmdScan(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			BaseURL: *openaiURL,
 			APIKey:  os.Getenv(*openaiKeyEnv),
 			Model:   *openaiModel,
+			Timeout: *providerTimeout,
 		}
 	case "cli":
-		argv := strings.Fields(*cliCmd)
-		if len(argv) == 0 {
-			fmt.Fprintln(stderr, "deeprel scan: --provider cli requires --cli-cmd")
+		rawCmd := strings.TrimSpace(*scannerCmd)
+		rawAlias := strings.TrimSpace(*cliCmd)
+		if rawCmd != "" && rawAlias != "" && rawCmd != rawAlias {
+			fmt.Fprintln(stderr, "deeprel scan: conflicting --scanner-cmd and --cli-cmd values")
 			return schema.ExitError
 		}
-		provider = &scan.CLIScanner{Command: argv}
+		if rawCmd == "" {
+			rawCmd = rawAlias
+		}
+		argv := strings.Fields(rawCmd)
+		if len(argv) == 0 {
+			fmt.Fprintln(stderr, "deeprel scan: --provider cli requires --scanner-cmd (or --cli-cmd)")
+			return schema.ExitError
+		}
+		provider = &scan.CLIScanner{
+			Command: argv,
+			Timeout: *providerTimeout,
+			PassEnv: providerEnv,
+		}
 	default:
 		fmt.Fprintf(stderr, "deeprel scan: unknown provider %q\n", *providerName)
 		return schema.ExitError
 	}
 
 	rep, err := scan.Run(ctx, scan.Options{
-		TargetDir: *targetDir,
-		Provider:  provider,
+		TargetDir:            *targetDir,
+		Includes:             includes,
+		Provider:             provider,
+		MaxSummaryTotalBytes: *maxSummaryBytes,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "deeprel scan: %v\n", err)

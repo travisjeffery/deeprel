@@ -1,24 +1,49 @@
 package scan
 
 import (
+	"errors"
 	"fmt"
-	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
+	"sort"
 	"strings"
+	"unicode/utf8"
 
-	"github.com/travisjeffery/deeprel/internal/oracle"
 	"github.com/travisjeffery/deeprel/internal/schema"
 )
 
-func scanStatic(absRoot string) ([]schema.Candidate, []FileSummary, schema.ScanStats, error) {
+type fileKind string
+
+const (
+	kindGo      fileKind = "go"
+	kindJS      fileKind = "js"
+	kindTS      fileKind = "ts"
+	kindSystemd fileKind = "systemd"
+	kindConfig  fileKind = "config"
+)
+
+type scannedFile struct {
+	fullPath string
+	relPath  string
+	kind     fileKind
+}
+
+type loadedDoc struct {
+	relPath string
+	kind    fileKind
+	src     string
+	lines   int
+}
+
+func scanStatic(absRoot string, includes []string, summaryFileCap, summaryTotalCap int) ([]schema.Candidate, []FileSummary, schema.ScanStats, error) {
 	var (
-		findings  []schema.Candidate
-		summaries []FileSummary
-		stats     schema.ScanStats
+		findings []schema.Candidate
+		docs     []loadedDoc
+		stats    schema.ScanStats
 	)
 
 	info, err := os.Stat(absRoot)
@@ -26,30 +51,61 @@ func scanStatic(absRoot string) ([]schema.Candidate, []FileSummary, schema.ScanS
 		return nil, nil, stats, fmt.Errorf("stat scan target: %w", err)
 	}
 
-	var files []string
+	var matched []scannedFile
 	if !info.IsDir() {
-		files = []string{absRoot}
-		absRoot = filepath.Dir(absRoot)
+		rel := filepath.ToSlash(filepath.Base(absRoot))
+		kind, ok := classifyFile(filepath.Base(absRoot))
+		if ok && matchesAnyInclude(rel, includes) {
+			matched = append(matched, scannedFile{
+				fullPath: absRoot,
+				relPath:  rel,
+				kind:     kind,
+			})
+		}
 	} else {
-		err = filepath.WalkDir(absRoot, func(path string, d fs.DirEntry, walkErr error) error {
+		realRoot, err := filepath.EvalSymlinks(absRoot)
+		if err != nil {
+			realRoot = absRoot
+		}
+		err = filepath.WalkDir(absRoot, func(p string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
 			}
 			if d.IsDir() {
-				name := d.Name()
-				if name == ".git" || name == "vendor" || name == "node_modules" || strings.HasPrefix(name, ".") && path != absRoot {
+				if shouldSkipDir(d.Name(), p == absRoot) {
 					return filepath.SkipDir
 				}
 				return nil
 			}
-			if !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+			kind, ok := classifyFile(d.Name())
+			if !ok {
 				return nil
 			}
-			if len(files) >= MaxScanFiles {
-				stats.SkippedFiles++
+			rel, err := filepath.Rel(absRoot, p)
+			if err != nil {
+				rel = filepath.Base(p)
+			}
+			rel = filepath.ToSlash(rel)
+			if !matchesAnyInclude(rel, includes) {
 				return nil
 			}
-			files = append(files, path)
+			if d.Type()&fs.ModeSymlink != 0 {
+				resolved, err := filepath.EvalSymlinks(p)
+				if err != nil || !isWithinRoot(realRoot, resolved) {
+					stats.SkippedFiles++
+					return nil
+				}
+				fi, err := os.Stat(resolved)
+				if err != nil || fi.IsDir() {
+					stats.SkippedFiles++
+					return nil
+				}
+			}
+			matched = append(matched, scannedFile{
+				fullPath: p,
+				relPath:  rel,
+				kind:     kind,
+			})
 			return nil
 		})
 		if err != nil {
@@ -57,309 +113,405 @@ func scanStatic(absRoot string) ([]schema.Candidate, []FileSummary, schema.ScanS
 		}
 	}
 
-	fset := token.NewFileSet()
-	for _, fullPath := range files {
-		fi, err := os.Stat(fullPath)
-		if err != nil || fi.Size() > MaxScanFileBytes {
-			stats.SkippedFiles++
-			continue
-		}
-		raw, err := os.ReadFile(fullPath)
-		if err != nil {
-			stats.SkippedFiles++
-			continue
-		}
-		stats.FilesScanned++
-		rel, err := filepath.Rel(absRoot, fullPath)
-		if err != nil {
-			rel = filepath.Base(fullPath)
-		}
-		rel = filepath.ToSlash(rel)
+	sort.Slice(matched, func(i, j int) bool {
+		return matched[i].relPath < matched[j].relPath
+	})
 
-		src := string(raw)
-		snippetContent := src
-		if len(snippetContent) > 8192 {
-			snippetContent = snippetContent[:8192]
-		}
-		summaries = append(summaries, FileSummary{
-			Path:    rel,
-			Content: snippetContent,
-		})
-
-		if !strings.HasSuffix(fullPath, ".go") {
-			continue
-		}
-		parsed, err := parser.ParseFile(fset, fullPath, raw, parser.ParseComments)
-		if err != nil {
-			stats.SkippedFiles++
-			continue
-		}
-		stats.GoFilesParsed++
-		findings = append(findings, analyzeGoFile(fset, parsed, rel, src)...)
+	if len(matched) > MaxScanFiles {
+		stats.SkippedFiles += len(matched) - MaxScanFiles
+		matched = matched[:MaxScanFiles]
 	}
 
+	fset := token.NewFileSet()
+	for _, sf := range matched {
+		fi, err := os.Stat(sf.fullPath)
+		if err != nil || fi.IsDir() || fi.Size() > MaxScanFileBytes {
+			stats.SkippedFiles++
+			continue
+		}
+		raw, err := os.ReadFile(sf.fullPath)
+		if err != nil || !utf8.Valid(raw) {
+			stats.SkippedFiles++
+			continue
+		}
+		src := string(raw)
+		stats.FilesScanned++
+		docs = append(docs, loadedDoc{
+			relPath: sf.relPath,
+			kind:    sf.kind,
+			src:     src,
+			lines:   strings.Count(src, "\n") + 1,
+		})
+
+		switch sf.kind {
+		case kindGo:
+			parsed, err := parser.ParseFile(fset, sf.fullPath, raw, parser.ParseComments)
+			if err != nil {
+				stats.SkippedFiles++
+				continue
+			}
+			stats.GoFilesParsed++
+			findings = append(findings, analyzeGoFile(fset, parsed, sf.relPath, src)...)
+		case kindJS:
+			stats.JSFilesScanned++
+			findings = append(findings, analyzeJSFile(sf.relPath, src)...)
+		case kindTS:
+			stats.TSFilesScanned++
+			findings = append(findings, analyzeJSFile(sf.relPath, src)...)
+		case kindSystemd:
+			stats.SystemdFilesScanned++
+			findings = append(findings, analyzeSystemdFile(sf.relPath, src)...)
+		case kindConfig:
+			stats.ConfigFilesScanned++
+			findings = append(findings, analyzeConfigFile(sf.relPath, src)...)
+		}
+	}
+
+	summaries := buildFileSummaries(docs, summaryFileCap, summaryTotalCap)
 	return findings, summaries, stats, nil
 }
 
-func analyzeGoFile(fset *token.FileSet, file *ast.File, relPath, src string) []schema.Candidate {
-	var out []schema.Candidate
-	lines := strings.Split(src, "\n")
+func shouldSkipDir(name string, isRoot bool) bool {
+	if isRoot {
+		return false
+	}
+	switch name {
+	case ".git", "vendor", "node_modules", "dist", "build":
+		return true
+	}
+	return strings.HasPrefix(name, ".")
+}
 
-	for _, decl := range file.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Body == nil {
-			continue
-		}
-		fnName := fn.Name.Name
-		fnLower := strings.ToLower(fnName)
-		startPos := fset.Position(fn.Pos())
-		endPos := fset.Position(fn.End())
-		bodyText := sliceLines(lines, startPos.Line, endPos.Line)
-		bodyLower := strings.ToLower(bodyText)
+func classifyFile(name string) (fileKind, bool) {
+	lower := strings.ToLower(name)
+	if isTestFile(lower) {
+		return "", false
+	}
+	switch strings.ToLower(filepath.Ext(lower)) {
+	case ".go":
+		return kindGo, true
+	case ".js", ".mjs":
+		return kindJS, true
+	case ".ts":
+		return kindTS, true
+	case ".service", ".timer", ".socket":
+		return kindSystemd, true
+	case ".toml", ".yaml", ".yml", ".json", ".conf", ".ini":
+		return kindConfig, true
+	default:
+		return "", false
+	}
+}
 
-		loc := schema.Location{
-			File:    relPath,
-			Line:    startPos.Line,
-			Symbol:  fnName,
-			Snippet: firstLine(bodyText),
-		}
-
-		// 1. crash-after-side-effect: external deliver/send/publish before local state commit without staged intent/reconcile.
-		if hasSideEffectBeforeCommit(fnLower, bodyLower) {
-			out = append(out, schema.Candidate{
-				Class:      schema.ClassCrashAfterSideEffect,
-				Title:      "External side effect emitted before durable commit",
-				Summary:    fmt.Sprintf("Function %s performs an external delivery/side effect before persisting committed state without staged intent or receipt reconciliation.", fnName),
-				Severity:   "high",
-				Confidence: 0.85,
-				Locations:  []schema.Location{loc},
-				Sources:    []string{"static"},
-				Invariant:  oracle.InvariantAtMostOnceDelivery,
-				SuggestedSchedule: []schema.Step{
-					{Op: "enqueue", Key: "msg-1", Value: "payload-1"},
-					{Op: "fault", Kind: "sigkill", At: "after_deliver_before_commit"},
-					{Op: "deliver"},
-					{Op: "restart"},
-					{Op: "deliver"},
-				},
-				Evidence: []string{"external delivery precedes local outbox/state commit without staged reconciliation"},
-			})
-		}
-
-		// 2. non-idempotent-retry: mutating apply/credit/handle without idempotency-key dedup guard.
-		if hasNonIdempotentMutation(fn, fnLower, bodyLower) {
-			out = append(out, schema.Candidate{
-				Class:      schema.ClassNonIdempotentRetry,
-				Title:      "Non-idempotent mutation path vulnerable to duplicate retries",
-				Summary:    fmt.Sprintf("Function %s mutates durable balance/state without checking an idempotency key ledger prior to applying.", fnName),
-				Severity:   "high",
-				Confidence: 0.82,
-				Locations:  []schema.Location{loc},
-				Sources:    []string{"static"},
-				Invariant:  oracle.InvariantIdempotentApplyAndState,
-				SuggestedSchedule: []schema.Step{
-					{Op: "apply", Key: "tx-1", Value: "100"},
-					{Op: "fault", Kind: "duplicate", Count: 1},
-				},
-				Evidence: []string{"additive state mutation without prior idempotency/deduplication guard"},
-			})
-		}
-
-		// 3. partial-write-io-timeout: direct in-place file overwrite (O_TRUNC / os.WriteFile) without temp+fsync+rename.
-		if hasDirectNonAtomicWrite(fn, fnLower, bodyLower) {
-			out = append(out, schema.Candidate{
-				Class:      schema.ClassPartialWriteIOTimeout,
-				Title:      "Non-atomic in-place state file write vulnerable to torn writes",
-				Summary:    fmt.Sprintf("Function %s overwrites durable state in-place without temp-file + fsync + atomic rename.", fnName),
-				Severity:   "high",
-				Confidence: 0.80,
-				Locations:  []schema.Location{loc},
-				Sources:    []string{"static"},
-				Invariant:  oracle.InvariantIdempotentApplyAndState,
-				SuggestedSchedule: []schema.Step{
-					{Op: "apply", Key: "tx-1", Value: "100"},
-					{Op: "fault", Kind: "partial_write", At: "mid_state_write", Bytes: 12},
-					{Op: "apply", Key: "tx-2", Value: "50"},
-					{Op: "restart"},
-				},
-				Evidence: []string{"in-place file write/truncate without atomic rename"},
-			})
-		}
-
-		// 4. stale-restore-reopen: snapshot restore overwriting active state without monotonic witness fence.
-		if hasUnfencedRestore(fnLower, bodyLower) {
-			out = append(out, schema.Candidate{
-				Class:      schema.ClassStaleRestoreReopen,
-				Title:      "Snapshot restore lacks monotonic generation/epoch witness advance",
-				Summary:    fmt.Sprintf("Function %s restores state from snapshot without advancing active generation past a durable witness high-water mark.", fnName),
-				Severity:   "high",
-				Confidence: 0.84,
-				Locations:  []schema.Location{loc},
-				Sources:    []string{"static"},
-				Invariant:  oracle.InvariantMonotonicGenerationFence,
-				SuggestedSchedule: []schema.Step{
-					{Op: "acquire", Key: "node-a", Generation: 1},
-					{Op: "snapshot"},
-					{Op: "acquire", Key: "node-b", Generation: 2},
-					{Op: "restore"},
-					{Op: "write", Key: "node-a", Value: "stale", Generation: 1},
-				},
-				Evidence: []string{"snapshot state restored directly without advancing monotonic witness generation"},
-			})
-		}
-
-		// 5. lease-fence-regression: lease acquire/write without monotonic fence guard.
-		if hasLeaseFenceRegression(fn, fnLower, bodyLower) {
-			out = append(out, schema.Candidate{
-				Class:      schema.ClassLeaseFenceRegression,
-				Title:      "Lease/generation check vulnerable to fencing regression",
-				Summary:    fmt.Sprintf("Function %s validates or mutates generation/lease state without enforcing a monotonic durable fence.", fnName),
-				Severity:   "high",
-				Confidence: 0.78,
-				Locations:  []schema.Location{loc},
-				Sources:    []string{"static"},
-				Invariant:  oracle.InvariantMonotonicGenerationFence,
-				SuggestedSchedule: []schema.Step{
-					{Op: "acquire", Key: "node-a", Generation: 1},
-					{Op: "snapshot"},
-					{Op: "acquire", Key: "node-b", Generation: 2},
-					{Op: "restore"},
-					{Op: "write", Key: "node-a", Value: "stale", Generation: 1},
-				},
-				Evidence: []string{"generation/lease operation lacks monotonic witness fence check"},
-			})
-		}
-
-		// 6. state-machine-race: unsynchronized goroutine mutating shared state without lock/atomic/channel.
-		if hasUnsyncGoroutineMutation(fn, bodyLower) {
-			out = append(out, schema.Candidate{
-				Class:      schema.ClassStateMachineRace,
-				Title:      "Unsynchronized concurrent state mutation in goroutine",
-				Summary:    fmt.Sprintf("Function %s spawns a goroutine mutating state without mutex, atomic, or channel synchronization.", fnName),
-				Severity:   "medium",
-				Confidence: 0.72,
-				Locations:  []schema.Location{loc},
-				Sources:    []string{"static"},
-				Evidence:   []string{"go statement mutates captured state without visible lock/atomic synchronization"},
-			})
+func isTestFile(lowerName string) bool {
+	for _, suf := range []string{
+		"_test.go",
+		"_test.js",
+		"_test.mjs",
+		"_test.ts",
+		".test.js",
+		".test.mjs",
+		".test.ts",
+		".spec.js",
+		".spec.mjs",
+		".spec.ts",
+	} {
+		if strings.HasSuffix(lowerName, suf) {
+			return true
 		}
 	}
+	return false
+}
 
+func isWithinRoot(realRoot, target string) bool {
+	rel, err := filepath.Rel(realRoot, target)
+	if err != nil {
+		return false
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	return true
+}
+
+func normalizeIncludes(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var out []string
+	seen := make(map[string]struct{})
+	for _, entry := range raw {
+		parts := strings.Split(entry, ",")
+		for _, part := range parts {
+			p := strings.TrimSpace(part)
+			if p == "" {
+				return nil, errors.New("empty include pattern")
+			}
+			if strings.ContainsRune(p, '\x00') {
+				return nil, fmt.Errorf("include pattern %q contains NUL byte", p)
+			}
+			for _, r := range p {
+				if r < 0x20 || r == 0x7f {
+					return nil, fmt.Errorf("include pattern %q contains control character", p)
+				}
+			}
+			if strings.Contains(p, `\`) {
+				p = strings.ReplaceAll(p, `\`, "/")
+			}
+			if strings.HasPrefix(p, "/") {
+				return nil, fmt.Errorf("include pattern %q must be relative", p)
+			}
+			for strings.HasPrefix(p, "./") {
+				p = strings.TrimPrefix(p, "./")
+			}
+			p = strings.TrimSuffix(p, "/")
+			if p == "" || p == "." {
+				return nil, fmt.Errorf("include pattern %q is too broad or empty", part)
+			}
+			for _, seg := range strings.Split(p, "/") {
+				if seg == ".." {
+					return nil, fmt.Errorf("include pattern %q must not contain parent traversal", part)
+				}
+				if seg != "**" {
+					if _, err := path.Match(seg, "sample"); err != nil {
+						return nil, fmt.Errorf("invalid include glob %q: %w", part, err)
+					}
+				}
+			}
+			if _, ok := seen[p]; !ok {
+				seen[p] = struct{}{}
+				out = append(out, p)
+			}
+		}
+	}
+	return out, nil
+}
+
+func matchesAnyInclude(rel string, includes []string) bool {
+	if len(includes) == 0 {
+		return true
+	}
+	rel = filepath.ToSlash(strings.TrimPrefix(rel, "./"))
+	for _, pat := range includes {
+		if matchIncludePattern(pat, rel) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchIncludePattern(pat, rel string) bool {
+	if !hasGlobMeta(pat) {
+		return rel == pat || strings.HasPrefix(rel, pat+"/")
+	}
+	if strings.Contains(pat, "**") {
+		return matchDoubleStar(pat, rel)
+	}
+	if ok, err := path.Match(pat, rel); err == nil && ok {
+		return true
+	}
+	if !strings.Contains(pat, "/") {
+		if ok, err := path.Match(pat, path.Base(rel)); err == nil && ok {
+			return true
+		}
+	}
+	return false
+}
+
+func hasGlobMeta(s string) bool {
+	return strings.ContainsAny(s, "*?[")
+}
+
+func matchDoubleStar(pat, rel string) bool {
+	pSegs := strings.Split(pat, "/")
+	tSegs := strings.Split(rel, "/")
+	m, n := len(pSegs), len(tSegs)
+	dp := make([][]bool, m+1)
+	for i := range dp {
+		dp[i] = make([]bool, n+1)
+	}
+	dp[m][n] = true
+	for i := m - 1; i >= 0; i-- {
+		if pSegs[i] == "**" {
+			dp[i][n] = dp[i+1][n]
+		}
+	}
+	for i := m - 1; i >= 0; i-- {
+		for j := n - 1; j >= 0; j-- {
+			if pSegs[i] == "**" {
+				dp[i][j] = dp[i+1][j] || dp[i][j+1]
+			} else if ok, err := path.Match(pSegs[i], tSegs[j]); err == nil && ok {
+				dp[i][j] = dp[i+1][j+1]
+			}
+		}
+	}
+	return dp[0][0]
+}
+
+// buildFileSummaries applies deterministic fair-share (water-filling) byte budgeting across
+// all scanned files so small config/systemd files are never starved by large source files.
+func buildFileSummaries(docs []loadedDoc, fileCap, totalCap int) []FileSummary {
+	if len(docs) == 0 {
+		return nil
+	}
+	budgets := allocateSummaryBudgets(docs, fileCap, totalCap)
+	out := make([]FileSummary, 0, len(docs))
+	for i, d := range docs {
+		content, truncated := truncateDeterministic(d.src, budgets[i], d.lines)
+		out = append(out, FileSummary{
+			Path:       d.relPath,
+			Language:   string(d.kind),
+			TotalBytes: len(d.src),
+			TotalLines: d.lines,
+			Truncated:  truncated,
+			Content:    content,
+		})
+	}
 	return out
 }
 
-func hasSideEffectBeforeCommit(fnLower, bodyLower string) bool {
-	if strings.Contains(fnLower, "fixed") || strings.Contains(bodyLower, "reconcil") || strings.Contains(bodyLower, "deliveridempotent") {
-		return false
+func allocateSummaryBudgets(docs []loadedDoc, fileCap, totalCap int) []int {
+	n := len(docs)
+	budgets := make([]int, n)
+	if totalCap <= 0 || fileCap <= 0 || n == 0 {
+		return budgets
 	}
-	hasExternal := strings.Contains(bodyLower, "appendexternaldelivery") ||
-		strings.Contains(bodyLower, "sendexternal") ||
-		strings.Contains(bodyLower, "publish(") ||
-		strings.Contains(bodyLower, "receiver_log")
-	hasCommitAfter := strings.Contains(bodyLower, `"committed"`) ||
-		strings.Contains(bodyLower, "saveoutbox") ||
-		strings.Contains(bodyLower, "markcommitted")
-	hasStaged := strings.Contains(bodyLower, `"staged"`)
-	return hasExternal && hasCommitAfter && !hasStaged
-}
 
-func hasNonIdempotentMutation(fn *ast.FuncDecl, fnLower, bodyLower string) bool {
-	if strings.Contains(fnLower, "fixed") {
-		return false
-	}
-	hasAddAssign := false
-	ast.Inspect(fn.Body, func(n ast.Node) bool {
-		if assign, ok := n.(*ast.AssignStmt); ok && assign.Tok == token.ADD_ASSIGN {
-			hasAddAssign = true
-			return false
+	remaining := totalCap
+	active := make([]int, 0, n)
+	for i, d := range docs {
+		desired := len(d.src)
+		if desired > fileCap {
+			desired = fileCap
 		}
-		return true
-	})
-	if !hasAddAssign {
-		return false
+		if desired == 0 {
+			continue
+		}
+		active = append(active, i)
 	}
-	isApplyLike := strings.Contains(fnLower, "apply") || strings.Contains(fnLower, "credit") ||
-		strings.Contains(fnLower, "mutate") || strings.Contains(fnLower, "process")
-	hasDedupGuard := strings.Contains(bodyLower, "if _, already :=") ||
-		strings.Contains(bodyLower, "if _, seen :=") ||
-		strings.Contains(bodyLower, "if _, exists :=")
-	return isApplyLike && !hasDedupGuard
+
+	// Deterministic water-filling: satisfy smaller files in full first, then distribute
+	// remaining budget evenly across larger files (earlier sorted paths get +1 remainder byte).
+	for len(active) > 0 && remaining > 0 {
+		share := remaining / len(active)
+		if share == 0 {
+			for k := 0; k < remaining && k < len(active); k++ {
+				budgets[active[k]]++
+			}
+			remaining = 0
+			break
+		}
+		var nextActive []int
+		progressed := false
+		for _, idx := range active {
+			desired := len(docs[idx].src)
+			if desired > fileCap {
+				desired = fileCap
+			}
+			need := desired - budgets[idx]
+			if need <= share {
+				budgets[idx] += need
+				remaining -= need
+				progressed = true
+			} else {
+				nextActive = append(nextActive, idx)
+			}
+		}
+		if !progressed {
+			// Every remaining active file wants more than share; divide remaining evenly.
+			rem := remaining % len(active)
+			for k, idx := range active {
+				add := share
+				if k < rem {
+					add++
+				}
+				desired := len(docs[idx].src)
+				if desired > fileCap {
+					desired = fileCap
+				}
+				if budgets[idx]+add > desired {
+					add = desired - budgets[idx]
+				}
+				budgets[idx] += add
+				remaining -= add
+			}
+			break
+		}
+		active = nextActive
+	}
+	return budgets
 }
 
-func hasDirectNonAtomicWrite(fn *ast.FuncDecl, fnLower, bodyLower string) bool {
-	if strings.Contains(fnLower, "atomic") || strings.Contains(fnLower, "fixed") || strings.Contains(fnLower, "observation") {
-		return false
+func truncateDeterministic(src string, budget, totalLines int) (string, bool) {
+	if len(src) <= budget {
+		return src, false
 	}
-	hasRename := strings.Contains(bodyLower, "os.rename(")
-	if hasRename {
-		return false
+	if budget <= 0 {
+		return "", true
 	}
-	hasTruncWrite := strings.Contains(bodyLower, "o_trunc") && strings.Contains(bodyLower, "openfile")
-	hasDirectWriteFile := strings.Contains(bodyLower, "os.writefile(") &&
-		(strings.Contains(bodyLower, ".json") || strings.Contains(fnLower, "save") || strings.Contains(fnLower, "write"))
-	return hasTruncWrite || hasDirectWriteFile
-}
 
-func hasUnfencedRestore(fnLower, bodyLower string) bool {
-	if strings.Contains(fnLower, "fixed") {
-		return false
-	}
-	if !strings.Contains(fnLower, "restore") {
-		return false
-	}
-	hasLoadSnap := strings.Contains(bodyLower, "snapshot")
-	hasAdvanceFence := strings.Contains(bodyLower, "nextgen") || strings.Contains(bodyLower, "+ 1")
-	return hasLoadSnap && !hasAdvanceFence
-}
-
-func hasLeaseFenceRegression(fn *ast.FuncDecl, fnLower, bodyLower string) bool {
-	if strings.Contains(fnLower, "fixed") || strings.Contains(fnLower, "observe") {
-		return false
-	}
-	if !(strings.Contains(fnLower, "write") || strings.Contains(fnLower, "acquire")) {
-		return false
-	}
-	hasGenParam := false
-	if fn.Type.Params != nil {
-		for _, field := range fn.Type.Params.List {
-			for _, name := range field.Names {
-				nl := strings.ToLower(name.Name)
-				if nl == "gen" || nl == "generation" || nl == "epoch" || nl == "lease" {
-					hasGenParam = true
+	// Preserve head (~65%) and tail (~35%) on clean line boundaries when budget allows,
+	// so LLM scanners see both types/init and recovery/shutdown logic.
+	const minForHeadTail = 256
+	if budget >= minForHeadTail {
+		markerProbe := fmt.Sprintf("\n... [truncated: omitted %d bytes / %d total lines] ...\n", len(src), totalLines)
+		usable := budget - len(markerProbe)
+		if usable >= 128 {
+			headBudget := (usable * 65) / 100
+			tailBudget := usable - headBudget
+			head := trimUTF8PrefixOnLine(src, headBudget)
+			tail := trimUTF8SuffixOnLine(src, tailBudget)
+			if len(head)+len(tail) < len(src) {
+				omittedBytes := len(src) - len(head) - len(tail)
+				marker := fmt.Sprintf("\n... [truncated: omitted %d bytes / %d total lines] ...\n", omittedBytes, totalLines)
+				if len(head)+len(marker)+len(tail) <= budget {
+					return head + marker + tail, true
 				}
 			}
 		}
 	}
-	if !hasGenParam {
-		return false
-	}
-	hasFenceCheck := strings.Contains(bodyLower, "fence :=") || strings.Contains(bodyLower, "floor :=")
-	return !hasFenceCheck
+
+	return trimUTF8Prefix(src, budget), true
 }
 
-func hasUnsyncGoroutineMutation(fn *ast.FuncDecl, bodyLower string) bool {
-	hasGoMutation := false
-	ast.Inspect(fn.Body, func(n ast.Node) bool {
-		gs, ok := n.(*ast.GoStmt)
-		if !ok {
-			return true
-		}
-		ast.Inspect(gs.Call, func(inner ast.Node) bool {
-			if _, isAssign := inner.(*ast.AssignStmt); isAssign {
-				hasGoMutation = true
-				return false
-			}
-			return true
-		})
-		return true
-	})
-	if !hasGoMutation {
-		return false
+func trimUTF8PrefixOnLine(s string, maxBytes int) string {
+	p := trimUTF8Prefix(s, maxBytes)
+	if idx := strings.LastIndexByte(p, '\n'); idx > maxBytes/2 {
+		return p[:idx]
 	}
-	hasSync := strings.Contains(bodyLower, ".lock()") ||
-		strings.Contains(bodyLower, "atomic.") ||
-		strings.Contains(bodyLower, "<-")
-	return !hasSync
+	return p
+}
+
+func trimUTF8SuffixOnLine(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) == 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	tail := s[start:]
+	if idx := strings.IndexByte(tail, '\n'); idx >= 0 && idx < len(tail)/2 {
+		return tail[idx+1:]
+	}
+	return tail
+}
+
+func trimUTF8Prefix(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) == 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
 }
 
 func sliceLines(lines []string, startLine, endLine int) string {
@@ -380,4 +532,15 @@ func firstLine(s string) string {
 		return strings.TrimSpace(s[:idx])
 	}
 	return strings.TrimSpace(s)
+}
+
+func lineSnippet(lines []string, line int) string {
+	if line < 1 || line > len(lines) {
+		return ""
+	}
+	s := strings.TrimSpace(lines[line-1])
+	if len(s) > 160 {
+		return trimUTF8Prefix(s, 157) + "..."
+	}
+	return s
 }

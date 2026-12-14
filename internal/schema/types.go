@@ -66,11 +66,15 @@ type Candidate struct {
 
 // ScanStats summarizes Stage 1 repository scanning metrics.
 type ScanStats struct {
-	FilesScanned   int `json:"files_scanned"`
-	GoFilesParsed  int `json:"go_files_parsed"`
-	RawFindings    int `json:"raw_findings"`
-	ClusteredCount int `json:"clustered_count"`
-	SkippedFiles   int `json:"skipped_files,omitempty"`
+	FilesScanned        int `json:"files_scanned"`
+	GoFilesParsed       int `json:"go_files_parsed"`
+	JSFilesScanned      int `json:"js_files_scanned,omitempty"`
+	TSFilesScanned      int `json:"ts_files_scanned,omitempty"`
+	SystemdFilesScanned int `json:"systemd_files_scanned,omitempty"`
+	ConfigFilesScanned  int `json:"config_files_scanned,omitempty"`
+	RawFindings         int `json:"raw_findings"`
+	ClusteredCount      int `json:"clustered_count"`
+	SkippedFiles        int `json:"skipped_files,omitempty"`
 }
 
 // ScanReport is the top-level Stage 1 Reliability Candidate v1 output document.
@@ -79,6 +83,7 @@ type ScanReport struct {
 	Kind       string      `json:"kind"` // "reliability-scan"
 	Target     string      `json:"target"`
 	Provider   string      `json:"provider"`
+	Includes   []string    `json:"includes,omitempty"`
 	Candidates []Candidate `json:"candidates"`
 	Stats      ScanStats   `json:"stats"`
 }

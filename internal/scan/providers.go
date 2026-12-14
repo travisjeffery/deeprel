@@ -10,16 +10,18 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/travisjeffery/deeprel/internal/oracle"
 	"github.com/travisjeffery/deeprel/internal/schema"
 )
 
 const (
-	defaultProviderTimeout = 30 * time.Second
+	defaultProviderTimeout = 60 * time.Second
 	maxProviderResponse    = 2 << 20 // 2 MiB
 )
 
@@ -81,6 +83,7 @@ type OpenAIScanner struct {
 	BaseURL string
 	APIKey  string
 	Model   string
+	Timeout time.Duration
 	Client  *http.Client
 }
 
@@ -96,7 +99,11 @@ func (o *OpenAIScanner) Scan(ctx context.Context, req Request) ([]schema.Candida
 	}
 	client := o.Client
 	if client == nil {
-		client = &http.Client{Timeout: defaultProviderTimeout}
+		timeout := o.Timeout
+		if timeout <= 0 {
+			timeout = defaultProviderTimeout
+		}
+		client = &http.Client{Timeout: timeout}
 	}
 
 	userPayload, err := json.Marshal(req)
@@ -171,6 +178,7 @@ func (o *OpenAIScanner) Scan(ctx context.Context, req Request) ([]schema.Candida
 type CLIScanner struct {
 	Command []string
 	Timeout time.Duration
+	PassEnv []string // optional allowlist of parent environment variable names to pass through
 }
 
 func (c *CLIScanner) Name() string { return "cli" }
@@ -186,6 +194,11 @@ func (c *CLIScanner) Scan(ctx context.Context, req Request) ([]schema.Candidate,
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	env, err := buildScannerEnv(c.PassEnv)
+	if err != nil {
+		return nil, err
+	}
+
 	inBytes, err := json.Marshal(req)
 	if err != nil {
 		return nil, err
@@ -200,11 +213,7 @@ func (c *CLIScanner) Scan(ctx context.Context, req Request) ([]schema.Candidate,
 		}
 		return nil
 	}
-	cmd.Env = []string{
-		"PATH=" + os.Getenv("PATH"),
-		"HOME=" + os.TempDir(),
-		"TMPDIR=" + os.TempDir(),
-	}
+	cmd.Env = env
 	stdout := &cappedBuffer{max: maxProviderResponse}
 	stderr := &cappedBuffer{max: 256 << 10}
 	cmd.Stdout = stdout
@@ -216,6 +225,38 @@ func (c *CLIScanner) Scan(ctx context.Context, req Request) ([]schema.Candidate,
 		return nil, fmt.Errorf("cli scanner stdout exceeds maximum size (%d bytes)", maxProviderResponse)
 	}
 	return parseCandidateResponse(stdout.Bytes(), "llm:cli")
+}
+
+func buildScannerEnv(passEnv []string) ([]string, error) {
+	envMap := map[string]string{
+		"PATH":   os.Getenv("PATH"),
+		"HOME":   os.TempDir(),
+		"TMPDIR": os.TempDir(),
+	}
+	for _, raw := range passEnv {
+		for _, part := range strings.Split(raw, ",") {
+			name := strings.TrimSpace(part)
+			if name == "" {
+				return nil, errors.New("empty environment variable name in PassEnv")
+			}
+			if strings.ContainsAny(name, "=\x00\r\n") {
+				return nil, fmt.Errorf("invalid environment variable name %q", name)
+			}
+			if val, ok := os.LookupEnv(name); ok {
+				envMap[name] = val
+			}
+		}
+	}
+	keys := make([]string, 0, len(envMap))
+	for k := range envMap {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, k+"="+envMap[k])
+	}
+	return out, nil
 }
 
 type cappedBuffer struct {
@@ -243,7 +284,11 @@ func (c *cappedBuffer) Bytes() []byte  { return c.buf.Bytes() }
 func (c *cappedBuffer) String() string { return c.buf.String() }
 
 func parseCandidateResponse(raw []byte, defaultSource string) ([]schema.Candidate, error) {
-	trimmed := bytes.TrimSpace(raw)
+	if !utf8.Valid(raw) {
+		return nil, errors.New("scanner provider response contains invalid UTF-8")
+	}
+	trimmed := bytes.TrimPrefix(bytes.TrimSpace(raw), []byte{0xEF, 0xBB, 0xBF})
+	trimmed = bytes.TrimSpace(trimmed)
 	if len(trimmed) == 0 {
 		return nil, errors.New("empty scanner provider response")
 	}

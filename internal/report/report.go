@@ -139,8 +139,28 @@ func WriteFileChecked(path string, data []byte) error {
 // FormatScanText renders a concise human-readable Stage 1 scan summary.
 func FormatScanText(r *schema.ScanReport) []byte {
 	var b bytes.Buffer
-	fmt.Fprintf(&b, "deeprel scan: target=%s provider=%s files=%d candidates=%d\n",
-		r.Target, r.Provider, r.Stats.FilesScanned, len(r.Candidates))
+	var kinds []string
+	if r.Stats.GoFilesParsed > 0 {
+		kinds = append(kinds, fmt.Sprintf("go=%d", r.Stats.GoFilesParsed))
+	}
+	if r.Stats.JSFilesScanned > 0 {
+		kinds = append(kinds, fmt.Sprintf("js=%d", r.Stats.JSFilesScanned))
+	}
+	if r.Stats.TSFilesScanned > 0 {
+		kinds = append(kinds, fmt.Sprintf("ts=%d", r.Stats.TSFilesScanned))
+	}
+	if r.Stats.SystemdFilesScanned > 0 {
+		kinds = append(kinds, fmt.Sprintf("systemd=%d", r.Stats.SystemdFilesScanned))
+	}
+	if r.Stats.ConfigFilesScanned > 0 {
+		kinds = append(kinds, fmt.Sprintf("config=%d", r.Stats.ConfigFilesScanned))
+	}
+	kindSuffix := ""
+	if len(kinds) > 0 {
+		kindSuffix = " (" + strings.Join(kinds, ",") + ")"
+	}
+	fmt.Fprintf(&b, "deeprel scan: target=%s provider=%s files=%d%s candidates=%d\n",
+		r.Target, r.Provider, r.Stats.FilesScanned, kindSuffix, len(r.Candidates))
 	for _, c := range r.Candidates {
 		loc := ""
 		if len(c.Locations) > 0 {

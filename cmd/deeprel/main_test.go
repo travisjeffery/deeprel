@@ -606,4 +606,50 @@ func TestReviewRegressionControlsCLI(t *testing.T) {
 			t.Fatalf("inconclusive cassette in fix expected exit 3, got %d", code)
 		}
 	})
+
+	// Polyglot scan CLI flags: --include, --scanner-cmd, --provider-env, and conflicting flags fail closed.
+	t.Run("scan_polyglot_cli_flags", func(t *testing.T) {
+		polyDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(polyDir, "systemd"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(polyDir, "systemd", "svc.service"), []byte("[Unit]\nDescription=demo\n[Service]\nType=oneshot\nExecStart=/bin/true\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(polyDir, "other.toml"), []byte("fsync = off\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		scannerScript := filepath.Join(work, "poly-scanner.sh")
+		if err := os.WriteFile(scannerScript, []byte("#!/bin/sh\ncat >/dev/null\nprintf '{\"candidates\":[{\"class\":\"stale-restore-reopen\",\"title\":\"CLI polyglot finding\",\"summary\":\"Found via CLI\",\"severity\":\"medium\",\"confidence\":0.81,\"locations\":[{\"file\":\"systemd/svc.service\",\"line\":4,\"symbol\":\"[Service]\"}]}]}'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		outScan := filepath.Join(work, "poly-scan.json")
+		stdout, stderr, code := runBin(t, bin, "scan",
+			"--target", polyDir,
+			"--include", "systemd/",
+			"--provider", "cli",
+			"--scanner-cmd", scannerScript,
+			"--timeout", "15s",
+			"--out", outScan,
+			"--json",
+		)
+		if code != schema.ExitPass {
+			t.Fatalf("polyglot scan --scanner-cmd expected exit 0, got %d (stderr=%s stdout=%s)", code, stderr, stdout)
+		}
+		rep, err := schema.ParseScanReport([]byte(stdout))
+		if err != nil {
+			t.Fatalf("ParseScanReport on CLI output failed: %v", err)
+		}
+		if rep.Stats.FilesScanned != 1 || rep.Stats.SystemdFilesScanned != 1 || len(rep.Includes) != 1 {
+			t.Fatalf("unexpected polyglot CLI scan stats: %+v", rep.Stats)
+		}
+
+		// Conflicting --scanner-cmd and --cli-cmd MUST fail closed with exit 2.
+		_, _, code = runBin(t, bin, "scan", "--target", polyDir, "--provider", "cli", "--scanner-cmd", scannerScript, "--cli-cmd", "/bin/true")
+		if code != schema.ExitError {
+			t.Fatalf("conflicting --scanner-cmd and --cli-cmd expected exit 2, got %d", code)
+		}
+	})
 }
