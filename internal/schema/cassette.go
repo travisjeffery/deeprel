@@ -1,6 +1,8 @@
 package schema
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,7 +35,12 @@ var (
 		"kind":       {},
 		"at":         {},
 		"path":       {},
+		"url_path":   {},
 		"bytes":      {},
+		"offset":     {},
+		"hex":        {},
+		"base64":     {},
+		"mask":       {},
 		"count":      {},
 		"timeout_ms": {},
 		"generation": {},
@@ -100,6 +107,134 @@ func ValidateRelativePath(p string) error {
 		return fmt.Errorf("path %q resolves outside root", p)
 	}
 	return nil
+}
+
+// ValidateURLPath verifies that p is a safe absolute request path (leading '/', no scheme/host,
+// no backslashes, no control characters, and no parent traversal segments).
+func ValidateURLPath(p string) error {
+	if p == "" {
+		return errors.New("url path must not be empty")
+	}
+	if hasControlChars(p) {
+		return fmt.Errorf("url path %q contains control characters or NUL bytes", p)
+	}
+	if !strings.HasPrefix(p, "/") {
+		return fmt.Errorf("url path %q must start with '/'", p)
+	}
+	if strings.HasPrefix(p, "//") {
+		return fmt.Errorf("url path %q must not start with '//'", p)
+	}
+	if strings.Contains(p, `\`) {
+		return fmt.Errorf("url path %q must not contain backslashes", p)
+	}
+	pathPart := p
+	if idx := strings.IndexAny(pathPart, "?#"); idx >= 0 {
+		pathPart = pathPart[:idx]
+	}
+	if strings.Contains(pathPart, "://") {
+		return fmt.Errorf("url path %q must be a request path, not a full URL", p)
+	}
+	for _, seg := range strings.Split(pathPart, "/") {
+		if seg == ".." {
+			return fmt.Errorf("url path %q must not contain parent traversal segments", p)
+		}
+	}
+	return nil
+}
+
+// IsHTTPRequestOp reports whether a step op represents an HTTP request whose path may be a leading-'/' URL path.
+func IsHTTPRequestOp(op string) bool {
+	switch strings.ToLower(strings.TrimSpace(op)) {
+	case "http", "request", "get", "post", "put", "patch", "delete", "head", "options", "health", "healthz":
+		return true
+	default:
+		return false
+	}
+}
+
+// DecodeOverwritePayload strictly decodes either a hex or base64 binary payload for fault:overwrite.
+func DecodeOverwritePayload(hexStr, base64Str string) ([]byte, error) {
+	hasHex := hexStr != ""
+	hasB64 := base64Str != ""
+	if !hasHex && !hasB64 {
+		return nil, errors.New("overwrite fault requires non-empty hex or base64 payload")
+	}
+	if hasHex && hasB64 {
+		return nil, errors.New("overwrite fault must specify either hex or base64, not both")
+	}
+	if hasHex {
+		if hasControlChars(hexStr) {
+			return nil, errors.New("overwrite hex payload contains control characters")
+		}
+		h := hexStr
+		if strings.HasPrefix(h, "0x") || strings.HasPrefix(h, "0X") {
+			h = h[2:]
+		}
+		if h == "" {
+			return nil, errors.New("overwrite hex payload must not be empty")
+		}
+		data, err := hex.DecodeString(h)
+		if err != nil {
+			return nil, fmt.Errorf("invalid overwrite hex payload: %w", err)
+		}
+		if len(data) == 0 {
+			return nil, errors.New("overwrite hex payload must decode to at least 1 byte")
+		}
+		if len(data) > MaxCassetteBytes {
+			return nil, fmt.Errorf("overwrite payload exceeds maximum size (%d > %d bytes)", len(data), MaxCassetteBytes)
+		}
+		return data, nil
+	}
+	if hasControlChars(base64Str) {
+		return nil, errors.New("overwrite base64 payload contains control characters")
+	}
+	data, err := base64.StdEncoding.DecodeString(base64Str)
+	if err != nil {
+		return nil, fmt.Errorf("invalid overwrite base64 payload: %w", err)
+	}
+	if len(data) == 0 {
+		return nil, errors.New("overwrite base64 payload must decode to at least 1 byte")
+	}
+	if len(data) > MaxCassetteBytes {
+		return nil, fmt.Errorf("overwrite payload exceeds maximum size (%d > %d bytes)", len(data), MaxCassetteBytes)
+	}
+	return data, nil
+}
+
+// ParseBitflipMask parses a non-zero single-byte XOR mask (decimal 1..255, hex 0x01..0xff, or binary 0b...).
+func ParseBitflipMask(raw string) (byte, error) {
+	if raw == "" {
+		return 0, errors.New("bitflip fault requires non-empty mask")
+	}
+	if hasControlChars(raw) {
+		return 0, errors.New("bitflip mask contains control characters")
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, errors.New("bitflip fault requires non-empty mask")
+	}
+	if strings.HasPrefix(s, "-") {
+		return 0, fmt.Errorf("bitflip mask %q out of range (must be 1..255)", raw)
+	}
+	var (
+		v   uint64
+		err error
+	)
+	switch {
+	case strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X"):
+		v, err = strconv.ParseUint(s[2:], 16, 16)
+	case strings.HasPrefix(s, "0b") || strings.HasPrefix(s, "0B"):
+		v, err = strconv.ParseUint(s[2:], 2, 16)
+	default:
+		v, err = strconv.ParseUint(s, 10, 16)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("invalid bitflip mask %q (expected 1..255 or 0x01..0xff)", raw)
+	}
+	if v == 0 || v > 0xff {
+		return 0, fmt.Errorf("bitflip mask %q out of range (must be 1..255 / 0x01..0xff)", raw)
+	}
+	return byte(v), nil
 }
 
 // ValidateTargetPath validates a target path (may be relative or absolute) against NULs, control chars, and traversal.
@@ -294,8 +429,37 @@ func parseStep(elem any) (Step, error) {
 		if st.Path, _, err = optionalString(v, "path"); err != nil {
 			return Step{}, err
 		}
+		if st.URLPath, _, err = optionalString(v, "url_path"); err != nil {
+			return Step{}, err
+		}
 		if st.Bytes, _, err = optionalInt(v, "bytes"); err != nil {
 			return Step{}, err
+		}
+		if st.Offset, _, err = optionalInt64(v, "offset"); err != nil {
+			return Step{}, err
+		}
+		if st.Hex, _, err = optionalString(v, "hex"); err != nil {
+			return Step{}, err
+		}
+		if st.Base64, _, err = optionalString(v, "base64"); err != nil {
+			return Step{}, err
+		}
+		if rawMask, exists := v["mask"]; exists && rawMask != nil {
+			switch mv := rawMask.(type) {
+			case string:
+				st.Mask = mv
+			case json.Number:
+				n, err := parseStrictInt64(mv, "mask")
+				if err != nil {
+					return Step{}, err
+				}
+				if n < 1 || n > 255 {
+					return Step{}, fmt.Errorf("field \"mask\" out of range (must be 1..255, got %d)", n)
+				}
+				st.Mask = fmt.Sprintf("0x%02x", n)
+			default:
+				return Step{}, fmt.Errorf("field \"mask\" must be a string or integer, got %T", rawMask)
+			}
 		}
 		if st.Count, _, err = optionalInt(v, "count"); err != nil {
 			return Step{}, err
@@ -353,6 +517,36 @@ func ParseStepToken(token string) (Step, error) {
 				}
 				st.Bytes = n
 			}
+		case "overwrite":
+			if len(parts) < 5 {
+				return Step{}, fmt.Errorf("compact overwrite fault %q requires path, offset, and hex/base64 payload", token)
+			}
+			st.Path = parts[2]
+			off, err := strconv.ParseInt(parts[3], 10, 64)
+			if err != nil {
+				return Step{}, fmt.Errorf("compact overwrite fault %q invalid offset %q", token, parts[3])
+			}
+			st.Offset = off
+			if len(parts) == 5 {
+				st.Hex = parts[4]
+			} else if len(parts) == 6 && parts[4] == "hex" {
+				st.Hex = parts[5]
+			} else if len(parts) == 6 && parts[4] == "base64" {
+				st.Base64 = parts[5]
+			} else {
+				return Step{}, fmt.Errorf("compact overwrite fault %q has invalid encoding spec", token)
+			}
+		case "bitflip":
+			if len(parts) != 5 {
+				return Step{}, fmt.Errorf("compact bitflip fault %q requires path, offset, and mask", token)
+			}
+			st.Path = parts[2]
+			off, err := strconv.ParseInt(parts[3], 10, 64)
+			if err != nil {
+				return Step{}, fmt.Errorf("compact bitflip fault %q invalid offset %q", token, parts[3])
+			}
+			st.Offset = off
+			st.Mask = parts[4]
 		case "readonly_dir", "writable_dir", "stale_socket", "stale_lock":
 			if len(parts) >= 3 {
 				st.Path = parts[2]
@@ -407,16 +601,36 @@ func ValidateStep(st Step) error {
 	if strings.TrimSpace(st.Op) == "" {
 		return errors.New("step op must not be empty")
 	}
-	if hasControlChars(st.Op) || hasControlChars(st.Key) || hasControlChars(st.Kind) || hasControlChars(st.At) {
+	if hasControlChars(st.Op) || hasControlChars(st.Key) || hasControlChars(st.Kind) || hasControlChars(st.At) ||
+		hasControlChars(st.Hex) || hasControlChars(st.Base64) || hasControlChars(st.Mask) {
 		return errors.New("step fields must not contain control characters")
 	}
+	if st.URLPath != "" {
+		if st.Op == "fault" {
+			return errors.New("fault steps must use relative filesystem \"path\", not \"url_path\"")
+		}
+		if err := ValidateURLPath(st.URLPath); err != nil {
+			return fmt.Errorf("invalid step url_path: %w", err)
+		}
+	}
 	if st.Path != "" {
-		if err := ValidateRelativePath(st.Path); err != nil {
-			return fmt.Errorf("invalid step path: %w", err)
+		isHTTPPath := st.Op != "fault" && strings.HasPrefix(st.Path, "/") &&
+			(IsHTTPRequestOp(st.Op) || strings.TrimSpace(st.Args["method"]) != "")
+		if isHTTPPath {
+			if err := ValidateURLPath(st.Path); err != nil {
+				return fmt.Errorf("invalid step url path: %w", err)
+			}
+		} else {
+			if err := ValidateRelativePath(st.Path); err != nil {
+				return fmt.Errorf("invalid step path: %w", err)
+			}
 		}
 	}
 	if st.Bytes < 0 {
 		return fmt.Errorf("step bytes must be >= 0 (got %d)", st.Bytes)
+	}
+	if st.Offset < 0 {
+		return fmt.Errorf("step offset must be >= 0 (got %d)", st.Offset)
 	}
 	if st.Count < 0 {
 		return fmt.Errorf("step count must be >= 0 (got %d)", st.Count)
@@ -426,6 +640,20 @@ func ValidateStep(st Step) error {
 	}
 	if st.TimeoutMS < 0 {
 		return fmt.Errorf("step timeout_ms must be >= 0 (got %d)", st.TimeoutMS)
+	}
+	if st.Op == "fault" && st.Kind == "overwrite" {
+		if _, err := DecodeOverwritePayload(st.Hex, st.Base64); err != nil {
+			return err
+		}
+	} else if st.Hex != "" || st.Base64 != "" {
+		return errors.New("step fields \"hex\" and \"base64\" are only valid on fault:overwrite steps")
+	}
+	if st.Op == "fault" && st.Kind == "bitflip" {
+		if _, err := ParseBitflipMask(st.Mask); err != nil {
+			return err
+		}
+	} else if st.Mask != "" {
+		return errors.New("step field \"mask\" is only valid on fault:bitflip steps")
 	}
 	return nil
 }

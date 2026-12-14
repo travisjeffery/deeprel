@@ -14,11 +14,13 @@ import (
 )
 
 const (
-	MaxScanFiles              = 512
-	MaxScanFileBytes          = 512 << 10 // 512 KiB per file
-	DefaultSummaryFileBytes   = 16 << 10  // 16 KiB per file summary
-	DefaultSummaryTotalBytes  = 256 << 10 // 256 KiB total summary payload budget
-	MaxSummaryTotalBytesLimit = 2 << 20   // 2 MiB hard upper bound on summary payload budget
+	DefaultMaxScanFiles       = 4096
+	MaxScanFiles              = DefaultMaxScanFiles // default file scan cap alias
+	MaxScanFilesLimit         = 100000              // hard upper bound on configurable --max-files
+	MaxScanFileBytes          = 512 << 10           // 512 KiB per file
+	DefaultSummaryFileBytes   = 16 << 10            // 16 KiB per file summary
+	DefaultSummaryTotalBytes  = 256 << 10           // 256 KiB total summary payload budget
+	MaxSummaryTotalBytesLimit = 2 << 20             // 2 MiB hard upper bound on summary payload budget
 )
 
 // FileSummary provides bounded, UTF-8-valid repository context to pluggable Stage 1 LLM scanners.
@@ -50,6 +52,8 @@ type Options struct {
 	TargetDir            string
 	Includes             []string // optional path prefixes or globs (repeatable or comma-separated)
 	Provider             Scanner  // optional; nil runs static analysis only
+	MaxFiles             int      // optional file cap (default DefaultMaxScanFiles, max MaxScanFilesLimit)
+	IncludeGenerated     bool     // optional; when false (default), skips generated Go files
 	MaxSummaryFileBytes  int      // optional per-file budget for FileSummary (default 16 KiB)
 	MaxSummaryTotalBytes int      // optional total budget across all FileSummary payloads (default 256 KiB)
 }
@@ -70,6 +74,17 @@ func Run(ctx context.Context, opts Options) (*schema.ScanReport, error) {
 		return nil, fmt.Errorf("invalid --include filter: %w", err)
 	}
 
+	maxFiles := opts.MaxFiles
+	if maxFiles < 0 {
+		return nil, fmt.Errorf("max files must be >= 0 (got %d)", maxFiles)
+	}
+	if maxFiles == 0 {
+		maxFiles = DefaultMaxScanFiles
+	}
+	if maxFiles > MaxScanFilesLimit {
+		return nil, fmt.Errorf("max files (%d) exceeds limit (%d)", maxFiles, MaxScanFilesLimit)
+	}
+
 	fileBudget := opts.MaxSummaryFileBytes
 	if fileBudget <= 0 {
 		fileBudget = DefaultSummaryFileBytes
@@ -85,7 +100,7 @@ func Run(ctx context.Context, opts Options) (*schema.ScanReport, error) {
 		fileBudget = totalBudget
 	}
 
-	staticFindings, summaries, stats, err := scanStatic(absTarget, includes, fileBudget, totalBudget)
+	staticFindings, summaries, stats, err := scanStatic(absTarget, includes, maxFiles, opts.IncludeGenerated, fileBudget, totalBudget)
 	if err != nil {
 		return nil, err
 	}
@@ -119,12 +134,21 @@ func Run(ctx context.Context, opts Options) (*schema.ScanReport, error) {
 	stats.RawFindings = len(allRaw)
 	stats.ClusteredCount = len(clustered)
 
+	var warnings []string
+	if stats.Truncated {
+		warnings = append(warnings, fmt.Sprintf(
+			"scan truncated at max_files=%d: %d of %d matching files skipped by cap (scanned %d); pass --max-files or --include to widen coverage",
+			stats.MaxFiles, stats.FilesSkippedCap, stats.FilesTotal, stats.FilesScanned,
+		))
+	}
+
 	return &schema.ScanReport{
 		Schema:     schema.SchemaVersion1,
 		Kind:       "reliability-scan",
 		Target:     opts.TargetDir,
 		Provider:   providerName,
 		Includes:   includes,
+		Warnings:   warnings,
 		Candidates: clustered,
 		Stats:      stats,
 	}, nil

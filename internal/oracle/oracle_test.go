@@ -54,6 +54,47 @@ func TestEvaluateStrictVerdictClassification(t *testing.T) {
 		}
 	})
 
+	t.Run("required_fault_not_triggered_never_confirmed_despite_violations", func(t *testing.T) {
+		// Even when both built-in invariants and custom assertions fail (e.g. a downstream check
+		// failing vacuously on empty state after delta-shrinking dropped the fault step),
+		// RequireFaultTriggered=true MUST return inconclusive (exit 3), NEVER confirmed (exit 1).
+		cc := &schema.Cassette{
+			Schema:  1,
+			ID:      "cas-req-fault-precedence",
+			Fixture: "storage",
+			Oracle: &schema.OracleSpec{
+				Invariant:             InvariantTargetContract,
+				RequireFaultTriggered: true,
+				Assertions: []schema.Assertion{
+					{Name: "seeded_records_present", Metric: "records", Op: "gte", Value: 1},
+				},
+			},
+			Steps: []schema.Step{{Op: "verify"}},
+		}
+		obs := &schema.Observation{
+			Schema:    1,
+			Kind:      "deeprel-observation",
+			Invariant: InvariantTargetContract,
+			Exercised: true,
+			Metrics: map[string]float64{
+				"corrupted_state_files": 1,
+				"records":               0,
+			},
+			Facts: map[string]any{
+				"state_corrupted": true,
+				"recovery_failed": true,
+			},
+		}
+		v := Evaluate(cc, obs, nil, nil, "", 7)
+		if v.Status != schema.StatusInconclusive || v.ExitCode != schema.ExitInconclusive {
+			t.Fatalf("expected inconclusive/3 when required fault never triggered despite violations, got %s/%d: %s", v.Status, v.ExitCode, v.Summary)
+		}
+		vUntrig := Evaluate(cc, obs, []schema.FaultEvent{{Kind: "truncate", Triggered: false}}, nil, "", 7)
+		if vUntrig.Status != schema.StatusInconclusive || vUntrig.ExitCode != schema.ExitInconclusive {
+			t.Fatalf("expected inconclusive/3 when fault event Triggered=false despite violations, got %s/%d: %s", vUntrig.Status, vUntrig.ExitCode, vUntrig.Summary)
+		}
+	})
+
 	t.Run("confirmed_violation", func(t *testing.T) {
 		obs := &schema.Observation{
 			Schema:    1,

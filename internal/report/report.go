@@ -143,6 +143,9 @@ func FormatScanText(r *schema.ScanReport) []byte {
 	if r.Stats.GoFilesParsed > 0 {
 		kinds = append(kinds, fmt.Sprintf("go=%d", r.Stats.GoFilesParsed))
 	}
+	if r.Stats.RustFilesScanned > 0 {
+		kinds = append(kinds, fmt.Sprintf("rust=%d", r.Stats.RustFilesScanned))
+	}
 	if r.Stats.JSFilesScanned > 0 {
 		kinds = append(kinds, fmt.Sprintf("js=%d", r.Stats.JSFilesScanned))
 	}
@@ -159,8 +162,20 @@ func FormatScanText(r *schema.ScanReport) []byte {
 	if len(kinds) > 0 {
 		kindSuffix = " (" + strings.Join(kinds, ",") + ")"
 	}
-	fmt.Fprintf(&b, "deeprel scan: target=%s provider=%s files=%d%s candidates=%d\n",
-		r.Target, r.Provider, r.Stats.FilesScanned, kindSuffix, len(r.Candidates))
+	extra := ""
+	if r.Stats.Truncated {
+		extra += fmt.Sprintf(" truncated=true files_total=%d files_skipped_cap=%d", r.Stats.FilesTotal, r.Stats.FilesSkippedCap)
+	}
+	fmt.Fprintf(&b, "deeprel scan: target=%s provider=%s files=%d%s%s candidates=%d\n",
+		r.Target, r.Provider, r.Stats.FilesScanned, kindSuffix, extra, len(r.Candidates))
+	if len(r.Warnings) > 0 {
+		for _, w := range r.Warnings {
+			fmt.Fprintf(&b, "WARNING: %s\n", w)
+		}
+	} else if r.Stats.Truncated {
+		fmt.Fprintf(&b, "WARNING: scan truncated at cap (%d of %d matching files skipped); raise --max-files or narrow with --include\n",
+			r.Stats.FilesSkippedCap, r.Stats.FilesTotal)
+	}
 	for _, c := range r.Candidates {
 		loc := ""
 		if len(c.Locations) > 0 {

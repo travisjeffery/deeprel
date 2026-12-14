@@ -1,10 +1,12 @@
 package scan
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"go/parser"
 	"go/token"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -20,6 +22,7 @@ type fileKind string
 
 const (
 	kindGo      fileKind = "go"
+	kindRust    fileKind = "rust"
 	kindJS      fileKind = "js"
 	kindTS      fileKind = "ts"
 	kindSystemd fileKind = "systemd"
@@ -39,12 +42,15 @@ type loadedDoc struct {
 	lines   int
 }
 
-func scanStatic(absRoot string, includes []string, summaryFileCap, summaryTotalCap int) ([]schema.Candidate, []FileSummary, schema.ScanStats, error) {
+func scanStatic(absRoot string, includes []string, maxFiles int, includeGenerated bool, summaryFileCap, summaryTotalCap int) ([]schema.Candidate, []FileSummary, schema.ScanStats, error) {
 	var (
 		findings []schema.Candidate
 		docs     []loadedDoc
 		stats    schema.ScanStats
 	)
+	if maxFiles <= 0 {
+		maxFiles = DefaultMaxScanFiles
+	}
 
 	info, err := os.Stat(absRoot)
 	if err != nil {
@@ -53,26 +59,36 @@ func scanStatic(absRoot string, includes []string, summaryFileCap, summaryTotalC
 
 	var matched []scannedFile
 	if !info.IsDir() {
-		rel := filepath.ToSlash(filepath.Base(absRoot))
-		kind, ok := classifyFile(filepath.Base(absRoot))
+		base := filepath.Base(absRoot)
+		rel := filepath.ToSlash(base)
+		kind, ok := classifyFile(base)
 		if ok && matchesAnyInclude(rel, includes) {
-			matched = append(matched, scannedFile{
-				fullPath: absRoot,
-				relPath:  rel,
-				kind:     kind,
-			})
+			if kind == kindGo && !includeGenerated && isGeneratedGoFile(absRoot, base) {
+				stats.FilesSkippedGen++
+				stats.SkippedFiles++
+			} else {
+				matched = append(matched, scannedFile{
+					fullPath: absRoot,
+					relPath:  rel,
+					kind:     kind,
+				})
+			}
 		}
 	} else {
 		realRoot, err := filepath.EvalSymlinks(absRoot)
 		if err != nil {
 			realRoot = absRoot
 		}
+		_, cargoErr := os.Stat(filepath.Join(absRoot, "Cargo.toml"))
+		hasCargoRoot := cargoErr == nil
+		includeMentionsTests := includesMentionSegment(includes, "tests")
+
 		err = filepath.WalkDir(absRoot, func(p string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
 			}
 			if d.IsDir() {
-				if shouldSkipDir(d.Name(), p == absRoot) {
+				if shouldSkipDir(p, d.Name(), p == absRoot, absRoot, hasCargoRoot) {
 					return filepath.SkipDir
 				}
 				return nil
@@ -86,6 +102,9 @@ func scanStatic(absRoot string, includes []string, summaryFileCap, summaryTotalC
 				rel = filepath.Base(p)
 			}
 			rel = filepath.ToSlash(rel)
+			if kind == kindRust && !includeMentionsTests && isRustIntegrationTestPath(rel) {
+				return nil
+			}
 			if !matchesAnyInclude(rel, includes) {
 				return nil
 			}
@@ -100,6 +119,11 @@ func scanStatic(absRoot string, includes []string, summaryFileCap, summaryTotalC
 					stats.SkippedFiles++
 					return nil
 				}
+			}
+			if kind == kindGo && !includeGenerated && isGeneratedGoFile(p, d.Name()) {
+				stats.FilesSkippedGen++
+				stats.SkippedFiles++
+				return nil
 			}
 			matched = append(matched, scannedFile{
 				fullPath: p,
@@ -117,9 +141,14 @@ func scanStatic(absRoot string, includes []string, summaryFileCap, summaryTotalC
 		return matched[i].relPath < matched[j].relPath
 	})
 
-	if len(matched) > MaxScanFiles {
-		stats.SkippedFiles += len(matched) - MaxScanFiles
-		matched = matched[:MaxScanFiles]
+	stats.FilesTotal = len(matched)
+	stats.MaxFiles = maxFiles
+	if len(matched) > maxFiles {
+		skipped := len(matched) - maxFiles
+		stats.FilesSkippedCap = skipped
+		stats.SkippedFiles += skipped
+		stats.Truncated = true
+		matched = matched[:maxFiles]
 	}
 
 	fset := token.NewFileSet()
@@ -152,6 +181,9 @@ func scanStatic(absRoot string, includes []string, summaryFileCap, summaryTotalC
 			}
 			stats.GoFilesParsed++
 			findings = append(findings, analyzeGoFile(fset, parsed, sf.relPath, src)...)
+		case kindRust:
+			stats.RustFilesScanned++
+			findings = append(findings, analyzeRustFile(sf.relPath, src)...)
 		case kindJS:
 			stats.JSFilesScanned++
 			findings = append(findings, analyzeJSFile(sf.relPath, src)...)
@@ -171,15 +203,116 @@ func scanStatic(absRoot string, includes []string, summaryFileCap, summaryTotalC
 	return findings, summaries, stats, nil
 }
 
-func shouldSkipDir(name string, isRoot bool) bool {
+func shouldSkipDir(dirPath, name string, isRoot bool, absRoot string, hasCargoRoot bool) bool {
 	if isRoot {
 		return false
 	}
 	switch name {
 	case ".git", "vendor", "node_modules", "dist", "build":
 		return true
+	case "target":
+		return isRustTargetDir(dirPath, absRoot, hasCargoRoot)
 	}
 	return strings.HasPrefix(name, ".")
+}
+
+func isRustTargetDir(dirPath, absRoot string, hasCargoRoot bool) bool {
+	parent := filepath.Dir(dirPath)
+	if hasCargoRoot && parent == absRoot {
+		return true
+	}
+	if _, err := os.Stat(filepath.Join(parent, "Cargo.toml")); err == nil {
+		return true
+	}
+	for _, marker := range []string{"CACHEDIR.TAG", ".rustc_info.json", ".cargo-lock"} {
+		if _, err := os.Stat(filepath.Join(dirPath, marker)); err == nil {
+			return true
+		}
+	}
+	for _, profile := range []string{"debug", "release"} {
+		profDir := filepath.Join(dirPath, profile)
+		if fi, err := os.Stat(profDir); err == nil && fi.IsDir() {
+			for _, sub := range []string{".cargo-lock", ".fingerprint", "deps", "build", "incremental"} {
+				if _, err := os.Stat(filepath.Join(profDir, sub)); err == nil {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isGeneratedGoFile(fullPath, baseName string) bool {
+	if strings.HasSuffix(strings.ToLower(baseName), "_gen.go") {
+		return true
+	}
+	f, err := os.Open(fullPath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	buf, err := io.ReadAll(io.LimitReader(f, 8192))
+	if err != nil || len(buf) == 0 {
+		return false
+	}
+	return hasGeneratedGoHeader(buf)
+}
+
+func hasGeneratedGoHeader(raw []byte) bool {
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+	inBlock := false
+	for _, lineBytes := range bytes.Split(raw, []byte("\n")) {
+		line := strings.TrimSuffix(string(lineBytes), "\r")
+		trimmed := strings.TrimSpace(line)
+		if inBlock {
+			if end := strings.Index(trimmed, "*/"); end >= 0 {
+				inBlock = false
+				rest := strings.TrimSpace(trimmed[end+2:])
+				if rest != "" && !strings.HasPrefix(rest, "//") && !strings.HasPrefix(rest, "/*") {
+					return false
+				}
+			}
+			continue
+		}
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "// Code generated ") && strings.HasSuffix(strings.TrimRight(line, " \t"), " DO NOT EDIT.") {
+			return true
+		}
+		if strings.HasPrefix(trimmed, "//") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "/*") {
+			if !strings.Contains(trimmed[2:], "*/") {
+				inBlock = true
+			}
+			continue
+		}
+		// Reached package declaration or non-comment code before any generated marker.
+		return false
+	}
+	return false
+}
+
+func isRustIntegrationTestPath(rel string) bool {
+	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		if seg == "tests" || seg == "benches" {
+			return true
+		}
+	}
+	return false
+}
+
+func includesMentionSegment(includes []string, seg string) bool {
+	for _, pat := range includes {
+		for _, part := range strings.Split(filepath.ToSlash(pat), "/") {
+			if part == seg {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func classifyFile(name string) (fileKind, bool) {
@@ -190,6 +323,8 @@ func classifyFile(name string) (fileKind, bool) {
 	switch strings.ToLower(filepath.Ext(lower)) {
 	case ".go":
 		return kindGo, true
+	case ".rs":
+		return kindRust, true
 	case ".js", ".mjs":
 		return kindJS, true
 	case ".ts":
@@ -206,6 +341,7 @@ func classifyFile(name string) (fileKind, bool) {
 func isTestFile(lowerName string) bool {
 	for _, suf := range []string{
 		"_test.go",
+		"_test.rs",
 		"_test.js",
 		"_test.mjs",
 		"_test.ts",

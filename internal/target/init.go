@@ -22,14 +22,14 @@ import (
 )
 
 const (
-	maxDetectFiles     = 512
+	maxDetectFiles     = 4096
 	maxDetectFileBytes = 256 << 10
 )
 
 // InitOptions configures `deeprel init-target` repository inspection and scaffolding.
 type InitOptions struct {
 	RepoDir        string
-	Kind           string // auto | cli | http | go-test
+	Kind           string // auto | cli | http | go-test | rust-test
 	Name           string
 	OutDir         string
 	Cmd            []string
@@ -65,6 +65,7 @@ type repoDetection struct {
 	goMainHTTPPkg string
 	goMainCLIPkg  string
 	goTestPkg     string
+	cargo         cargoDetection
 	executableRel string
 }
 
@@ -92,9 +93,9 @@ func Init(_ context.Context, opts InitOptions) (*schema.InitTargetReport, error)
 		kind = "auto"
 	}
 	switch kind {
-	case "auto", schema.TargetAdapterCLI, schema.TargetAdapterHTTP, schema.TargetAdapterGoTest:
+	case "auto", schema.TargetAdapterCLI, schema.TargetAdapterHTTP, schema.TargetAdapterGoTest, schema.TargetAdapterRustTest:
 	default:
-		return nil, fmt.Errorf("unsupported --kind %q (expected auto, cli, http, or go-test)", opts.Kind)
+		return nil, fmt.Errorf("unsupported --kind %q (expected auto, cli, http, go-test, or rust-test)", opts.Kind)
 	}
 
 	outDir := strings.TrimSpace(opts.OutDir)
@@ -149,8 +150,13 @@ func Init(_ context.Context, opts InitOptions) (*schema.InitTargetReport, error)
 			kind = schema.TargetAdapterHTTP
 			detectedFrom = "flag:health-url"
 		case opts.TestPattern != "":
-			kind = schema.TargetAdapterGoTest
-			detectedFrom = "flag:test-pattern"
+			if det.cargo.hasCargo && !det.hasGoMod {
+				kind = schema.TargetAdapterRustTest
+				detectedFrom = "flag:test-pattern"
+			} else {
+				kind = schema.TargetAdapterGoTest
+				detectedFrom = "flag:test-pattern"
+			}
 		case len(opts.Cmd) > 0:
 			kind = schema.TargetAdapterCLI
 			detectedFrom = "flag:cmd"
@@ -163,6 +169,12 @@ func Init(_ context.Context, opts InitOptions) (*schema.InitTargetReport, error)
 		case det.goTestPkg != "":
 			kind = schema.TargetAdapterGoTest
 			detectedFrom = "go-test-pkg"
+		case det.cargo.primaryBin != "":
+			kind = schema.TargetAdapterCLI
+			detectedFrom = "cargo-bin"
+		case det.cargo.hasCargo && (det.cargo.hasTests || det.cargo.primaryTestPk != ""):
+			kind = schema.TargetAdapterRustTest
+			detectedFrom = "cargo-test"
 		case det.executableRel != "":
 			kind = schema.TargetAdapterCLI
 			detectedFrom = "repo-executable"
@@ -254,10 +266,35 @@ func Init(_ context.Context, opts InitOptions) (*schema.InitTargetReport, error)
 				Cmd: []string{"go", "build", "-buildvcs=false", "-o", "${BIN}", normalizeGoPkg(selectedPkg)},
 			}
 			manifest.Command = []string{"${BIN}"}
+		} else if det.cargo.hasCargo && det.cargo.primaryBin != "" {
+			binName := det.cargo.primaryBin
+			pkgName := det.cargo.primaryBinPkg
+			if reqPkg := strings.TrimSpace(opts.Pkg); reqPkg != "" {
+				for _, cr := range det.cargo.crates {
+					if cr.packageName == reqPkg || cr.relDir == reqPkg {
+						pkgName = cr.packageName
+						if len(cr.binNames) > 0 {
+							binName = cr.binNames[0]
+						}
+						break
+					}
+				}
+			}
+			buildCmd := []string{"cargo", "build", "--offline"}
+			if det.cargo.isWorkspace && pkgName != "" {
+				buildCmd = append(buildCmd, "-p", pkgName)
+			}
+			buildCmd = append(buildCmd, "--bin", binName)
+			manifest.Build = &schema.TargetBuildSpec{
+				Cmd:       buildCmd,
+				Binary:    "target/debug/" + binName,
+				TimeoutMS: 120000,
+			}
+			manifest.Command = []string{"${BIN}"}
 		} else if det.executableRel != "" {
 			manifest.Command = []string{"./" + det.executableRel}
 		} else {
-			return nil, fmt.Errorf("cli target requires --cmd, --build-cmd, or a buildable Go main package in %q", absRepo)
+			return nil, fmt.Errorf("cli target requires --cmd, --build-cmd, or a buildable Go/Cargo binary in %q", absRepo)
 		}
 
 	case schema.TargetAdapterHTTP:
@@ -270,10 +307,23 @@ func Init(_ context.Context, opts InitOptions) (*schema.InitTargetReport, error)
 				Cmd: []string{"go", "build", "-buildvcs=false", "-o", "${BIN}", normalizeGoPkg(selectedPkg)},
 			}
 			manifest.Command = []string{"${BIN}"}
+		} else if det.cargo.hasCargo && det.cargo.primaryBin != "" {
+			binName := det.cargo.primaryBin
+			buildCmd := []string{"cargo", "build", "--offline"}
+			if det.cargo.isWorkspace && det.cargo.primaryBinPkg != "" {
+				buildCmd = append(buildCmd, "-p", det.cargo.primaryBinPkg)
+			}
+			buildCmd = append(buildCmd, "--bin", binName)
+			manifest.Build = &schema.TargetBuildSpec{
+				Cmd:       buildCmd,
+				Binary:    "target/debug/" + binName,
+				TimeoutMS: 120000,
+			}
+			manifest.Command = []string{"${BIN}"}
 		} else if det.executableRel != "" {
 			manifest.Command = []string{"./" + det.executableRel}
 		} else {
-			return nil, fmt.Errorf("http target requires --cmd, --build-cmd, or a buildable Go main package in %q", absRepo)
+			return nil, fmt.Errorf("http target requires --cmd, --build-cmd, or a buildable Go/Cargo binary in %q", absRepo)
 		}
 
 		healthURL := strings.TrimSpace(opts.HealthURL)
@@ -333,6 +383,28 @@ func Init(_ context.Context, opts InitOptions) (*schema.InitTargetReport, error)
 			TestPattern:      pattern,
 			CompileTimeoutMS: 60000,
 		}
+
+	case schema.TargetAdapterRustTest:
+		if len(opts.Cmd) > 0 {
+			manifest.Command = append([]string(nil), opts.Cmd...)
+		}
+		pkg := strings.TrimSpace(opts.Pkg)
+		if pkg != "" {
+			// Allow passing crate directory path (e.g. crates/my-crate) or package name.
+			for _, cr := range det.cargo.crates {
+				if cr.relDir == normalizeCleanRelPkg(pkg) {
+					pkg = cr.packageName
+					break
+				}
+			}
+		} else if det.cargo.isWorkspace {
+			pkg = det.cargo.primaryTestPk
+		}
+		manifest.RustTest = &schema.TargetRustTestSpec{
+			Package:          pkg,
+			TestPattern:      strings.TrimSpace(opts.TestPattern),
+			CompileTimeoutMS: 120000,
+		}
 	}
 
 	if err := schema.ValidateTargetManifest(manifest); err != nil {
@@ -378,7 +450,7 @@ func Init(_ context.Context, opts InitOptions) (*schema.InitTargetReport, error)
 
 	primaryCassette := selectPrimaryCassette(writtenCassettes)
 
-	commands := buildExampleCommands(manifestPath, primaryCassette, outDir)
+	commands := buildExampleCommands(manifest, manifestPath, primaryCassette, outDir)
 	readmePath := filepath.Join(outDir, "README.md")
 	readmeBody := renderOnboardingReadme(manifest, manifestPath, writtenCassettes, commands)
 	if err := report.WriteFileChecked(readmePath, readmeBody); err != nil {
@@ -564,6 +636,51 @@ func buildStarterCassettes(m *schema.TargetManifest) map[string]*schema.Cassette
 				{Op: "test", Key: pattern},
 			})
 		}
+
+	case schema.TargetAdapterRustTest:
+		pattern := ""
+		if m.RustTest != nil {
+			pattern = strings.TrimSpace(m.RustTest.TestPattern)
+		}
+		out["duplicate-retry.json"] = makeCas("duplicate-retry", []schema.Step{
+			{Op: "test", Key: pattern},
+			{Op: "fault", Kind: "duplicate", Count: 1},
+		})
+		out["closed-pipe.json"] = makeCas("closed-pipe", []schema.Step{
+			{Op: "fault", Kind: "closed_pipe"},
+			{Op: "test", Key: pattern},
+			{Op: "test", Key: pattern},
+		})
+		if len(m.StateFiles) > 0 {
+			sf := m.StateFiles[0]
+			fmtKind := sf.Format
+			if fmtKind == "" {
+				fmtKind = inferStateFileFormat(sf.Path)
+			}
+			var faultStep schema.Step
+			if fmtKind == "jsonl" {
+				faultStep = schema.Step{Op: "fault", Kind: "partial_write", Path: sf.Path, Value: `{"id":"torn`}
+			} else {
+				faultStep = schema.Step{Op: "fault", Kind: "truncate", Path: sf.Path, Bytes: 8}
+			}
+			out["partial-write.json"] = makeCas("partial-write", []schema.Step{
+				{Op: "test", Key: pattern},
+				faultStep,
+				{Op: "test", Key: pattern},
+			})
+		}
+		if m.LockPath != "" {
+			out["stale-lock.json"] = makeCas("stale-lock", []schema.Step{
+				{Op: "fault", Kind: "stale_lock", Path: m.LockPath},
+				{Op: "test", Key: pattern},
+			})
+		}
+		if m.SocketPath != "" {
+			out["stale-socket.json"] = makeCas("stale-socket", []schema.Step{
+				{Op: "fault", Kind: "stale_socket", Path: m.SocketPath},
+				{Op: "test", Key: pattern},
+			})
+		}
 	}
 
 	return out
@@ -584,15 +701,35 @@ func selectPrimaryCassette(paths []string) string {
 	return paths[0]
 }
 
-func buildExampleCommands(manifestPath, primaryCassette, outDir string) map[string]string {
+func buildExampleCommands(m *schema.TargetManifest, manifestPath, primaryCassette, outDir string) map[string]string {
 	shrunkOut := filepath.Join(outDir, "shrunk.json")
 	schema1Out := filepath.Join(outDir, "shrunk.schema1.json")
-	testOut := filepath.Join(outDir, "deeprel_regression_test.go")
+	testFile := "deeprel_regression_test.go"
+	if isRustManifest(m) {
+		testFile = "deeprel_regression_test.rs"
+	}
+	testOut := filepath.Join(outDir, testFile)
 	return map[string]string{
 		"verify": fmt.Sprintf("deeprel verify --target %s --cassette %s --json", shellQuote(manifestPath), shellQuote(primaryCassette)),
 		"shrink": fmt.Sprintf("deeprel shrink --target %s --cassette %s --out %s --export-schema1 %s --json", shellQuote(manifestPath), shellQuote(primaryCassette), shellQuote(shrunkOut), shellQuote(schema1Out)),
 		"replay": fmt.Sprintf("deeprel replay --target %s --cassette %s --emit-test %s --json", shellQuote(manifestPath), shellQuote(primaryCassette), shellQuote(testOut)),
 	}
+}
+
+func isRustManifest(m *schema.TargetManifest) bool {
+	if m == nil {
+		return false
+	}
+	if m.Adapter == schema.TargetAdapterRustTest {
+		return true
+	}
+	if m.Build != nil && isCargoBuildCmd(m.Build.Cmd) {
+		return true
+	}
+	if m.Metadata != nil && strings.HasPrefix(m.Metadata["detected_from"], "cargo-") {
+		return true
+	}
+	return false
 }
 
 func renderOnboardingReadme(m *schema.TargetManifest, manifestPath string, cassettes []string, cmds map[string]string) []byte {
@@ -603,7 +740,11 @@ func renderOnboardingReadme(m *schema.TargetManifest, manifestPath string, casse
 	b.WriteString("## Quickstart\n\n```bash\n")
 	fmt.Fprintf(&b, "# 1. Verify starter cassette deterministically\n%s\n\n", cmds["verify"])
 	fmt.Fprintf(&b, "# 2. Shrink any confirmed failure and export fault-cassette Schema 1\n%s\n\n", cmds["shrink"])
-	fmt.Fprintf(&b, "# 3. Replay and emit a standalone Go regression test\n%s\n", cmds["replay"])
+	testLangLabel := "Go"
+	if isRustManifest(m) {
+		testLangLabel = "Rust"
+	}
+	fmt.Fprintf(&b, "# 3. Replay and emit a standalone %s regression test\n%s\n", testLangLabel, cmds["replay"])
 	b.WriteString("```\n\n## Starter Cassettes\n\n")
 	for _, c := range cassettes {
 		fmt.Fprintf(&b, "- `%s`\n", c)
@@ -613,7 +754,8 @@ func renderOnboardingReadme(m *schema.TargetManifest, manifestPath string, casse
 
 func detectRepo(repoDir string) repoDetection {
 	det := repoDetection{
-		pkgs: make(map[string]*goPkgInfo),
+		pkgs:  make(map[string]*goPkgInfo),
+		cargo: detectCargoRepo(repoDir),
 	}
 	if _, err := os.Stat(filepath.Join(repoDir, "go.mod")); err == nil {
 		det.hasGoMod = true
@@ -638,8 +780,7 @@ func detectRepo(repoDir string) repoDetection {
 			return nil
 		}
 		if d.IsDir() {
-			name := d.Name()
-			if path != repoDir && (name == ".git" || name == "vendor" || name == "node_modules" || name == "dist" || name == "build" || name == ".deeprel" || strings.HasPrefix(name, ".")) {
+			if shouldSkipInitDir(path, d.Name(), path == repoDir, repoDir, det.cargo.hasCargo) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -764,6 +905,19 @@ func detectRepo(repoDir string) repoDetection {
 		det.executableRel = executables[0]
 	}
 	return det
+}
+
+func shouldSkipInitDir(dirPath, name string, isRoot bool, repoDir string, hasCargoRoot bool) bool {
+	if isRoot {
+		return false
+	}
+	switch name {
+	case ".git", "vendor", "node_modules", "dist", "build", ".deeprel":
+		return true
+	case "target":
+		return isRustTargetDir(dirPath, repoDir, hasCargoRoot)
+	}
+	return strings.HasPrefix(name, ".")
 }
 
 // ParseStateFileSpecs parses repeatable/comma-separated --state-files specifications of the form:

@@ -28,6 +28,8 @@ const (
 	KindTimeout      = "timeout"
 	KindStaleSocket  = "stale_socket"
 	KindStaleLock    = "stale_lock"
+	KindOverwrite    = "overwrite"
+	KindBitflip      = "bitflip"
 )
 
 // ValidKind reports whether kind is a supported Stage 2 fault primitive.
@@ -44,7 +46,9 @@ func ValidKind(kind string) bool {
 		KindWritableDir,
 		KindTimeout,
 		KindStaleSocket,
-		KindStaleLock:
+		KindStaleLock,
+		KindOverwrite,
+		KindBitflip:
 		return true
 	default:
 		return false
@@ -335,6 +339,122 @@ func InjectTornAppend(stateDir, relPath, fragment string) error {
 		return fmt.Errorf("sync torn fragment to %q: %w", relPath, err)
 	}
 	return f.Close()
+}
+
+// DecodeOverwritePayload strictly decodes a hex or base64 overwrite payload.
+func DecodeOverwritePayload(hexStr, base64Str string) ([]byte, error) {
+	return schema.DecodeOverwritePayload(hexStr, base64Str)
+}
+
+// ParseBitflipMask parses a non-zero single-byte XOR mask (1..255 or 0x01..0xff).
+func ParseBitflipMask(raw string) (byte, error) {
+	return schema.ParseBitflipMask(raw)
+}
+
+// InjectOverwrite overwrites bytes starting at offset inside an existing regular file strictly
+// within stateDir. Rejects path traversal, symlink escapes, missing files, directories, and
+// out-of-bounds write ranges without extending the file.
+func InjectOverwrite(stateDir, relPath string, offset int64, data []byte) error {
+	if relPath == "" {
+		return errors.New("overwrite fault requires a non-empty relative path")
+	}
+	if offset < 0 {
+		return fmt.Errorf("overwrite offset must be >= 0 (got %d)", offset)
+	}
+	if len(data) == 0 {
+		return errors.New("overwrite fault requires non-empty byte payload")
+	}
+	full, err := ResolveInsideDir(stateDir, relPath)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(full)
+	if err != nil {
+		return fmt.Errorf("overwrite target %q: %w", relPath, err)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("overwrite target %q is a directory", relPath)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("overwrite target %q is not a regular file", relPath)
+	}
+	fileSize := info.Size()
+	if offset >= fileSize || int64(len(data)) > fileSize-offset {
+		return fmt.Errorf("overwrite range [%d, %d+%d) out of bounds for %q (size %d)", offset, offset, len(data), relPath, fileSize)
+	}
+	f, err := os.OpenFile(full, os.O_RDWR, 0)
+	if err != nil {
+		return fmt.Errorf("open %q for overwrite: %w", relPath, err)
+	}
+	n, err := f.WriteAt(data, offset)
+	if err != nil {
+		_ = f.Close()
+		return fmt.Errorf("overwrite %q at offset %d: %w", relPath, offset, err)
+	}
+	if n != len(data) {
+		_ = f.Close()
+		return fmt.Errorf("short overwrite on %q at offset %d (%d != %d)", relPath, offset, n, len(data))
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("sync overwrite on %q: %w", relPath, err)
+	}
+	return f.Close()
+}
+
+// InjectBitflip XORs the byte at offset in an existing regular file inside stateDir with mask.
+// Rejects path traversal, symlink escapes, missing files, directories, zero masks, and out-of-bounds offsets.
+func InjectBitflip(stateDir, relPath string, offset int64, mask byte) (before, after byte, err error) {
+	if relPath == "" {
+		return 0, 0, errors.New("bitflip fault requires a non-empty relative path")
+	}
+	if offset < 0 {
+		return 0, 0, fmt.Errorf("bitflip offset must be >= 0 (got %d)", offset)
+	}
+	if mask == 0 {
+		return 0, 0, errors.New("bitflip mask must be non-zero")
+	}
+	full, err := ResolveInsideDir(stateDir, relPath)
+	if err != nil {
+		return 0, 0, err
+	}
+	info, err := os.Stat(full)
+	if err != nil {
+		return 0, 0, fmt.Errorf("bitflip target %q: %w", relPath, err)
+	}
+	if info.IsDir() {
+		return 0, 0, fmt.Errorf("bitflip target %q is a directory", relPath)
+	}
+	if !info.Mode().IsRegular() {
+		return 0, 0, fmt.Errorf("bitflip target %q is not a regular file", relPath)
+	}
+	if offset >= info.Size() {
+		return 0, 0, fmt.Errorf("bitflip offset %d out of bounds for %q (size %d)", offset, relPath, info.Size())
+	}
+	f, err := os.OpenFile(full, os.O_RDWR, 0)
+	if err != nil {
+		return 0, 0, fmt.Errorf("open %q for bitflip: %w", relPath, err)
+	}
+	var buf [1]byte
+	if _, err := f.ReadAt(buf[:], offset); err != nil {
+		_ = f.Close()
+		return 0, 0, fmt.Errorf("read byte at offset %d of %q: %w", offset, relPath, err)
+	}
+	before = buf[0]
+	after = before ^ mask
+	buf[0] = after
+	if _, err := f.WriteAt(buf[:], offset); err != nil {
+		_ = f.Close()
+		return 0, 0, fmt.Errorf("write flipped byte at offset %d of %q: %w", offset, relPath, err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return 0, 0, fmt.Errorf("sync bitflip on %q: %w", relPath, err)
+	}
+	if err := f.Close(); err != nil {
+		return 0, 0, err
+	}
+	return before, after, nil
 }
 
 func deadPIDString() string {

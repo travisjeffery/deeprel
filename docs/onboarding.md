@@ -1,6 +1,6 @@
 # Stage 2 Target Onboarding Guide
 
-`deeprel` supports low-friction Stage 2 fault verification for arbitrary CLI binaries, HTTP services, and Go test packages without writing custom harness glue.
+`deeprel` supports low-friction Stage 2 fault verification for arbitrary CLI binaries, HTTP services, Go test packages, and Cargo/Rust crates without writing custom harness glue.
 
 Use `deeprel init-target` to inspect a repository offline and scaffold a declarative Target Manifest (`deeprel-target.json`) plus starter Cassette v1 schedules ready for `deeprel verify`, `deeprel shrink`, and `deeprel replay`.
 
@@ -11,7 +11,7 @@ Use `deeprel init-target` to inspect a repository offline and scaffold a declara
 Point `deeprel init-target` at a target repository:
 
 ```bash
-# Auto-detect adapter kind (Go HTTP server, Go CLI, Go test package, or executable script)
+# Auto-detect adapter kind (Go HTTP/CLI/test, Cargo binary or rust-test crate, or executable script)
 deeprel init-target \
   --repo /path/to/your-repo \
   --out /path/to/your-repo/.deeprel \
@@ -35,15 +35,19 @@ deeprel verify --target .deeprel/deeprel-target.json --cassette .deeprel/cassett
 deeprel shrink --target .deeprel/deeprel-target.json --cassette .deeprel/cassettes/partial-write.json \
   --out .deeprel/shrunk.json --export-schema1 .deeprel/shrunk.schema1.json --json
 
-# Replay the minimal Schema 1 artifact or emit a standalone Go regression test
+# Replay the minimal Schema 1 artifact or emit a standalone Go or Rust regression test
 deeprel replay --target .deeprel/deeprel-target.json --cassette .deeprel/shrunk.schema1.json --json
 deeprel replay --target .deeprel/deeprel-target.json --cassette .deeprel/shrunk.json \
   --emit-test ./deeprel_regression_test.go --json
+deeprel replay --target .deeprel/deeprel-target.json --cassette .deeprel/shrunk.json \
+  --emit-test ./tests/deeprel_regression.rs --test-lang rust --json
+deeprel replay --target .deeprel/deeprel-target.json --cassette .deeprel/shrunk.json \
+  --emit-test ./tests/deeprel_async_regression.rs --test-lang rust-tokio --json
 ```
 
 ---
 
-## 2. Adapter Modes (`cli` | `http` | `go-test`)
+## 2. Adapter Modes (`cli` | `http` | `go-test` | `rust-test`)
 
 ### CLI Adapter (`--kind cli`)
 
@@ -89,7 +93,7 @@ deeprel init-target \
   --state-files events.jsonl:jsonl:id
 ```
 
-HTTP URLs are strictly restricted to loopback (`http://127.0.0.1`, `http://localhost`, `http://[::1]`) or sandbox Unix sockets (`http+unix://`); non-loopback hosts and HTTP redirects are rejected fail-closed (exit `2`).
+HTTP URLs are strictly restricted to loopback (`http://127.0.0.1`, `http://localhost`, `http://[::1]`) or sandbox Unix sockets (`http+unix://`); non-loopback hosts and HTTP redirects are rejected fail-closed (exit `2`). HTTP/request cassette steps (`http`, `request`, `get`, `post`, `put`, `patch`, `delete`, `health`) accept leading-`/` URL paths directly in `step.path` (or `step.url_path` on any non-fault op), while filesystem/fault `path` fields remain strictly relative inside `DEEPREL_STATE_DIR`.
 
 ### Go Test Binary Adapter (`--kind go-test`)
 
@@ -107,9 +111,31 @@ deeprel init-target \
 Exit classification is strict and fail-closed:
 
 - Clean `--- PASS:` with valid state -> `refuted` (exit `0`)
-- Clean `--- FAIL:` assertion or corrupted state -> `confirmed` (exit `1`)
-- `panic:`, `fatal error:`, `SIGSEGV`, bad flags, or compile errors -> `error` (exit `2`)
+- Clean `--- FAIL:` assertion, corrupted state, or post-fault recovery panic -> `confirmed` (exit `1`)
+- Pre-fault `panic:`, `fatal error:`, `SIGSEGV`, bad flags, or compile errors -> `error` (exit `2`)
 - `testing: warning: no tests to run` or all tests skipped -> `inconclusive` (exit `3`)
+
+### Rust / Cargo Binary & Test Adapter (`--kind cli` / `--kind rust-test`)
+
+`deeprel init-target --kind auto` recognizes single-crate `Cargo.toml` packages and Cargo workspaces (`[workspace]`), skipping Cargo `target/` build directories automatically:
+
+- Cargo binary crates (`src/main.rs`, `[[bin]]`, `src/bin/*`) scaffold `adapter: "cli"` with an offline `cargo build --offline --bin <name>` step, `build.binary: "target/debug/<name>"` (automatically resolving `${BIN}` and honoring `CARGO_TARGET_DIR`), and `CARGO_HOME`/`RUSTUP_HOME`/`CARGO_TARGET_DIR`/`RUSTFLAGS` + manifest `pass_env` preserved during `Prepare`.
+- Cargo library/test crates (or explicit `--kind rust-test`) scaffold `adapter: "rust-test"`, compiling once offline via `cargo test --offline --no-run --message-format=json` and executing the compiled libtest binary inside isolated sandboxes with `--test-threads=1`.
+
+```bash
+# Auto-detect a Cargo workspace or binary crate
+deeprel init-target --repo ./my-rust-crate --kind auto --state-files wal.bin:non_empty --json
+
+# Explicitly target Cargo tests in a workspace crate
+deeprel init-target --repo ./my-rust-workspace --kind rust-test --pkg storage-core --test-pattern recovery --json
+```
+
+Exit classification for `rust-test`:
+
+- Clean `test ... ok` with valid state -> `refuted` (exit `0`)
+- Deterministic `test ... FAILED`, corrupted state, or post-fault panic/abort -> `confirmed` (exit `1`)
+- Pre-fault panic/crash outside libtest, CLI/option usage errors (`error: unexpected argument`, `unknown op:`, exit 2 + `Usage:`), or compile errors -> `error` (exit `2`)
+- `running 0 tests` -> `inconclusive` (exit `3`)
 
 ---
 
@@ -156,12 +182,12 @@ Example manifest:
 
 Substituted per argv token / env value without shell evaluation:
 
-- `${BIN}` — compiled binary path produced by `build.cmd` or `go test -c`
+- `${BIN}` — compiled binary path produced by `build.cmd` (or `build.binary` / inferred Cargo output binary) or `go test -c` / `cargo test --no-run`
 - `${STATE_DIR}`, `${RUN_DIR}`, `${HOME}`, `${TMPDIR}`, `${WORKDIR}` — isolated sandbox and target paths
 - `${PORT}`, `${ADDR}`, `${BASE_URL}`, `${HEALTH_URL}` — allocated loopback HTTP endpoints
 - `${SOCKET_PATH}`, `${LOCK_PATH}` — validated full paths inside `${STATE_DIR}`
 - `${MODE}` — active mode override (`--mode`)
-- `${OP}`, `${KEY}`, `${VALUE}`, `${KEY_JSON}`, `${VALUE_JSON}`, `${PATH}`, `${GENERATION}` — current step fields
+- `${OP}`, `${KEY}`, `${VALUE}`, `${KEY_JSON}`, `${VALUE_JSON}`, `${PATH}`, `${URL_PATH}`, `${GENERATION}` — current step fields
 
 ---
 
@@ -175,6 +201,8 @@ Generic targets support all Stage 2 fault primitives:
 | `closed_pipe` | Connects subprocess stdout to a real closed OS pipe (`EPIPE` / `SIGPIPE`) or arms `DEEPREL_BROKEN_PIPE_FD` via failpoint `at`. |
 | `partial_write` | Appends torn raw bytes (`value`) or truncates (`bytes`) a validated state file in `DEEPREL_STATE_DIR`, or fires mid-write failpoint (`at`). |
 | `truncate` | Truncates a validated sandbox-relative state file to `bytes`. |
+| `overwrite` | Overwrites bytes in place at `offset` using `hex` or `base64` payload on a validated sandbox-relative regular file (rejects traversal, symlinks escaping state dir, invalid encoding, and out-of-bounds ranges). |
+| `bitflip` | XORs the byte at `offset` with non-zero `mask` (`1..255` or `0x01..0xff`) on a validated sandbox-relative regular file. |
 | `duplicate` | Replays the previous workload step `count` extra times (preserving idempotency keys/headers). |
 | `reorder` | Swaps the next two adjacent workload steps. |
 | `stale_socket` | Creates a real dead Unix domain socket inode (`S_IFSOCK`, `ECONNREFUSED`) at `path` (or `socket_path`). |
@@ -186,10 +214,10 @@ When evaluating `invariant: "target_contract"`, the deterministic binary oracle 
 
 - State-file integrity (`json` / `jsonl` / `non_empty` / `required`) -> `state_corrupted == false`, `corrupted_state_files == 0`, `missing_required_state_files == 0`
 - Duplicate delivery / idempotency (`unique_key_field`, `balance_field`) -> `duplicate_applies == 0`, `actual_total == expected_unique_total`
-- Post-fault startup/execution recovery -> `recovery_failed == false`, `post_fault_failures == 0`
+- Post-fault startup/execution recovery -> `recovery_failed == false`, `post_fault_failures == 0` (including target panics/aborts occurring *after* fault injection, while keeping pre-fault crashes and driver/CLI usage errors fail-closed at exit `2`)
 - HTTP health & status contracts -> `http_5xx_count == 0`, `http_status_mismatches == 0`
-- Go test assertions -> `tests_failed == 0`
+- Go / Rust test assertions -> `tests_failed == 0`
 - Strict teardown -> `leaked_processes == 0`
 - Any additional explicit `oracle.assertions` (e.g., `epipe_silent_zero_exits == 0`)
 
-On-disk faults (`truncate`, `partial_write`, `stale_socket`, `stale_lock`) require at least one subsequent target execution step before marking a run exercised; otherwise the oracle reports `inconclusive` (exit `3`), ensuring delta shrinking never drops the recovery step or produces false positives against fixed targets.
+On-disk faults (`truncate`, `partial_write`, `overwrite`, `bitflip`, `stale_socket`, `stale_lock`) require at least one subsequent target execution step before marking a run exercised, and `require_fault_triggered: true` is enforced strictly before `confirmed`; otherwise the oracle reports `inconclusive` (exit `3`). When authoring custom drivers or `observe_cmd` probes for `deeprel shrink`, ensure post-fault verification steps check their own setup preconditions (or keep `require_fault_triggered: true`) so delta shrinking always converges to a genuine fault-preserving 1-minimal reproducer.

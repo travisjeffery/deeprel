@@ -11,15 +11,17 @@ import (
 
 // Supported generic Stage 2 target adapter kinds.
 const (
-	TargetAdapterCLI    = "cli"
-	TargetAdapterHTTP   = "http"
-	TargetAdapterGoTest = "go-test"
+	TargetAdapterCLI      = "cli"
+	TargetAdapterHTTP     = "http"
+	TargetAdapterGoTest   = "go-test"
+	TargetAdapterRustTest = "rust-test"
 )
 
 // TargetBuildSpec describes an optional offline build command run once before sandbox execution.
 type TargetBuildSpec struct {
 	Cmd       []string `json:"cmd"`
 	Dir       string   `json:"dir,omitempty"`
+	Binary    string   `json:"binary,omitempty"`
 	TimeoutMS int      `json:"timeout_ms,omitempty"`
 }
 
@@ -44,6 +46,14 @@ type TargetHTTPSpec struct {
 // TargetGoTestSpec configures compiling and executing a Go test binary inside the sandbox.
 type TargetGoTestSpec struct {
 	Package          string `json:"package,omitempty"`
+	TestPattern      string `json:"test_pattern,omitempty"`
+	CompileTimeoutMS int    `json:"compile_timeout_ms,omitempty"`
+}
+
+// TargetRustTestSpec configures compiling and executing a Cargo/Rust test binary inside the sandbox.
+type TargetRustTestSpec struct {
+	Package          string `json:"package,omitempty"`
+	TestTarget       string `json:"test_target,omitempty"`
 	TestPattern      string `json:"test_pattern,omitempty"`
 	CompileTimeoutMS int    `json:"compile_timeout_ms,omitempty"`
 }
@@ -99,7 +109,7 @@ type TargetManifest struct {
 	Schema        int                           `json:"schema"`
 	Kind          string                        `json:"kind"` // "deeprel-target"
 	Name          string                        `json:"name"`
-	Adapter       string                        `json:"adapter"` // cli | http | go-test
+	Adapter       string                        `json:"adapter"` // cli | http | go-test | rust-test
 	WorkDir       string                        `json:"workdir,omitempty"`
 	Build         *TargetBuildSpec              `json:"build,omitempty"`
 	Command       []string                      `json:"command,omitempty"`
@@ -109,6 +119,7 @@ type TargetManifest struct {
 	Modes         map[string]TargetModeOverride `json:"modes,omitempty"`
 	HTTP          *TargetHTTPSpec               `json:"http,omitempty"`
 	GoTest        *TargetGoTestSpec             `json:"go_test,omitempty"`
+	RustTest      *TargetRustTestSpec           `json:"rust_test,omitempty"`
 	StateFiles    []TargetStateFile             `json:"state_files,omitempty"`
 	SocketPath    string                        `json:"socket_path,omitempty"`
 	LockPath      string                        `json:"lock_path,omitempty"`
@@ -148,6 +159,7 @@ var (
 		"modes":          {},
 		"http":           {},
 		"go_test":        {},
+		"rust_test":      {},
 		"state_files":    {},
 		"socket_path":    {},
 		"lock_path":      {},
@@ -159,6 +171,7 @@ var (
 	allowedTargetBuildKeys = map[string]struct{}{
 		"cmd":        {},
 		"dir":        {},
+		"binary":     {},
 		"timeout_ms": {},
 	}
 	allowedTargetModeKeys = map[string]struct{}{
@@ -177,6 +190,12 @@ var (
 	}
 	allowedTargetGoTestKeys = map[string]struct{}{
 		"package":            {},
+		"test_pattern":       {},
+		"compile_timeout_ms": {},
+	}
+	allowedTargetRustTestKeys = map[string]struct{}{
+		"package":            {},
+		"test_target":        {},
 		"test_pattern":       {},
 		"compile_timeout_ms": {},
 	}
@@ -287,6 +306,9 @@ func ParseTargetManifest(raw []byte) (*TargetManifest, error) {
 		if b.Dir, _, err = optionalString(bObj, "dir"); err != nil {
 			return nil, err
 		}
+		if b.Binary, _, err = optionalString(bObj, "binary"); err != nil {
+			return nil, err
+		}
 		if b.TimeoutMS, _, err = optionalInt(bObj, "timeout_ms"); err != nil {
 			return nil, err
 		}
@@ -373,6 +395,30 @@ func ParseTargetManifest(raw []byte) (*TargetManifest, error) {
 			return nil, err
 		}
 		m.GoTest = gt
+	}
+
+	if rawRT, exists := obj["rust_test"]; exists && rawRT != nil {
+		rObj, ok := rawRT.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("field \"rust_test\" must be an object, got %T", rawRT)
+		}
+		if err := checkAllowedKeys(rObj, allowedTargetRustTestKeys, "target.rust_test"); err != nil {
+			return nil, err
+		}
+		rt := &TargetRustTestSpec{}
+		if rt.Package, _, err = optionalString(rObj, "package"); err != nil {
+			return nil, err
+		}
+		if rt.TestTarget, _, err = optionalString(rObj, "test_target"); err != nil {
+			return nil, err
+		}
+		if rt.TestPattern, _, err = optionalString(rObj, "test_pattern"); err != nil {
+			return nil, err
+		}
+		if rt.CompileTimeoutMS, _, err = optionalInt(rObj, "compile_timeout_ms"); err != nil {
+			return nil, err
+		}
+		m.RustTest = rt
 	}
 
 	if rawSF, exists := obj["state_files"]; exists && rawSF != nil {
@@ -478,9 +524,9 @@ func ValidateTargetManifest(m *TargetManifest) error {
 		return errors.New("target manifest requires non-empty name without control characters")
 	}
 	switch m.Adapter {
-	case TargetAdapterCLI, TargetAdapterHTTP, TargetAdapterGoTest:
+	case TargetAdapterCLI, TargetAdapterHTTP, TargetAdapterGoTest, TargetAdapterRustTest:
 	default:
-		return fmt.Errorf("unsupported target adapter %q (expected cli, http, or go-test)", m.Adapter)
+		return fmt.Errorf("unsupported target adapter %q (expected cli, http, go-test, or rust-test)", m.Adapter)
 	}
 	if m.WorkDir != "" {
 		if err := ValidateTargetPath(m.WorkDir); err != nil {
@@ -499,6 +545,11 @@ func ValidateTargetManifest(m *TargetManifest) error {
 		if m.Build.Dir != "" {
 			if err := validateRelativeOrDot(m.Build.Dir); err != nil {
 				return fmt.Errorf("invalid build.dir: %w", err)
+			}
+		}
+		if m.Build.Binary != "" {
+			if err := ValidateRelativePath(m.Build.Binary); err != nil {
+				return fmt.Errorf("invalid build.binary: %w", err)
 			}
 		}
 		if m.Build.TimeoutMS < 0 {
@@ -594,12 +645,18 @@ func ValidateTargetManifest(m *TargetManifest) error {
 		if m.GoTest != nil {
 			return errors.New("go_test block is only valid for adapter \"go-test\"")
 		}
+		if m.RustTest != nil {
+			return errors.New("rust_test block is only valid for adapter \"rust-test\"")
+		}
 		if len(m.Command) == 0 && m.Build == nil {
 			return errors.New("cli adapter requires command or build.cmd")
 		}
 	case TargetAdapterHTTP:
 		if m.GoTest != nil {
 			return errors.New("go_test block is only valid for adapter \"go-test\"")
+		}
+		if m.RustTest != nil {
+			return errors.New("rust_test block is only valid for adapter \"rust-test\"")
 		}
 		if len(m.Command) == 0 && m.Build == nil {
 			return errors.New("http adapter requires command or build.cmd")
@@ -636,6 +693,9 @@ func ValidateTargetManifest(m *TargetManifest) error {
 		if m.HTTP != nil {
 			return errors.New("http block is only valid for adapter \"http\"")
 		}
+		if m.RustTest != nil {
+			return errors.New("rust_test block is only valid for adapter \"rust-test\"")
+		}
 		if m.GoTest != nil {
 			if m.GoTest.Package != "" {
 				if err := validateRelativeOrDot(m.GoTest.Package); err != nil {
@@ -649,12 +709,39 @@ func ValidateTargetManifest(m *TargetManifest) error {
 				return fmt.Errorf("go_test.compile_timeout_ms must be >= 0 (got %d)", m.GoTest.CompileTimeoutMS)
 			}
 		}
+	case TargetAdapterRustTest:
+		if m.HTTP != nil {
+			return errors.New("http block is only valid for adapter \"http\"")
+		}
+		if m.GoTest != nil {
+			return errors.New("go_test block is only valid for adapter \"go-test\"")
+		}
+		if m.RustTest != nil {
+			if m.RustTest.Package != "" {
+				if hasControlChars(m.RustTest.Package) || strings.HasPrefix(m.RustTest.Package, "-") || strings.ContainsAny(m.RustTest.Package, " \t/\\") {
+					return fmt.Errorf("invalid rust_test.package %q", m.RustTest.Package)
+				}
+			}
+			if m.RustTest.TestTarget != "" {
+				if hasControlChars(m.RustTest.TestTarget) || strings.HasPrefix(m.RustTest.TestTarget, "-") || strings.ContainsAny(m.RustTest.TestTarget, " \t/\\") {
+					return fmt.Errorf("invalid rust_test.test_target %q", m.RustTest.TestTarget)
+				}
+			}
+			if m.RustTest.TestPattern != "" {
+				if hasControlChars(m.RustTest.TestPattern) || strings.HasPrefix(m.RustTest.TestPattern, "-") {
+					return fmt.Errorf("invalid rust_test.test_pattern %q", m.RustTest.TestPattern)
+				}
+			}
+			if m.RustTest.CompileTimeoutMS < 0 {
+				return fmt.Errorf("rust_test.compile_timeout_ms must be >= 0 (got %d)", m.RustTest.CompileTimeoutMS)
+			}
+		}
 	}
 
-	if m.Build == nil && m.Adapter != TargetAdapterGoTest {
+	if m.Build == nil && m.Adapter != TargetAdapterGoTest && m.Adapter != TargetAdapterRustTest {
 		for _, tok := range m.Command {
 			if strings.Contains(tok, "${BIN}") {
-				return errors.New("command references ${BIN} without build.cmd or go-test adapter")
+				return errors.New("command references ${BIN} without build.cmd or go-test/rust-test adapter")
 			}
 		}
 	}

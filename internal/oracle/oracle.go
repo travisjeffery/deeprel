@@ -22,8 +22,8 @@ const (
 // Strict fail-closed rules:
 //   - Any harness error, pre-oracle crash, panic, traceback, or missing/malformed observation
 //     ALWAYS yields StatusError (exit 2), NEVER StatusConfirmed (exit 1).
-//   - An unexercised observation (exercised == false), missing required evidence, or an
-//     untriggered required fault (with no violation) yields StatusInconclusive (exit 3).
+//   - An unexercised observation (exercised == false), an untriggered required fault,
+//     or missing required evidence yields StatusInconclusive (exit 3).
 //   - StatusConfirmed (exit 1) is returned ONLY when a well-formed, exercised observation
 //     explicitly proves at least one invariant violation.
 //   - StatusRefuted (exit 0) is returned ONLY when a well-formed, exercised observation
@@ -119,21 +119,6 @@ func Evaluate(c *schema.Cassette, obs *schema.Observation, faults []schema.Fault
 		}
 	}
 
-	if len(violations) > 0 {
-		v.Status = schema.StatusConfirmed
-		v.ExitCode = schema.ExitConfirmed
-		v.Violations = violations
-		v.Summary = fmt.Sprintf("confirmed %d invariant violation(s) for %s: %s", len(violations), invariant, violations[0].Message)
-		return v
-	}
-
-	if missingEvidence {
-		v.Status = schema.StatusInconclusive
-		v.ExitCode = schema.ExitInconclusive
-		v.Summary = fmt.Sprintf("inconclusive: observation missing required fields for invariant %s", invariant)
-		return v
-	}
-
 	if c != nil && c.Oracle != nil && c.Oracle.RequireFaultTriggered {
 		triggered := false
 		for _, f := range faults {
@@ -148,6 +133,21 @@ func Evaluate(c *schema.Cassette, obs *schema.Observation, faults []schema.Fault
 			v.Summary = "inconclusive: required fault never triggered during run"
 			return v
 		}
+	}
+
+	if len(violations) > 0 {
+		v.Status = schema.StatusConfirmed
+		v.ExitCode = schema.ExitConfirmed
+		v.Violations = violations
+		v.Summary = fmt.Sprintf("confirmed %d invariant violation(s) for %s: %s", len(violations), invariant, violations[0].Message)
+		return v
+	}
+
+	if missingEvidence {
+		v.Status = schema.StatusInconclusive
+		v.ExitCode = schema.ExitInconclusive
+		v.Summary = fmt.Sprintf("inconclusive: observation missing required fields for invariant %s", invariant)
+		return v
 	}
 
 	v.Status = schema.StatusRefuted
@@ -392,7 +392,7 @@ func evalTargetContract(obs *schema.Observation) ([]schema.Violation, bool) {
 			Rule:      "tests_failed == 0",
 			Expected:  "0",
 			Actual:    fmt.Sprintf("%.0f", testsFailed),
-			Message:   fmt.Sprintf("%.0f Go target test(s) failed under fault injection", testsFailed),
+			Message:   fmt.Sprintf("%.0f target test(s) failed under fault injection", testsFailed),
 		})
 	}
 	if hasLeaked && leakedProcs > 0 {

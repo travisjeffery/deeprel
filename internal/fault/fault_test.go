@@ -1,7 +1,9 @@
 package fault
 
 import (
+	"bytes"
 	"errors"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -213,5 +215,103 @@ func TestInjectStaleSocketLockAndTornAppend(t *testing.T) {
 	}
 	if err := InjectTornAppend(dir, "../escape.jsonl", "x"); err == nil {
 		t.Fatal("expected InjectTornAppend to reject path traversal")
+	}
+}
+
+func TestInjectOverwriteAndBitflipSafetyAndBounds(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+
+	walPath := filepath.Join(dir, "segments", "0000.log")
+	if err := os.MkdirAll(filepath.Dir(walPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	orig := []byte{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07}
+	if err := os.WriteFile(walPath, orig, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hex decode + overwrite in-place without changing file size.
+	payload, err := DecodeOverwritePayload("deadbeef", "")
+	if err != nil {
+		t.Fatalf("DecodeOverwritePayload(hex): %v", err)
+	}
+	if err := InjectOverwrite(dir, "segments/0000.log", 2, payload); err != nil {
+		t.Fatalf("InjectOverwrite: %v", err)
+	}
+	got, err := os.ReadFile(walPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []byte{0x00, 0x01, 0xde, 0xad, 0xbe, 0xef, 0x06, 0x07}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("after overwrite: got %x want %x", got, want)
+	}
+
+	// Base64 decode + overwrite.
+	b64Payload, err := DecodeOverwritePayload("", "qg==")
+	if err != nil {
+		t.Fatalf("DecodeOverwritePayload(base64): %v", err)
+	}
+	if err := InjectOverwrite(dir, "segments/0000.log", 0, b64Payload); err != nil {
+		t.Fatalf("InjectOverwrite(base64): %v", err)
+	}
+
+	// Bitflip XORs exact byte at offset.
+	mask, err := ParseBitflipMask("0x80")
+	if err != nil {
+		t.Fatalf("ParseBitflipMask: %v", err)
+	}
+	before, after, err := InjectBitflip(dir, "segments/0000.log", 7, mask)
+	if err != nil {
+		t.Fatalf("InjectBitflip: %v", err)
+	}
+	if before != 0x07 || after != 0x87 {
+		t.Fatalf("bitflip before/after mismatch: got 0x%02x->0x%02x", before, after)
+	}
+	got, _ = os.ReadFile(walPath)
+	if got[0] != 0xaa || got[7] != 0x87 || len(got) != len(orig) {
+		t.Fatalf("unexpected final bytes after base64 overwrite + bitflip: %x", got)
+	}
+
+	// Symlink escape target outside sandbox MUST be rejected.
+	outFile := filepath.Join(outside, "secret.bin")
+	if err := os.WriteFile(outFile, []byte{1, 2, 3, 4}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outFile, filepath.Join(dir, "escape.bin")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fail-closed bounds, traversal, missing file, directory, and overflow checks.
+	if err := InjectOverwrite(dir, "../escape.bin", 0, []byte{0xff}); err == nil {
+		t.Fatal("expected overwrite to reject path traversal")
+	}
+	if err := InjectOverwrite(dir, "escape.bin", 0, []byte{0xff}); err == nil {
+		t.Fatal("expected overwrite to reject symlink escape")
+	}
+	if err := InjectOverwrite(dir, "segments/0000.log", 6, []byte{1, 2, 3}); err == nil {
+		t.Fatal("expected overwrite out-of-bounds range to fail")
+	}
+	if err := InjectOverwrite(dir, "segments/0000.log", math.MaxInt64, []byte{1}); err == nil {
+		t.Fatal("expected overwrite max-int64 offset overflow check to fail")
+	}
+	if err := InjectOverwrite(dir, "segments/missing.log", 0, []byte{1}); err == nil {
+		t.Fatal("expected overwrite on missing file to fail")
+	}
+	if err := InjectOverwrite(dir, "segments", 0, []byte{1}); err == nil {
+		t.Fatal("expected overwrite on directory to fail")
+	}
+	if _, _, err := InjectBitflip(dir, "../escape.bin", 0, 0x01); err == nil {
+		t.Fatal("expected bitflip to reject path traversal")
+	}
+	if _, _, err := InjectBitflip(dir, "escape.bin", 0, 0x01); err == nil {
+		t.Fatal("expected bitflip to reject symlink escape")
+	}
+	if _, _, err := InjectBitflip(dir, "segments/0000.log", 8, 0x01); err == nil {
+		t.Fatal("expected bitflip out-of-bounds offset to fail")
+	}
+	if _, _, err := InjectBitflip(dir, "segments/0000.log", 0, 0x00); err == nil {
+		t.Fatal("expected bitflip zero mask to fail")
 	}
 }

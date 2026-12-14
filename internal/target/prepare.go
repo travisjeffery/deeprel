@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -19,7 +20,8 @@ import (
 const ManifestFileName = "deeprel-target.json"
 
 const (
-	defaultBuildTimeout = 60 * time.Second
+	defaultBuildTimeout     = 60 * time.Second
+	defaultRustBuildTimeout = 120 * time.Second
 )
 
 // Prepared holds a validated TargetManifest, resolved workspace paths, and any compiled artifact
@@ -126,7 +128,11 @@ func Prepare(ctx context.Context, m *schema.TargetManifest, manifestPath string)
 			return nil, fmt.Errorf("create build temp dir: %w", err)
 		}
 		binPath := filepath.Join(buildDir, "target")
+		isCargo := isCargoBuildCmd(m.Build.Cmd)
 		timeout := defaultBuildTimeout
+		if isCargo {
+			timeout = defaultRustBuildTimeout
+		}
 		if m.Build.TimeoutMS > 0 {
 			timeout = time.Duration(m.Build.TimeoutMS) * time.Millisecond
 		}
@@ -139,11 +145,28 @@ func Prepare(ctx context.Context, m *schema.TargetManifest, manifestPath string)
 			"WORKDIR": workDir,
 		}
 		argv := expandSlice(m.Build.Cmd, vars)
-		if err := runOfflineBuildCmd(ctx, cmdDir, buildDir, argv, timeout); err != nil {
+		buildEnv := scrubbedBuildEnv(buildDir, m.PassEnv, isCargo)
+		if _, err := runOfflineBuildCmd(ctx, cmdDir, argv, buildEnv, timeout); err != nil {
 			_ = os.RemoveAll(buildDir)
 			return nil, fmt.Errorf("build target %q failed: %w", m.Name, err)
 		}
-		p.BinaryPath = binPath
+		resolvedBin := binPath
+		switch {
+		case m.Build.Binary != "":
+			rb, rErr := resolveBuildBinary(cmdDir, workDir, m.Build.Binary, buildEnv)
+			if rErr != nil {
+				_ = os.RemoveAll(buildDir)
+				return nil, fmt.Errorf("build target %q: %w", m.Name, rErr)
+			}
+			resolvedBin = rb
+		case cmdUsesPlaceholder(m.Build.Cmd, "${BIN}"):
+			resolvedBin = binPath
+		case isCargo:
+			if inferred, ok := inferCargoBuildBinary(cmdDir, workDir, argv, buildEnv); ok {
+				resolvedBin = inferred
+			}
+		}
+		p.BinaryPath = resolvedBin
 		p.cleanupDir = buildDir
 		return p, nil
 	}
@@ -165,7 +188,8 @@ func Prepare(ctx context.Context, m *schema.TargetManifest, manifestPath string)
 			}
 		}
 		argv := []string{"go", "test", "-c", "-buildvcs=false", "-o", binPath, pkg}
-		if err := runOfflineBuildCmd(ctx, workDir, buildDir, argv, timeout); err != nil {
+		buildEnv := scrubbedBuildEnv(buildDir, m.PassEnv, false)
+		if _, err := runOfflineBuildCmd(ctx, workDir, argv, buildEnv, timeout); err != nil {
 			_ = os.RemoveAll(buildDir)
 			return nil, fmt.Errorf("compile go-test target %q (%s) failed: %w", m.Name, pkg, err)
 		}
@@ -175,6 +199,49 @@ func Prepare(ctx context.Context, m *schema.TargetManifest, manifestPath string)
 			return nil, fmt.Errorf("compile go-test target %q (%s) produced no test binary (ensure package has *_test.go files)", m.Name, pkg)
 		}
 		p.BinaryPath = binPath
+		p.cleanupDir = buildDir
+		return p, nil
+	}
+
+	if m.Adapter == schema.TargetAdapterRustTest && len(m.Command) == 0 {
+		buildDir, err := os.MkdirTemp("", "dr-rt-*")
+		if err != nil {
+			return nil, fmt.Errorf("create rust-test build dir: %w", err)
+		}
+		timeout := defaultRustBuildTimeout
+		var pkg, testTarget, testPattern string
+		if m.RustTest != nil {
+			pkg = strings.TrimSpace(m.RustTest.Package)
+			testTarget = strings.TrimSpace(m.RustTest.TestTarget)
+			testPattern = strings.TrimSpace(m.RustTest.TestPattern)
+			if m.RustTest.CompileTimeoutMS > 0 {
+				timeout = time.Duration(m.RustTest.CompileTimeoutMS) * time.Millisecond
+			}
+		}
+		argv := []string{"cargo", "test", "--offline", "--no-run", "--message-format=json"}
+		if pkg != "" {
+			argv = append(argv, "-p", pkg)
+		}
+		if testTarget != "" {
+			argv = append(argv, "--test", testTarget)
+		}
+		buildEnv := scrubbedBuildEnv(buildDir, m.PassEnv, true)
+		stdout, err := runOfflineBuildCmd(ctx, workDir, argv, buildEnv, timeout)
+		if err != nil {
+			_ = os.RemoveAll(buildDir)
+			return nil, fmt.Errorf("compile rust-test target %q failed: %w", m.Name, err)
+		}
+		exePath, err := selectCargoTestExecutable(ctx, stdout, testTarget, testPattern, buildEnv)
+		if err != nil {
+			_ = os.RemoveAll(buildDir)
+			return nil, fmt.Errorf("compile rust-test target %q: %w", m.Name, err)
+		}
+		fi, statErr := os.Stat(exePath)
+		if statErr != nil || fi.IsDir() {
+			_ = os.RemoveAll(buildDir)
+			return nil, fmt.Errorf("compile rust-test target %q produced missing executable %q", m.Name, exePath)
+		}
+		p.BinaryPath = exePath
 		p.cleanupDir = buildDir
 		return p, nil
 	}
@@ -216,24 +283,24 @@ func EffectiveCassetteForOracle(c *schema.Cassette, m *schema.TargetManifest) *s
 	return &cp
 }
 
-func runOfflineBuildCmd(ctx context.Context, dir, tmpDir string, argv []string, timeout time.Duration) error {
+func runOfflineBuildCmd(ctx context.Context, dir string, argv, env []string, timeout time.Duration) ([]byte, error) {
 	if len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
-		return errors.New("empty build command")
+		return nil, errors.New("empty build command")
 	}
 	buildCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = dir
-	cmd.Env = scrubbedBuildEnv(tmpDir)
+	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
 
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start %q: %w", argv[0], err)
+		return nil, fmt.Errorf("start %q: %w", argv[0], err)
 	}
 	waitCh := make(chan error, 1)
 	go func() {
@@ -246,28 +313,53 @@ func runOfflineBuildCmd(ctx context.Context, dir, tmpDir string, argv []string, 
 	case <-buildCtx.Done():
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		waitErr = <-waitCh
-		return fmt.Errorf("%v: %s", buildCtx.Err(), strings.TrimSpace(out.String()))
+		return nil, fmt.Errorf("%v: %s", buildCtx.Err(), strings.TrimSpace(stderr.String()+"\n"+stdout.String()))
 	}
 	if waitErr != nil {
-		return fmt.Errorf("%w: %s", waitErr, strings.TrimSpace(out.String()))
+		detail := strings.TrimSpace(stderr.String())
+		if detail == "" {
+			detail = strings.TrimSpace(stdout.String())
+		}
+		return nil, fmt.Errorf("%w: %s", waitErr, detail)
 	}
-	return nil
+	return stdout.Bytes(), nil
 }
 
-func scrubbedBuildEnv(tmpDir string) []string {
-	allow := []string{"PATH", "HOME", "GOCACHE", "GOPATH", "GOMODCACHE", "GOROOT", "GOOS", "GOARCH"}
-	env := make([]string, 0, len(allow)+5)
+func scrubbedBuildEnv(tmpDir string, passEnv []string, cargoBuild bool) []string {
+	allow := []string{
+		"PATH", "HOME",
+		"GOCACHE", "GOPATH", "GOMODCACHE", "GOROOT", "GOOS", "GOARCH",
+		"CARGO_HOME", "RUSTUP_HOME", "CARGO_TARGET_DIR", "RUSTFLAGS", "RUSTUP_TOOLCHAIN",
+	}
+	envMap := make(map[string]string, len(allow)+len(passEnv)+6)
 	for _, k := range allow {
 		if v, ok := os.LookupEnv(k); ok {
-			env = append(env, k+"="+v)
+			envMap[k] = v
 		}
 	}
-	env = append(env,
-		"TMPDIR="+tmpDir,
-		"GOPROXY=off",
-		"GOSUMDB=off",
-		"CGO_ENABLED=0",
-		"DEEPREL_NO_NETWORK=1",
-	)
+	for _, k := range passEnv {
+		if v, ok := os.LookupEnv(k); ok {
+			envMap[k] = v
+		}
+	}
+	// Always enforce offline sandbox build invariants after pass_env.
+	envMap["TMPDIR"] = tmpDir
+	envMap["GOPROXY"] = "off"
+	envMap["GOSUMDB"] = "off"
+	envMap["CARGO_NET_OFFLINE"] = "true"
+	envMap["DEEPREL_NO_NETWORK"] = "1"
+	if !cargoBuild {
+		envMap["CGO_ENABLED"] = "0"
+	}
+
+	keys := make([]string, 0, len(envMap))
+	for k := range envMap {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	env := make([]string, 0, len(keys))
+	for _, k := range keys {
+		env = append(env, k+"="+envMap[k])
+	}
 	return env
 }

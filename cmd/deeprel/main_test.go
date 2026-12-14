@@ -1278,3 +1278,116 @@ func main() {
 		}
 	})
 }
+
+func TestCLIScanMaxFilesGeneratedFlagAndRustEmitTest(t *testing.T) {
+	bin := buildDeeprelBinary(t)
+	root := repoRoot(t)
+	work := t.TempDir()
+
+	// 1. CLI scan --max-files truncation warning in both JSON and text output + --include-generated.
+	scanRepo := filepath.Join(work, "scan-repo")
+	if err := os.MkdirAll(scanRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 6; i++ {
+		if err := os.WriteFile(filepath.Join(scanRepo, "cfg_"+string(rune('a'+i))+".toml"), []byte("fsync = true\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(scanRepo, "api_gen.go"), []byte("package p\nimport \"os\"\nfunc F(){ _ = os.WriteFile(\"state.json\", nil, 0o644) }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stdout, stderr, code := runBin(t, bin, "scan", "--target", scanRepo, "--max-files", "3", "--json")
+	if code != schema.ExitPass {
+		t.Fatalf("scan --max-files 3 expected exit 0, got %d (stderr=%s)", code, stderr)
+	}
+	sr, err := schema.ParseScanReport([]byte(stdout))
+	if err != nil {
+		t.Fatalf("ParseScanReport: %v\nstdout=%s", err, stdout)
+	}
+	if !sr.Stats.Truncated || sr.Stats.FilesTotal != 6 || sr.Stats.FilesSkippedCap != 3 || sr.Stats.FilesSkippedGen != 1 || len(sr.Warnings) == 0 {
+		t.Fatalf("unexpected CLI scan truncation/generated stats: stats=%+v warnings=%+v", sr.Stats, sr.Warnings)
+	}
+
+	txtOut, stderr, code := runBin(t, bin, "scan", "--target", scanRepo, "--max-files", "3")
+	if code != schema.ExitPass {
+		t.Fatalf("scan text --max-files 3 expected exit 0, got %d (stderr=%s)", code, stderr)
+	}
+	if !strings.Contains(txtOut, "WARNING:") || !strings.Contains(txtOut, "truncated=true") {
+		t.Fatalf("expected human scan output to contain truncation WARNING, got:\n%s", txtOut)
+	}
+
+	// --include-generated includes api_gen.go (7 total files).
+	stdoutInc, stderr, code := runBin(t, bin, "scan", "--target", scanRepo, "--include-generated", "--json")
+	if code != schema.ExitPass {
+		t.Fatalf("scan --include-generated expected exit 0, got %d (stderr=%s)", code, stderr)
+	}
+	srInc, err := schema.ParseScanReport([]byte(stdoutInc))
+	if err != nil {
+		t.Fatalf("ParseScanReport(--include-generated): %v", err)
+	}
+	if srInc.Stats.GoFilesParsed != 1 || srInc.Stats.FilesSkippedGen != 0 {
+		t.Fatalf("expected api_gen.go parsed with --include-generated, got %+v", srInc.Stats)
+	}
+
+	// Invalid --max-files fails closed (exit 2).
+	if _, _, code := runBin(t, bin, "scan", "--target", scanRepo, "--max-files", "0"); code != schema.ExitError {
+		t.Fatalf("scan --max-files 0 expected exit 2, got %d", code)
+	}
+
+	// 2. CLI replay --emit-test emitting Rust #[test] (auto from .rs) and #[tokio::test] (--test-lang rust-tokio).
+	fixtureDir := filepath.Join(root, "fixtures", "retry-store")
+	casPath := filepath.Join(work, "retry.json")
+	casJSON := `{"schema":1,"id":"cli-rust-emit","fixture":"retry-store","oracle":{"invariant":"idempotent_apply_and_durable_state","require_fault_triggered":true},"steps":[{"op":"apply","key":"tx-1","value":"100"},{"op":"fault","kind":"duplicate","count":1}]}`
+	if err := os.WriteFile(casPath, []byte(casJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rustTestPath := filepath.Join(work, "retry_repro.rs")
+	_, stderr, code = runBin(t, bin, "replay", "--target", fixtureDir, "--cassette", casPath, "--mode", "fixed", "--emit-test", rustTestPath, "--json")
+	if code != schema.ExitPass {
+		t.Fatalf("replay --emit-test .rs expected exit 0 on fixed, got %d (stderr=%s)", code, stderr)
+	}
+	rustRaw, err := os.ReadFile(rustTestPath)
+	if err != nil {
+		t.Fatalf("read emitted .rs test: %v", err)
+	}
+	if !strings.Contains(string(rustRaw), "#[test]") {
+		t.Fatalf("expected #[test] in emitted .rs file:\n%s", string(rustRaw))
+	}
+
+	// If rustc is available, compile AND RUN the emitted Rust regression test against real deeprel!
+	if rustcPath, lookErr := exec.LookPath("rustc"); lookErr == nil {
+		testBin := filepath.Join(work, "retry_repro_rust_bin")
+		compileCmd := exec.Command(rustcPath, "--edition=2021", "--test", "-D", "warnings", "-o", testBin, rustTestPath)
+		if out, err := compileCmd.CombinedOutput(); err != nil {
+			t.Fatalf("compile emitted Rust regression test failed: %v\n%s", err, string(out))
+		}
+		// Run against fixed mode -> MUST PASS (exit 0)!
+		runFixed := exec.Command(testBin)
+		runFixed.Env = append(os.Environ(), "DEEPREL_BIN="+bin, "DEEPREL_MODE=fixed")
+		if out, err := runFixed.CombinedOutput(); err != nil {
+			t.Fatalf("emitted Rust regression test failed against fixed mode: %v\n%s", err, string(out))
+		}
+		// Run against buggy mode -> MUST FAIL (non-zero exit)!
+		runBuggy := exec.Command(testBin)
+		runBuggy.Env = append(os.Environ(), "DEEPREL_BIN="+bin, "DEEPREL_MODE=buggy")
+		if out, err := runBuggy.CombinedOutput(); err == nil {
+			t.Fatalf("emitted Rust regression test unexpectedly passed against buggy mode:\n%s", string(out))
+		}
+	}
+
+	tokioTestPath := filepath.Join(work, "retry_tokio.rs")
+	_, stderr, code = runBin(t, bin, "replay", "--target", fixtureDir, "--cassette", casPath, "--mode", "fixed", "--emit-test", tokioTestPath, "--test-lang", "rust-tokio", "--json")
+	if code != schema.ExitPass {
+		t.Fatalf("replay --test-lang rust-tokio expected exit 0, got %d (stderr=%s)", code, stderr)
+	}
+	tokioRaw, err := os.ReadFile(tokioTestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(tokioRaw), "#[tokio::test]") {
+		t.Fatalf("expected #[tokio::test] in emitted tokio test:\n%s", string(tokioRaw))
+	}
+}

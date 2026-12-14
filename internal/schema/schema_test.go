@@ -449,3 +449,175 @@ func TestTargetManifestStrictParsingAndSchema1StaleTokens(t *testing.T) {
 		})
 	}
 }
+
+func TestHTTPURLPathAndBinaryDiskFaultSchemaValidation(t *testing.T) {
+	// Leading '/' URL paths are accepted on HTTP/request ops and url_path on any non-fault op.
+	validCassettes := []string{
+		`{"schema":1,"steps":[{"op":"request","path":"/healthz"}]}`,
+		`{"schema":1,"steps":[{"op":"get","path":"/v1/items?limit=10"}]}`,
+		`{"schema":1,"steps":[{"op":"http","path":"/apply"}]}`,
+		`{"schema":1,"steps":[{"op":"custom_probe","url_path":"/status"}]}`,
+		`{"schema":1,"steps":[{"op":"custom_probe","path":"/status","args":{"method":"GET"}}]}`,
+		`{"schema":1,"steps":[{"op":"fault","kind":"overwrite","path":"wal/0000.log","offset":0,"hex":"deadbeef"}]}`,
+		`{"schema":1,"steps":[{"op":"fault","kind":"overwrite","path":"wal/0000.log","offset":16,"base64":"3q2+7w=="}]}`,
+		`{"schema":1,"steps":[{"op":"fault","kind":"bitflip","path":"wal/0000.log","offset":4,"mask":"0x80"}]}`,
+		`{"schema":1,"steps":[{"op":"fault","kind":"bitflip","path":"wal/0000.log","offset":4,"mask":128}]}`,
+	}
+	for i, raw := range validCassettes {
+		c, err := ParseCassette([]byte(raw))
+		if err != nil {
+			t.Fatalf("valid cassette[%d] rejected: %v\nraw=%s", i, err, raw)
+		}
+		s1, err := ExportSchema1(c)
+		if err != nil {
+			t.Fatalf("valid cassette[%d] ExportSchema1 failed: %v", i, err)
+		}
+		if _, err := ParseSchema1(s1); err != nil {
+			t.Fatalf("valid cassette[%d] ParseSchema1 round-trip failed: %v", i, err)
+		}
+	}
+
+	// Compact Schema 1 tokens for overwrite (hex & base64) and bitflip.
+	compactRaw := []byte(`{"schema":1,"steps":["fault:overwrite:0000.log:0:deadbeef","fault:overwrite:0000.log:8:base64:3q2+7w==","fault:bitflip:0000.log:4:0x80"]}`)
+	compactCas, err := ParseSchema1(compactRaw)
+	if err != nil {
+		t.Fatalf("ParseSchema1 compact binary faults: %v", err)
+	}
+	if len(compactCas.Steps) != 3 ||
+		compactCas.Steps[0].Kind != "overwrite" || compactCas.Steps[0].Hex != "deadbeef" ||
+		compactCas.Steps[1].Base64 != "3q2+7w==" || compactCas.Steps[1].Offset != 8 ||
+		compactCas.Steps[2].Kind != "bitflip" || compactCas.Steps[2].Mask != "0x80" {
+		t.Fatalf("unexpected compact binary fault parse: %+v", compactCas.Steps)
+	}
+
+	// Fail-closed rejections: traversal, host-escape, non-HTTP leading '/', invalid hex/base64/mask.
+	badCassettes := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "fault_leading_slash",
+			raw:  `{"schema":1,"steps":[{"op":"fault","kind":"overwrite","path":"/etc/passwd","offset":0,"hex":"aa"}]}`,
+			want: "relative",
+		},
+		{
+			name: "fault_url_path_forbidden",
+			raw:  `{"schema":1,"steps":[{"op":"fault","kind":"truncate","url_path":"/etc/passwd","bytes":4}]}`,
+			want: "url_path",
+		},
+		{
+			name: "cli_leading_slash_rejected",
+			raw:  `{"schema":1,"steps":[{"op":"apply","path":"/etc/passwd"}]}`,
+			want: "relative",
+		},
+		{
+			name: "http_path_traversal",
+			raw:  `{"schema":1,"steps":[{"op":"request","path":"/v1/../../etc/passwd"}]}`,
+			want: "parent traversal",
+		},
+		{
+			name: "http_protocol_relative",
+			raw:  `{"schema":1,"steps":[{"op":"get","path":"//evil.example/x"}]}`,
+			want: "//",
+		},
+		{
+			name: "http_full_url",
+			raw:  `{"schema":1,"steps":[{"op":"get","url_path":"/http://evil.example/x"}]}`,
+			want: "not a full URL",
+		},
+		{
+			name: "overwrite_missing_payload",
+			raw:  `{"schema":1,"steps":[{"op":"fault","kind":"overwrite","path":"a.bin","offset":0}]}`,
+			want: "hex or base64",
+		},
+		{
+			name: "overwrite_both_hex_and_base64",
+			raw:  `{"schema":1,"steps":[{"op":"fault","kind":"overwrite","path":"a.bin","offset":0,"hex":"aa","base64":"qg=="}]}`,
+			want: "not both",
+		},
+		{
+			name: "overwrite_invalid_hex",
+			raw:  `{"schema":1,"steps":[{"op":"fault","kind":"overwrite","path":"a.bin","offset":0,"hex":"xyz"}]}`,
+			want: "invalid overwrite hex",
+		},
+		{
+			name: "overwrite_invalid_base64",
+			raw:  `{"schema":1,"steps":[{"op":"fault","kind":"overwrite","path":"a.bin","offset":0,"base64":"!!!"}]}`,
+			want: "invalid overwrite base64",
+		},
+		{
+			name: "overwrite_negative_offset",
+			raw:  `{"schema":1,"steps":[{"op":"fault","kind":"overwrite","path":"a.bin","offset":-1,"hex":"aa"}]}`,
+			want: "offset must be >= 0",
+		},
+		{
+			name: "bitflip_zero_mask_int",
+			raw:  `{"schema":1,"steps":[{"op":"fault","kind":"bitflip","path":"a.bin","offset":0,"mask":0}]}`,
+			want: "out of range",
+		},
+		{
+			name: "bitflip_zero_mask_hex",
+			raw:  `{"schema":1,"steps":[{"op":"fault","kind":"bitflip","path":"a.bin","offset":0,"mask":"0x00"}]}`,
+			want: "out of range",
+		},
+		{
+			name: "bitflip_overflow_mask",
+			raw:  `{"schema":1,"steps":[{"op":"fault","kind":"bitflip","path":"a.bin","offset":0,"mask":256}]}`,
+			want: "out of range",
+		},
+		{
+			name: "bitflip_bad_mask_str",
+			raw:  `{"schema":1,"steps":[{"op":"fault","kind":"bitflip","path":"a.bin","offset":0,"mask":"notamask"}]}`,
+			want: "invalid bitflip mask",
+		},
+		{
+			name: "hex_on_non_overwrite",
+			raw:  `{"schema":1,"steps":[{"op":"fault","kind":"truncate","path":"a.bin","bytes":4,"hex":"aa"}]}`,
+			want: "only valid on fault:overwrite",
+		},
+		{
+			name: "mask_on_non_bitflip",
+			raw:  `{"schema":1,"steps":[{"op":"fault","kind":"truncate","path":"a.bin","bytes":4,"mask":"0x01"}]}`,
+			want: "only valid on fault:bitflip",
+		},
+	}
+	for _, tc := range badCassettes {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParseCassette([]byte(tc.raw)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+
+	// Verify rust-test manifest and build.binary round-trip and fail-closed validation.
+	rustManifest := &TargetManifest{
+		Schema:  1,
+		Kind:    "deeprel-target",
+		Name:    "demo-rust-test",
+		Adapter: TargetAdapterRustTest,
+		WorkDir: ".",
+		RustTest: &TargetRustTestSpec{
+			Package:          "storage-core",
+			TestTarget:       "recovery",
+			TestPattern:      "corrupt_header",
+			CompileTimeoutMS: 90000,
+		},
+	}
+	rawRM, err := MarshalTargetManifest(rustManifest)
+	if err != nil {
+		t.Fatalf("MarshalTargetManifest rust-test: %v", err)
+	}
+	parsedRM, err := ParseTargetManifest(rawRM)
+	if err != nil {
+		t.Fatalf("ParseTargetManifest rust-test: %v", err)
+	}
+	if parsedRM.Adapter != TargetAdapterRustTest || parsedRM.RustTest == nil || parsedRM.RustTest.Package != "storage-core" {
+		t.Fatalf("unexpected parsed rust-test manifest: %+v", parsedRM)
+	}
+
+	badBuildBin := `{"schema":1,"kind":"deeprel-target","name":"a","adapter":"cli","build":{"cmd":["cargo","build"],"binary":"../escape"},"command":["${BIN}"]}`
+	if _, err := ParseTargetManifest([]byte(badBuildBin)); err == nil || !strings.Contains(err.Error(), "parent traversal") {
+		t.Fatalf("expected traversal rejection on build.binary, got %v", err)
+	}
+}

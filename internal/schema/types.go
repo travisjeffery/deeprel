@@ -66,15 +66,21 @@ type Candidate struct {
 
 // ScanStats summarizes Stage 1 repository scanning metrics.
 type ScanStats struct {
-	FilesScanned        int `json:"files_scanned"`
-	GoFilesParsed       int `json:"go_files_parsed"`
-	JSFilesScanned      int `json:"js_files_scanned,omitempty"`
-	TSFilesScanned      int `json:"ts_files_scanned,omitempty"`
-	SystemdFilesScanned int `json:"systemd_files_scanned,omitempty"`
-	ConfigFilesScanned  int `json:"config_files_scanned,omitempty"`
-	RawFindings         int `json:"raw_findings"`
-	ClusteredCount      int `json:"clustered_count"`
-	SkippedFiles        int `json:"skipped_files,omitempty"`
+	FilesScanned        int  `json:"files_scanned"`
+	FilesTotal          int  `json:"files_total,omitempty"`
+	FilesSkippedCap     int  `json:"files_skipped_cap,omitempty"`
+	FilesSkippedGen     int  `json:"files_skipped_generated,omitempty"`
+	Truncated           bool `json:"truncated,omitempty"`
+	MaxFiles            int  `json:"max_files,omitempty"`
+	GoFilesParsed       int  `json:"go_files_parsed"`
+	RustFilesScanned    int  `json:"rust_files_scanned,omitempty"`
+	JSFilesScanned      int  `json:"js_files_scanned,omitempty"`
+	TSFilesScanned      int  `json:"ts_files_scanned,omitempty"`
+	SystemdFilesScanned int  `json:"systemd_files_scanned,omitempty"`
+	ConfigFilesScanned  int  `json:"config_files_scanned,omitempty"`
+	RawFindings         int  `json:"raw_findings"`
+	ClusteredCount      int  `json:"clustered_count"`
+	SkippedFiles        int  `json:"skipped_files,omitempty"`
 }
 
 // ScanReport is the top-level Stage 1 Reliability Candidate v1 output document.
@@ -84,6 +90,7 @@ type ScanReport struct {
 	Target     string      `json:"target"`
 	Provider   string      `json:"provider"`
 	Includes   []string    `json:"includes,omitempty"`
+	Warnings   []string    `json:"warnings,omitempty"`
 	Candidates []Candidate `json:"candidates"`
 	Stats      ScanStats   `json:"stats"`
 }
@@ -96,7 +103,12 @@ type Step struct {
 	Kind       string            `json:"kind,omitempty"`
 	At         string            `json:"at,omitempty"`
 	Path       string            `json:"path,omitempty"`
+	URLPath    string            `json:"url_path,omitempty"`
 	Bytes      int               `json:"bytes,omitempty"`
+	Offset     int64             `json:"offset,omitempty"`
+	Hex        string            `json:"hex,omitempty"`
+	Base64     string            `json:"base64,omitempty"`
+	Mask       string            `json:"mask,omitempty"`
 	Count      int               `json:"count,omitempty"`
 	TimeoutMS  int               `json:"timeout_ms,omitempty"`
 	Generation int64             `json:"generation,omitempty"`
