@@ -4,9 +4,12 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/travisjeffery/deeprel/internal/schema"
 )
@@ -23,6 +26,8 @@ const (
 	KindReadOnlyDir  = "readonly_dir"
 	KindWritableDir  = "writable_dir"
 	KindTimeout      = "timeout"
+	KindStaleSocket  = "stale_socket"
+	KindStaleLock    = "stale_lock"
 )
 
 // ValidKind reports whether kind is a supported Stage 2 fault primitive.
@@ -37,7 +42,9 @@ func ValidKind(kind string) bool {
 		KindClosedPipe,
 		KindReadOnlyDir,
 		KindWritableDir,
-		KindTimeout:
+		KindTimeout,
+		KindStaleSocket,
+		KindStaleLock:
 		return true
 	default:
 		return false
@@ -228,4 +235,114 @@ func MakeBrokenPipe() (*os.File, error) {
 		return nil, fmt.Errorf("close read end of broken pipe: %w", err)
 	}
 	return w, nil
+}
+
+// maxUnixSocketPathLen is a conservative cross-Unix ceiling below Linux sun_path (108 bytes).
+const maxUnixSocketPathLen = 104
+
+// InjectStaleSocket creates a real dead Unix domain socket inode (S_IFSOCK) inside stateDir
+// with no active listener (dialing it fails with ECONNREFUSED) and zero leaked descriptors.
+func InjectStaleSocket(stateDir, relPath string) (string, error) {
+	if relPath == "" {
+		return "", errors.New("stale_socket fault requires a non-empty relative path")
+	}
+	full, err := ResolveInsideDir(stateDir, relPath)
+	if err != nil {
+		return "", err
+	}
+	if len(full) >= maxUnixSocketPathLen {
+		return "", fmt.Errorf("stale_socket path %q exceeds OS Unix socket path limit (%d >= %d bytes)", full, len(full), maxUnixSocketPathLen)
+	}
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		return "", fmt.Errorf("create stale_socket parent dir: %w", err)
+	}
+	if fi, err := os.Lstat(full); err == nil {
+		if fi.IsDir() {
+			return "", fmt.Errorf("stale_socket target %q is a directory", relPath)
+		}
+		if err := os.Remove(full); err != nil {
+			return "", fmt.Errorf("remove existing path before stale_socket %q: %w", relPath, err)
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return "", fmt.Errorf("inspect stale_socket target %q: %w", relPath, err)
+	}
+
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: full, Net: "unix"})
+	if err != nil {
+		return "", fmt.Errorf("create stale unix socket %q: %w", relPath, err)
+	}
+	ln.SetUnlinkOnClose(false)
+	if err := ln.Close(); err != nil {
+		return "", fmt.Errorf("close stale unix socket %q: %w", relPath, err)
+	}
+	return full, nil
+}
+
+// InjectStaleLock creates a stale lockfile or PID file inside stateDir.
+// When content is empty, it writes a verified non-existent (dead) PID followed by a newline.
+func InjectStaleLock(stateDir, relPath, content string) (string, error) {
+	if relPath == "" {
+		return "", errors.New("stale_lock fault requires a non-empty relative path")
+	}
+	full, err := ResolveInsideDir(stateDir, relPath)
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		return "", fmt.Errorf("create stale_lock parent dir: %w", err)
+	}
+	if fi, err := os.Lstat(full); err == nil && fi.IsDir() {
+		return "", fmt.Errorf("stale_lock target %q is a directory", relPath)
+	}
+	if content == "" {
+		content = deadPIDString() + "\n"
+	}
+	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+		return "", fmt.Errorf("write stale_lock %q: %w", relPath, err)
+	}
+	return full, nil
+}
+
+// InjectTornAppend appends a raw partial fragment (without trailing newline) to a validated
+// sandbox-relative state file to simulate a torn write mid-record.
+func InjectTornAppend(stateDir, relPath, fragment string) error {
+	if relPath == "" {
+		return errors.New("partial_write torn append requires a non-empty relative path")
+	}
+	if fragment == "" {
+		return errors.New("partial_write torn append requires non-empty fragment bytes")
+	}
+	full, err := ResolveInsideDir(stateDir, relPath)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		return fmt.Errorf("create parent dir for %q: %w", relPath, err)
+	}
+	if fi, err := os.Stat(full); err == nil && fi.IsDir() {
+		return fmt.Errorf("partial_write target %q is a directory", relPath)
+	}
+	f, err := os.OpenFile(full, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return fmt.Errorf("open %q for torn append: %w", relPath, err)
+	}
+	if _, err := f.WriteString(fragment); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("append torn fragment to %q: %w", relPath, err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("sync torn fragment to %q: %w", relPath, err)
+	}
+	return f.Close()
+}
+
+func deadPIDString() string {
+	// Start far above typical Linux pid_max (4194304) and confirm ESRCH.
+	for pid := 2147483000; pid < 2147483600; pid++ {
+		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+			return strconv.Itoa(pid)
+		}
+	}
+	return "99999999"
 }

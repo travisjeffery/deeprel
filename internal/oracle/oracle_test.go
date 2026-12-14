@@ -155,4 +155,78 @@ func TestEvaluateStrictVerdictClassification(t *testing.T) {
 			t.Fatalf("expected error/2 for unknown assertion op with missing metric, got %s/%d: %s", v.Status, v.ExitCode, v.Summary)
 		}
 	})
+
+	t.Run("target_contract_violations_refuted_and_inconclusive", func(t *testing.T) {
+		tc := &schema.Cassette{
+			Schema: 1,
+			Oracle: &schema.OracleSpec{
+				Invariant:             InvariantTargetContract,
+				RequireFaultTriggered: true,
+			},
+			Steps: []schema.Step{{Op: "run"}},
+		}
+		faults := []schema.FaultEvent{{Kind: "stale_socket", Triggered: true}}
+
+		// Missing evidence -> inconclusive (exit 3).
+		emptyObs := &schema.Observation{
+			Schema:    1,
+			Kind:      "deeprel-observation",
+			Invariant: InvariantTargetContract,
+			Exercised: true,
+		}
+		v := Evaluate(tc, emptyObs, faults, nil, "", 2)
+		if v.Status != schema.StatusInconclusive || v.ExitCode != schema.ExitInconclusive {
+			t.Fatalf("expected inconclusive/3 for empty target_contract evidence, got %s/%d", v.Status, v.ExitCode)
+		}
+
+		// Clean target_contract metrics -> refuted (exit 0).
+		cleanObs := &schema.Observation{
+			Schema:    1,
+			Kind:      "deeprel-observation",
+			Invariant: InvariantTargetContract,
+			Exercised: true,
+			Metrics: map[string]float64{
+				"corrupted_state_files":        0,
+				"missing_required_state_files": 0,
+				"duplicate_applies":            0,
+				"post_fault_failures":          0,
+				"http_5xx_count":               0,
+				"http_status_mismatches":       0,
+				"tests_failed":                 0,
+				"leaked_processes":             0,
+			},
+			Facts: map[string]any{
+				"state_corrupted": false,
+				"recovery_failed": false,
+			},
+		}
+		v = Evaluate(tc, cleanObs, faults, nil, "", 4)
+		if v.Status != schema.StatusRefuted || v.ExitCode != schema.ExitPass {
+			t.Fatalf("expected refuted/0 for clean target_contract, got %s/%d: %s", v.Status, v.ExitCode, v.Summary)
+		}
+
+		// Violated target_contract -> confirmed (exit 1) with structured violations.
+		badObs := &schema.Observation{
+			Schema:    1,
+			Kind:      "deeprel-observation",
+			Invariant: InvariantTargetContract,
+			Exercised: true,
+			Metrics: map[string]float64{
+				"corrupted_state_files": 1,
+				"duplicate_applies":     2,
+				"http_5xx_count":        1,
+				"tests_failed":          1,
+			},
+			Facts: map[string]any{
+				"state_corrupted": true,
+				"corrupt_reason":  "events.jsonl: line 2 invalid JSON",
+				"recovery_failed": true,
+				"recovery_reason": "address already in use",
+			},
+		}
+		v = Evaluate(tc, badObs, faults, nil, "", 6)
+		if v.Status != schema.StatusConfirmed || v.ExitCode != schema.ExitConfirmed || len(v.Violations) != 5 {
+			t.Fatalf("expected confirmed/1 with 5 violations, got %s/%d (%d violations): %+v", v.Status, v.ExitCode, len(v.Violations), v.Violations)
+		}
+	})
 }

@@ -21,10 +21,12 @@ Its central design invariant is strict separation between **probabilistic search
                                      v
 +-------------------------------------------------------------------------+
 | Stage 2: Deterministic Sandboxed Fault Verification & Shrinking         |
-|          (`deeprel verify` | `deeprel shrink` | `deeprel replay`)       |
+|          (`deeprel init-target` | `verify` | `shrink` | `replay`)       |
+|   Declarative target adapters (`cli` | `http` | `go-test`) + direct     |
 |   Isolated subprocess sandbox (temp dir, env scrub, process-group kill) |
 |   Real fault primitives: SIGKILL/restart, failpoints, retry/duplicate/  |
-|   reorder, partial-write/truncate/EPIPE/readonly-dir, controlled timeout|
+|   reorder, partial-write/truncate/EPIPE/stale-socket/stale-lock/        |
+|   readonly-dir, controlled timeout                                      |
 |   Pure deterministic binary oracle (ZERO LLM-as-verdict)                |
 |   Delta minimizer (ddmin) -> Cassette v1 JSON (Schema 1 interoperable)  |
 |   Go regression test generator (`--emit-test`) -> Verdict v1 JSON       |
@@ -69,12 +71,24 @@ Stage 2 executes real target subprocesses inside isolated temporary sandboxes an
 - **Subprocess `SIGKILL` / Crash + Restart**: targets integrate with a deterministic failpoint notify/ack FIFO handshake. When the target reaches an armed failpoint, it notifies the harness and blocks; the harness immediately delivers a real OS `SIGKILL` to the target process group (`-pgid`), confirms signal termination, preserves the sandbox `state/` directory, and spawns a fresh subprocess for subsequent `restart`/recovery steps.
 - **Deterministic Failpoints**: named trigger points supporting `sigkill`, injected `error`, `partial_write`, `closed_pipe`, and `timeout` actions.
 - **Retry / Duplicate / Reorder Schedules**: explicit ordered step replay, deterministic step duplication (`duplicate`, `count`), and out-of-order/stale-generation delivery (`reorder`).
-- **I/O, Disk, and Pipe Faults**:
-  - `partial_write`: mid-write process kill or partial byte prefix flush to expose non-atomic persistence.
+- **I/O, Disk, Socket, Lock, and Pipe Faults**:
+  - `partial_write`: mid-write process kill, on-disk byte-prefix truncation, or torn trailing byte append to expose non-atomic persistence and torn-record recovery hazards.
   - `truncate`: OS `os.Truncate` on a validated sandbox-relative state file.
-  - `closed_pipe`: real broken OS pipe (`os.Pipe()` with closed read end) inducing `EPIPE`.
-  - `readonly_dir`: `chmod 0555` on a validated sandbox directory (always restored to `0755` on teardown).
-- **Controlled Timeouts**: strict `context.WithTimeout` deadline with process-group `SIGKILL` reaping.
+  - `closed_pipe`: real broken OS pipe (`os.Pipe()` with closed read end) attached to subprocess stdout or `DEEPREL_BROKEN_PIPE_FD` inducing `EPIPE`.
+  - `stale_socket`: real dead Unix domain socket inode (`S_IFSOCK`, `SetUnlinkOnClose(false)` + close, yielding `ECONNREFUSED`) inside `state/`.
+  - `stale_lock`: stale lockfile/PID file containing a verified non-existent PID (`ESRCH`) or explicit marker inside `state/`.
+  - `readonly_dir` / `writable_dir`: `chmod 0555` / `0755` on a validated sandbox directory (always restored to `0755` on teardown).
+- **Controlled Timeouts**: strict `context.WithTimeout` deadline with process-group `SIGKILL` reaping and post-wait process-group verification.
+
+#### Low-Friction Generic Target Onboarding (`deeprel init-target` & Target Manifest v1)
+
+In addition to direct Go/binary fixtures implementing the `--op` protocol, Stage 2 supports declarative **Target Manifest v1** JSON (`schema: 1`, `kind: "deeprel-target"`, `deeprel-target.json`) via `internal/target/`:
+
+- **`cli` adapter**: runs arbitrary user binaries or scripts per step inside the isolated sandbox with scrubbed environment, `DEEPREL_STEP_*` variables, stdout-attached `closed_pipe`, stdout-triggered or failpoint `sigkill`, `duplicate`, `partial_write`/`truncate`, `stale_socket`/`stale_lock`, and controlled `timeout`.
+- **`http` adapter**: manages a loopback TCP (`127.0.0.1:${PORT}`) or sandbox Unix-socket (`http+unix://`) HTTP service process group with health polling, live `sigkill` + `restart` recovery, idempotency-header duplicate replay, torn-state recovery, stale-socket/lockfile recovery, controlled request timeouts, and strict loopback-only no-redirect transport.
+- **`go-test` adapter**: compiles a Go package test binary once offline (`go test -c`) and drives deterministic `-test.run` executions across injected faults, separating clean `--- FAIL:` assertions (confirmed, exit `1`) from panics/crashes/flag errors (error, exit `2`) and unmatched/skipped tests (inconclusive, exit `3`).
+- **`deeprel init-target`**: inspects a repository offline (`go/parser` AST + executable detection) and scaffolds `deeprel-target.json`, starter Cassette v1 files, and quickstart commands. See [docs/onboarding.md](onboarding.md).
+- **`target_contract` invariant**: deterministic built-in oracle invariant inspecting declared durable `state_files` (`json`, `jsonl`, `non_empty`, `exists`, `unique_key_field`, `balance_field`), post-fault recovery, HTTP 5xx/status contracts, Go test results, process-group cleanup (`leaked_processes == 0`), and any custom assertions. Direct on-disk faults require at least one subsequent target execution step before marking a run exercised so shrinking never produces false positives.
 
 #### Deterministic Binary Oracle (Zero LLM-as-Verdict)
 
@@ -123,30 +137,38 @@ Stage 3 is explicitly opt-in and never alters a repository unless requested with
 ## 2. Full CLI Contract
 
 ```text
-deeprel scan   [--target DIR|FILE] [--include PATTERN ...] [--provider none|mock|openai|cli]
-               [--openai-url URL] [--openai-model MODEL] [--openai-key-env ENV]
-               [--scanner-cmd CMD | --cli-cmd CMD] [--timeout DURATION]
-               [--provider-env VAR ...] [--max-summary-bytes N]
-               [--out FILE] [--json]
+deeprel scan        [--target DIR|FILE] [--include PATTERN ...] [--provider none|mock|openai|cli]
+                    [--openai-url URL] [--openai-model MODEL] [--openai-key-env ENV]
+                    [--scanner-cmd CMD | --cli-cmd CMD] [--timeout DURATION]
+                    [--provider-env VAR ...] [--max-summary-bytes N]
+                    [--out FILE] [--json]
 
-deeprel verify --cassette FILE [--target DIR|BIN] [--mode buggy|fixed]
-               [--timeout DURATION] [--out FILE] [--json]
-               (also accepts --scan FILE [--candidate ID] to verify a Stage 1 candidate)
+deeprel init-target [--repo DIR] [--kind auto|cli|http|go-test] [--name NAME]
+                    [--out DIR] [--cmd CMD] [--build-cmd CMD] [--pkg PKG]
+                    [--health-url URL] [--http-path PATH] [--http-method METHOD]
+                    [--idempotency-header HEADER] [--state-files SPEC ...]
+                    [--unique-key-field FIELD] [--balance-field FIELD]
+                    [--socket-path PATH] [--lock-path PATH]
+                    [--test-pattern REGEX] [--mode-flag FLAG] [--force] [--json]
 
-deeprel shrink --cassette FILE [--target DIR|BIN] [--mode buggy|fixed]
-               [--max-iters N] [--timeout DURATION]
-               [--out FILE] [--export-schema1 FILE] [--json]
+deeprel verify      --cassette FILE [--target DIR|BIN|MANIFEST] [--mode buggy|fixed]
+                    [--timeout DURATION] [--out FILE] [--json]
+                    (also accepts --scan FILE [--candidate ID] to verify a Stage 1 candidate)
 
-deeprel replay --cassette FILE [--target DIR|BIN] [--mode buggy|fixed]
-               [--timeout DURATION] [--emit-test FILE] [--test-pkg PKG]
-               [--test-name NAME] [--export-schema1 FILE] [--json]
+deeprel shrink      --cassette FILE [--target DIR|BIN|MANIFEST] [--mode buggy|fixed]
+                    [--max-iters N] [--timeout DURATION]
+                    [--out FILE] [--export-schema1 FILE] [--json]
 
-deeprel fix    --target DIR --cassette FILE [--cassette FILE ...]
-               [--provider mock|openai|cli] [--openai-url URL] [--openai-model MODEL]
-               [--openai-key-env ENV] [--cli-cmd CMD] [--test-cmd CMD]
-               [--max-iters N] [--dry-run] [--out FILE] [--json]
+deeprel replay      --cassette FILE [--target DIR|BIN|MANIFEST] [--mode buggy|fixed]
+                    [--timeout DURATION] [--emit-test FILE] [--test-pkg PKG]
+                    [--test-name NAME] [--export-schema1 FILE] [--json]
 
-deeprel report [--scan FILE] [--verdict FILE ...] [--fix FILE] [--out FILE] [--json]
+deeprel fix         --target DIR --cassette FILE [--cassette FILE ...]
+                    [--provider mock|openai|cli] [--openai-url URL] [--openai-model MODEL]
+                    [--openai-key-env ENV] [--cli-cmd CMD] [--test-cmd CMD]
+                    [--max-iters N] [--dry-run] [--out FILE] [--json]
+
+deeprel report      [--scan FILE] [--verdict FILE ...] [--fix FILE] [--out FILE] [--json]
 ```
 
 ### Exit Codes

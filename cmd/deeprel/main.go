@@ -20,6 +20,7 @@ import (
 	"github.com/travisjeffery/deeprel/internal/scan"
 	"github.com/travisjeffery/deeprel/internal/schema"
 	"github.com/travisjeffery/deeprel/internal/shrink"
+	"github.com/travisjeffery/deeprel/internal/target"
 )
 
 const version = "0.1.0"
@@ -57,6 +58,8 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return schema.ExitPass
 	case "scan":
 		return cmdScan(ctx, args[1:], stdout, stderr)
+	case "init-target":
+		return cmdInitTarget(ctx, args[1:], stdout, stderr)
 	case "verify":
 		return cmdVerify(ctx, args[1:], stdout, stderr)
 	case "shrink":
@@ -77,12 +80,13 @@ func usageText() string {
 	return `deeprel — agentic reliability discovery, deterministic fault verification, and hardening harness
 
 Usage:
-  deeprel scan   [--target DIR|FILE] [--include PATTERN ...] [--provider none|mock|openai|cli] [--scanner-cmd CMD] [--out FILE] [--json]
-  deeprel verify (--cassette FILE | --scan FILE [--candidate ID]) [--target DIR|BIN] [--mode buggy|fixed] [--out FILE] [--json]
-  deeprel shrink --cassette FILE [--target DIR|BIN] [--mode buggy|fixed] [--max-iters N] [--out FILE] [--export-schema1 FILE] [--json]
-  deeprel replay --cassette FILE [--target DIR|BIN] [--mode buggy|fixed] [--emit-test FILE] [--export-schema1 FILE] [--out FILE] [--json]
-  deeprel fix    --target DIR --cassette FILE [--provider mock|openai|cli] [--max-iters N] [--dry-run] [--out FILE] [--json]
-  deeprel report [--scan FILE] [--verdict FILE ...] [--fix FILE] [--out FILE] [--json]
+  deeprel scan        [--target DIR|FILE] [--include PATTERN ...] [--provider none|mock|openai|cli] [--scanner-cmd CMD] [--out FILE] [--json]
+  deeprel init-target [--repo DIR] [--kind auto|cli|http|go-test] [--out DIR] [--cmd CMD] [--health-url URL] [--state-files SPEC ...] [--json]
+  deeprel verify      (--cassette FILE | --scan FILE [--candidate ID]) [--target DIR|BIN|MANIFEST] [--mode buggy|fixed] [--out FILE] [--json]
+  deeprel shrink      --cassette FILE [--target DIR|BIN|MANIFEST] [--mode buggy|fixed] [--max-iters N] [--out FILE] [--export-schema1 FILE] [--json]
+  deeprel replay      --cassette FILE [--target DIR|BIN|MANIFEST] [--mode buggy|fixed] [--emit-test FILE] [--export-schema1 FILE] [--out FILE] [--json]
+  deeprel fix         --target DIR --cassette FILE [--provider mock|openai|cli] [--max-iters N] [--dry-run] [--out FILE] [--json]
+  deeprel report      [--scan FILE] [--verdict FILE ...] [--fix FILE] [--out FILE] [--json]
   deeprel version
 
 Exit codes:
@@ -212,13 +216,150 @@ func cmdScan(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	return schema.ExitPass
 }
 
+func cmdInitTarget(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("init-target", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	repoDir := fs.String("repo", ".", "target repository directory to inspect")
+	kind := fs.String("kind", "auto", "target adapter kind: auto, cli, http, or go-test")
+	name := fs.String("name", "", "target name (defaults to repository directory name)")
+	outDir := fs.String("out", "", "output directory for scaffolded manifest and cassettes (defaults to <repo>/.deeprel)")
+	cmdStr := fs.String("cmd", "", "explicit target command argv (quoted tokens, no shell)")
+	buildCmdStr := fs.String("build-cmd", "", "optional offline build command argv (quoted tokens, no shell)")
+	pkgPath := fs.String("pkg", "", "optional Go package path relative to --repo")
+	healthURL := fs.String("health-url", "", "loopback HTTP health URL for http targets (e.g. http://127.0.0.1:${PORT}/healthz)")
+	httpPath := fs.String("http-path", "", "default HTTP workload request path (e.g. /apply)")
+	httpMethod := fs.String("http-method", "", "default HTTP workload request method (default POST)")
+	idemHeader := fs.String("idempotency-header", "", "HTTP idempotency header name (default Idempotency-Key)")
+	var stateFiles stringList
+	fs.Var(&stateFiles, "state-files", "durable state file spec path[:format[:key]] (repeatable or comma-separated)")
+	uniqueKeyField := fs.String("unique-key-field", "", "default JSON/JSONL unique key field for idempotency checks")
+	balanceField := fs.String("balance-field", "", "default JSON numeric balance field for idempotency checks")
+	socketPath := fs.String("socket-path", "", "optional sandbox-relative Unix socket path for stale_socket checks")
+	lockPath := fs.String("lock-path", "", "optional sandbox-relative lockfile path for stale_lock checks")
+	testPattern := fs.String("test-pattern", "", "default -test.run regex pattern for go-test targets")
+	modeFlag := fs.String("mode-flag", "", "optional CLI flag name for buggy/fixed mode overrides (e.g. --mode)")
+	force := fs.Bool("force", false, "overwrite existing scaffolded files in --out")
+	asJSON := fs.Bool("json", false, "emit InitTargetReport JSON to stdout")
+
+	if err := fs.Parse(args); err != nil {
+		return schema.ExitError
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "deeprel init-target: unexpected positional arguments: %v\n", fs.Args())
+		return schema.ExitError
+	}
+
+	var cmdArgv, buildArgv []string
+	var err error
+	if strings.TrimSpace(*cmdStr) != "" {
+		cmdArgv, err = target.SplitArgv(*cmdStr)
+		if err != nil {
+			fmt.Fprintf(stderr, "deeprel init-target: invalid --cmd: %v\n", err)
+			return schema.ExitError
+		}
+	}
+	if strings.TrimSpace(*buildCmdStr) != "" {
+		buildArgv, err = target.SplitArgv(*buildCmdStr)
+		if err != nil {
+			fmt.Fprintf(stderr, "deeprel init-target: invalid --build-cmd: %v\n", err)
+			return schema.ExitError
+		}
+	}
+
+	rep, err := target.Init(ctx, target.InitOptions{
+		RepoDir:        *repoDir,
+		Kind:           *kind,
+		Name:           *name,
+		OutDir:         *outDir,
+		Cmd:            cmdArgv,
+		BuildCmd:       buildArgv,
+		Pkg:            *pkgPath,
+		HealthURL:      *healthURL,
+		HTTPPath:       *httpPath,
+		HTTPMethod:     *httpMethod,
+		IdemHeader:     *idemHeader,
+		StateFiles:     stateFiles,
+		UniqueKeyField: *uniqueKeyField,
+		BalanceField:   *balanceField,
+		SocketPath:     *socketPath,
+		LockPath:       *lockPath,
+		TestPattern:    *testPattern,
+		ModeFlag:       *modeFlag,
+		Force:          *force,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "deeprel init-target: %v\n", err)
+		return schema.ExitError
+	}
+
+	if err := writeOutput(stdout, *asJSON, rep, func() []byte { return report.FormatInitTargetText(rep) }); err != nil {
+		fmt.Fprintf(stderr, "deeprel init-target: output write error: %v\n", err)
+		return schema.ExitError
+	}
+	return schema.ExitPass
+}
+
+type preparedRunner struct {
+	classic  *sandbox.PreparedTarget
+	manifest *target.Prepared
+}
+
+func prepareRunner(ctx context.Context, targetPath string) (*preparedRunner, error) {
+	if _, isManifest := target.IsManifestTarget(targetPath); isManifest {
+		m, absManifest, err := target.LoadManifest(targetPath)
+		if err != nil {
+			return nil, err
+		}
+		prep, err := target.Prepare(ctx, m, absManifest)
+		if err != nil {
+			return nil, err
+		}
+		return &preparedRunner{manifest: prep}, nil
+	}
+	prep, err := sandbox.PrepareTarget(ctx, targetPath)
+	if err != nil {
+		return nil, err
+	}
+	return &preparedRunner{classic: prep}, nil
+}
+
+func (r *preparedRunner) Close() error {
+	if r == nil {
+		return nil
+	}
+	if r.manifest != nil {
+		return r.manifest.Close()
+	}
+	if r.classic != nil {
+		return r.classic.Close()
+	}
+	return nil
+}
+
+func (r *preparedRunner) Evaluate(ctx context.Context, c *schema.Cassette, mode string, timeout time.Duration) schema.Verdict {
+	if r.manifest != nil {
+		res := target.Execute(ctx, r.manifest, c, target.RunOptions{
+			Mode:        mode,
+			StepTimeout: timeout,
+		})
+		evalCas := target.EffectiveCassetteForOracle(c, r.manifest.Manifest)
+		return oracle.Evaluate(evalCas, res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+	}
+	res := sandbox.Execute(ctx, c, sandbox.RunOptions{
+		Target:      r.classic,
+		Mode:        mode,
+		StepTimeout: timeout,
+	})
+	return oracle.Evaluate(c, res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+}
+
 func cmdVerify(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cassettePath := fs.String("cassette", "", "path to Cassette v1 or Schema 1 JSON file")
 	scanPath := fs.String("scan", "", "optional Stage 1 scan JSON file to verify a candidate from")
 	candidateID := fs.String("candidate", "", "candidate ID inside --scan report (defaults to first with schedule)")
-	targetFlag := fs.String("target", "", "target Go package directory or executable binary")
+	targetFlag := fs.String("target", "", "target Go package directory, executable binary, or deeprel-target.json manifest")
 	modeFlag := fs.String("mode", "", "target mode override (e.g. buggy or fixed)")
 	timeoutFlag := fs.Duration("timeout", sandbox.DefaultStepTimeout, "per-step subprocess timeout")
 	outFile := fs.String("out", "", "optional path to write Verdict JSON")
@@ -241,18 +382,13 @@ func cmdVerify(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		return emitErrorVerdict(stdout, stderr, *asJSON, *outFile, errors.New("verify requires --target or cassette.target.path"))
 	}
 
-	prepared, err := sandbox.PrepareTarget(ctx, targetPath)
+	runner, err := prepareRunner(ctx, targetPath)
 	if err != nil {
 		return emitErrorVerdict(stdout, stderr, *asJSON, *outFile, err)
 	}
-	defer prepared.Close()
+	defer runner.Close()
 
-	res := sandbox.Execute(ctx, c, sandbox.RunOptions{
-		Target:      prepared,
-		Mode:        *modeFlag,
-		StepTimeout: *timeoutFlag,
-	})
-	verdict := oracle.Evaluate(c, res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+	verdict := runner.Evaluate(ctx, c, *modeFlag, *timeoutFlag)
 
 	if *outFile != "" {
 		raw, err := json.MarshalIndent(verdict, "", "  ")
@@ -277,7 +413,7 @@ func cmdShrink(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	fs := flag.NewFlagSet("shrink", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cassettePath := fs.String("cassette", "", "path to Cassette v1 or Schema 1 JSON file")
-	targetFlag := fs.String("target", "", "target Go package directory or executable binary")
+	targetFlag := fs.String("target", "", "target Go package directory, executable binary, or deeprel-target.json manifest")
 	modeFlag := fs.String("mode", "", "target mode override (e.g. buggy or fixed)")
 	maxIters := fs.Int("max-iters", shrink.DefaultMaxEvaluations, "maximum deterministic shrink evaluations")
 	timeoutFlag := fs.Duration("timeout", sandbox.DefaultStepTimeout, "per-step subprocess timeout")
@@ -304,21 +440,16 @@ func cmdShrink(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		return emitErrorVerdict(stdout, stderr, *asJSON, "", errors.New("shrink requires --target or cassette.target.path"))
 	}
 
-	prepared, err := sandbox.PrepareTarget(ctx, targetPath)
+	runner, err := prepareRunner(ctx, targetPath)
 	if err != nil {
 		return emitErrorVerdict(stdout, stderr, *asJSON, "", err)
 	}
-	defer prepared.Close()
+	defer runner.Close()
 
 	eval := func(evalCtx context.Context, steps []schema.Step) schema.Verdict {
 		cand := *c
 		cand.Steps = steps
-		res := sandbox.Execute(evalCtx, &cand, sandbox.RunOptions{
-			Target:      prepared,
-			Mode:        *modeFlag,
-			StepTimeout: *timeoutFlag,
-		})
-		return oracle.Evaluate(&cand, res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+		return runner.Evaluate(evalCtx, &cand, *modeFlag, *timeoutFlag)
 	}
 
 	sres, err := shrink.Minimize(ctx, c, eval, shrink.Options{MaxEvaluations: *maxIters})
@@ -361,7 +492,7 @@ func cmdReplay(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	fs := flag.NewFlagSet("replay", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cassettePath := fs.String("cassette", "", "path to Cassette v1 or Schema 1 JSON file")
-	targetFlag := fs.String("target", "", "target Go package directory or executable binary")
+	targetFlag := fs.String("target", "", "target Go package directory, executable binary, or deeprel-target.json manifest")
 	modeFlag := fs.String("mode", "", "target mode override (e.g. buggy or fixed)")
 	timeoutFlag := fs.Duration("timeout", sandbox.DefaultStepTimeout, "per-step subprocess timeout")
 	emitTest := fs.String("emit-test", "", "optional path to emit a compilable Go regression test")
@@ -391,18 +522,13 @@ func cmdReplay(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		return emitErrorVerdict(stdout, stderr, *asJSON, *outFile, errors.New("replay requires --target or cassette.target.path"))
 	}
 
-	prepared, err := sandbox.PrepareTarget(ctx, targetPath)
+	runner, err := prepareRunner(ctx, targetPath)
 	if err != nil {
 		return emitErrorVerdict(stdout, stderr, *asJSON, *outFile, err)
 	}
-	defer prepared.Close()
+	defer runner.Close()
 
-	res := sandbox.Execute(ctx, c, sandbox.RunOptions{
-		Target:      prepared,
-		Mode:        *modeFlag,
-		StepTimeout: *timeoutFlag,
-	})
-	verdict := oracle.Evaluate(c, res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+	verdict := runner.Evaluate(ctx, c, *modeFlag, *timeoutFlag)
 
 	if *exportS1 != "" {
 		rawS1, err := schema.ExportSchema1(c)

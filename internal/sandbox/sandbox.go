@@ -354,19 +354,56 @@ func Execute(ctx context.Context, c *schema.Cassette, opts RunOptions) RunResult
 
 			case fault.KindPartialWrite:
 				if st.At == "" && st.Path != "" {
-					if err := fault.InjectTruncate(stateDir, st.Path, st.Bytes); err != nil {
-						return finish(RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
+					if st.Value != "" {
+						if err := fault.InjectTornAppend(stateDir, st.Path, st.Value); err != nil {
+							return finish(RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
+						}
+						faultsApplied = append(faultsApplied, schema.FaultEvent{
+							StepIndex: idx,
+							Kind:      fault.KindPartialWrite,
+							Path:      st.Path,
+							Triggered: true,
+							Detail:    fmt.Sprintf("appended %d torn byte(s) to %s", len(st.Value), st.Path),
+						})
+					} else {
+						if err := fault.InjectTruncate(stateDir, st.Path, st.Bytes); err != nil {
+							return finish(RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
+						}
+						faultsApplied = append(faultsApplied, schema.FaultEvent{
+							StepIndex: idx,
+							Kind:      fault.KindPartialWrite,
+							Path:      st.Path,
+							Triggered: true,
+							Detail:    fmt.Sprintf("injected on-disk partial write (%d bytes) to %s", st.Bytes, st.Path),
+						})
 					}
-					faultsApplied = append(faultsApplied, schema.FaultEvent{
-						StepIndex: idx,
-						Kind:      fault.KindPartialWrite,
-						Path:      st.Path,
-						Triggered: true,
-						Detail:    fmt.Sprintf("injected on-disk partial write (%d bytes) to %s", st.Bytes, st.Path),
-					})
 				} else {
 					armFault(idx, st)
 				}
+
+			case fault.KindStaleSocket:
+				if _, err := fault.InjectStaleSocket(stateDir, st.Path); err != nil {
+					return finish(RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
+				}
+				faultsApplied = append(faultsApplied, schema.FaultEvent{
+					StepIndex: idx,
+					Kind:      fault.KindStaleSocket,
+					Path:      st.Path,
+					Triggered: true,
+					Detail:    fmt.Sprintf("created stale unix socket at %s", st.Path),
+				})
+
+			case fault.KindStaleLock:
+				if _, err := fault.InjectStaleLock(stateDir, st.Path, st.Value); err != nil {
+					return finish(RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
+				}
+				faultsApplied = append(faultsApplied, schema.FaultEvent{
+					StepIndex: idx,
+					Kind:      fault.KindStaleLock,
+					Path:      st.Path,
+					Triggered: true,
+					Detail:    fmt.Sprintf("created stale lockfile at %s", st.Path),
+				})
 
 			case fault.KindReadOnlyDir:
 				ro, err := fault.InjectReadOnlyDir(stateDir, st.Path)

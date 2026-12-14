@@ -305,3 +305,147 @@ func TestStrictReportParsersAndBoundedFileRead(t *testing.T) {
 		t.Fatalf("expected ReadFileBounded exact size to succeed, got len=%d err=%v", len(got), err)
 	}
 }
+
+func TestTargetManifestStrictParsingAndSchema1StaleTokens(t *testing.T) {
+	// Schema 1 compact tokens for stale_socket and stale_lock round-trip cleanly.
+	rawS1 := []byte(`{"schema":1,"steps":["fault:stale_socket:app.sock","fault:stale_lock:app.lock:999999","start"]}`)
+	c, err := ParseSchema1(rawS1)
+	if err != nil {
+		t.Fatalf("ParseSchema1 stale tokens: %v", err)
+	}
+	if len(c.Steps) != 3 ||
+		c.Steps[0].Kind != "stale_socket" || c.Steps[0].Path != "app.sock" ||
+		c.Steps[1].Kind != "stale_lock" || c.Steps[1].Path != "app.lock" || c.Steps[1].Value != "999999" {
+		t.Fatalf("unexpected stale token parse: %+v", c.Steps)
+	}
+
+	// Valid HTTP manifest round-trips cleanly.
+	m := &TargetManifest{
+		Schema:  1,
+		Kind:    "deeprel-target",
+		Name:    "demo-http",
+		Adapter: TargetAdapterHTTP,
+		WorkDir: ".",
+		Build: &TargetBuildSpec{
+			Cmd: []string{"go", "build", "-buildvcs=false", "-o", "${BIN}", "."},
+		},
+		Command:    []string{"${BIN}"},
+		SocketPath: "demo.sock",
+		LockPath:   "demo.lock",
+		HTTP: &TargetHTTPSpec{
+			HealthURL:         "http://127.0.0.1:${PORT}/healthz",
+			DefaultMethod:     "POST",
+			DefaultPath:       "/apply",
+			IdempotencyHeader: "Idempotency-Key",
+		},
+		StateFiles: []TargetStateFile{
+			{Path: "events.jsonl", Format: "jsonl", Required: true, UniqueKeyField: "id"},
+		},
+		Oracle: &OracleSpec{
+			Invariant:             "target_contract",
+			RequireFaultTriggered: true,
+		},
+	}
+	rawM, err := MarshalTargetManifest(m)
+	if err != nil {
+		t.Fatalf("MarshalTargetManifest: %v", err)
+	}
+	parsed, err := ParseTargetManifest(rawM)
+	if err != nil {
+		t.Fatalf("ParseTargetManifest: %v", err)
+	}
+	if parsed.Name != m.Name || parsed.Adapter != m.Adapter || len(parsed.StateFiles) != 1 {
+		t.Fatalf("unexpected parsed manifest: %+v", parsed)
+	}
+
+	// Explicit empty step_templates.args:[] MUST survive MarshalTargetManifest -> ParseTargetManifest round-trip,
+	// while omitted args (nil) stays omitted/nil.
+	mTpl := &TargetManifest{
+		Schema:  1,
+		Kind:    "deeprel-target",
+		Name:    "tpl-args-test",
+		Adapter: TargetAdapterCLI,
+		Command: []string{"/bin/true"},
+		StepTemplates: map[string]TargetStepTemplate{
+			"*":       {Args: []string{}},
+			"omitted": {Method: "POST"},
+		},
+	}
+	rawTpl, err := MarshalTargetManifest(mTpl)
+	if err != nil {
+		t.Fatalf("MarshalTargetManifest(tpl): %v", err)
+	}
+	if !strings.Contains(string(rawTpl), `"args": []`) {
+		t.Fatalf("expected marshaled manifest to preserve explicit empty args:[], got:\n%s", string(rawTpl))
+	}
+	parsedTpl, err := ParseTargetManifest(rawTpl)
+	if err != nil {
+		t.Fatalf("ParseTargetManifest(tpl): %v", err)
+	}
+	if parsedTpl.StepTemplates["*"].Args == nil || len(parsedTpl.StepTemplates["*"].Args) != 0 {
+		t.Fatalf("expected non-nil empty Args slice for '*', got %#v", parsedTpl.StepTemplates["*"].Args)
+	}
+	if parsedTpl.StepTemplates["omitted"].Args != nil {
+		t.Fatalf("expected nil Args slice for 'omitted', got %#v", parsedTpl.StepTemplates["omitted"].Args)
+	}
+
+	// Fail-closed invalid target manifests.
+	badManifests := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "duplicate_key",
+			raw:  `{"schema":1,"kind":"deeprel-target","name":"a","name":"b","adapter":"cli","command":["/bin/true"]}`,
+			want: "duplicate JSON key",
+		},
+		{
+			name: "unknown_field",
+			raw:  `{"schema":1,"kind":"deeprel-target","name":"a","adapter":"cli","command":["/bin/true"],"extra":1}`,
+			want: "unknown field",
+		},
+		{
+			name: "wrong_case",
+			raw:  `{"schema":1,"kind":"deeprel-target","Name":"a","adapter":"cli","command":["/bin/true"]}`,
+			want: "unknown field",
+		},
+		{
+			name: "non_loopback_http",
+			raw:  `{"schema":1,"kind":"deeprel-target","name":"a","adapter":"http","command":["/bin/true"],"http":{"health_url":"http://example.com/healthz"}}`,
+			want: "must target loopback",
+		},
+		{
+			name: "https_rejected",
+			raw:  `{"schema":1,"kind":"deeprel-target","name":"a","adapter":"http","command":["/bin/true"],"http":{"health_url":"https://127.0.0.1:8080/healthz"}}`,
+			want: "unsupported scheme",
+		},
+		{
+			name: "state_file_traversal",
+			raw:  `{"schema":1,"kind":"deeprel-target","name":"a","adapter":"cli","command":["/bin/true"],"state_files":[{"path":"../etc/passwd"}]}`,
+			want: "parent traversal",
+		},
+		{
+			name: "socket_traversal",
+			raw:  `{"schema":1,"kind":"deeprel-target","name":"a","adapter":"cli","command":["/bin/true"],"socket_path":"../bad.sock"}`,
+			want: "parent traversal",
+		},
+		{
+			name: "bin_without_build",
+			raw:  `{"schema":1,"kind":"deeprel-target","name":"a","adapter":"cli","command":["${BIN}"]}`,
+			want: "without build.cmd",
+		},
+		{
+			name: "http_block_on_cli",
+			raw:  `{"schema":1,"kind":"deeprel-target","name":"a","adapter":"cli","command":["/bin/true"],"http":{"health_url":"http://127.0.0.1:8080/healthz"}}`,
+			want: "only valid for adapter",
+		},
+	}
+	for _, tc := range badManifests {
+		t.Run("bad_manifest_"+tc.name, func(t *testing.T) {
+			if _, err := ParseTargetManifest([]byte(tc.raw)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+}

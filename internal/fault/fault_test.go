@@ -2,8 +2,11 @@ package fault
 
 import (
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -143,5 +146,72 @@ func TestMakeBrokenPipeReturnsEPIPE(t *testing.T) {
 	}
 	if !errors.Is(err, syscall.EPIPE) {
 		t.Fatalf("expected syscall.EPIPE, got %v", err)
+	}
+}
+
+func TestInjectStaleSocketLockAndTornAppend(t *testing.T) {
+	dir, err := os.MkdirTemp("", "dr-ft-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+
+	// Stale Unix socket creates a real dead S_IFSOCK inode that refuses connections.
+	sockPath, err := InjectStaleSocket(dir, "run/service.sock")
+	if err != nil {
+		t.Fatalf("InjectStaleSocket: %v", err)
+	}
+	fi, err := os.Lstat(sockPath)
+	if err != nil {
+		t.Fatalf("stat stale socket: %v", err)
+	}
+	if fi.Mode()&os.ModeSocket == 0 {
+		t.Fatalf("expected ModeSocket on %s, got %v", sockPath, fi.Mode())
+	}
+	if conn, dialErr := net.Dial("unix", sockPath); dialErr == nil {
+		_ = conn.Close()
+		t.Fatal("expected dialing stale socket to fail, got active connection")
+	}
+	if _, err := InjectStaleSocket(dir, "../escape.sock"); err == nil {
+		t.Fatal("expected InjectStaleSocket to reject path traversal")
+	}
+
+	// Stale lockfile defaults to a verified dead PID.
+	lockPath, err := InjectStaleLock(dir, "locks/worker.lock", "")
+	if err != nil {
+		t.Fatalf("InjectStaleLock: %v", err)
+	}
+	rawLock, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatalf("read stale lock: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(rawLock)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("expected numeric dead PID in stale lock, got %q", string(rawLock))
+	}
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("expected dead PID (%d) to return ESRCH, got %v", pid, err)
+	}
+	if _, err := InjectStaleLock(dir, "../escape.lock", "1"); err == nil {
+		t.Fatal("expected InjectStaleLock to reject path traversal")
+	}
+
+	// Torn append writes partial bytes without newline.
+	logPath := filepath.Join(dir, "events.jsonl")
+	if err := os.WriteFile(logPath, []byte("{\"id\":\"1\"}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := InjectTornAppend(dir, "events.jsonl", "{\"id\":\"2"); err != nil {
+		t.Fatalf("InjectTornAppend: %v", err)
+	}
+	got, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "{\"id\":\"1\"}\n{\"id\":\"2" {
+		t.Fatalf("unexpected torn file contents: %q", string(got))
+	}
+	if err := InjectTornAppend(dir, "../escape.jsonl", "x"); err == nil {
+		t.Fatal("expected InjectTornAppend to reject path traversal")
 	}
 }

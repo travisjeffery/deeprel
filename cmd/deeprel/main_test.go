@@ -653,3 +653,628 @@ func TestReviewRegressionControlsCLI(t *testing.T) {
 		}
 	})
 }
+
+func TestInitTargetAndGenericAdaptersCLIE2E(t *testing.T) {
+	bin := buildDeeprelBinary(t)
+	work := t.TempDir()
+
+	// 1. Synthetic Go CLI repo: init-target -> verify (buggy=1, fixed=0) -> shrink (1-minimal + Schema 1) -> replay -> emit-test!
+	t.Run("cli_init_verify_shrink_replay_emit_test", func(t *testing.T) {
+		repo := filepath.Join(work, "cli-repo")
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.com/e2ecli\n\ngo 1.24\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cliSrc := `package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+)
+
+type rec struct {
+	ID    string ` + "`json:\"id\"`" + `
+	Value string ` + "`json:\"value\"`" + `
+}
+
+func main() {
+	mode := flag.String("mode", "buggy", "mode")
+	op := flag.String("op", "apply", "op")
+	key := flag.String("key", "", "key")
+	val := flag.String("value", "", "value")
+	flag.Parse()
+
+	dir := os.Getenv("DEEPREL_STATE_DIR")
+	if dir == "" {
+		dir = "."
+	}
+	if *op != "apply" {
+		return
+	}
+	lockPath := filepath.Join(dir, "app.lock")
+	if raw, err := os.ReadFile(lockPath); err == nil {
+		if *mode == "buggy" {
+			fmt.Fprintln(os.Stderr, "lock exists")
+			os.Exit(1)
+		}
+		pid, convErr := strconv.Atoi(strings.TrimSpace(string(raw)))
+		if convErr != nil || pid <= 0 || errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+			_ = os.Remove(lockPath)
+		}
+	}
+	_ = os.WriteFile(lockPath, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o644)
+	defer os.Remove(lockPath)
+
+	logPath := filepath.Join(dir, "events.jsonl")
+	if *mode == "fixed" {
+		if raw, err := os.ReadFile(logPath); err == nil {
+			var keep []string
+			for _, line := range strings.Split(string(raw), "\n") {
+				s := strings.TrimSpace(line)
+				if s == "" {
+					continue
+				}
+				var r rec
+				if json.Unmarshal([]byte(s), &r) == nil && r.ID != "" {
+					keep = append(keep, s)
+				}
+			}
+			_ = os.WriteFile(logPath, []byte(strings.Join(keep, "\n")+"\n"), 0o644)
+		}
+	}
+	seen := map[string]bool{}
+	if f, err := os.Open(logPath); err == nil {
+		sc := bufio.NewScanner(f)
+		for sc.Scan() {
+			var r rec
+			if json.Unmarshal([]byte(strings.TrimSpace(sc.Text())), &r) == nil && r.ID != "" {
+				seen[r.ID] = true
+			}
+		}
+		_ = f.Close()
+	}
+	if *mode == "fixed" && seen[*key] {
+		return
+	}
+	line, _ := json.Marshal(rec{ID: *key, Value: *val})
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	_, _ = f.Write(append(line, '\n'))
+	_ = f.Sync()
+	_ = f.Close()
+}
+`
+		if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte(cliSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		outDir := filepath.Join(work, "cli-scaffold")
+		stdout, stderr, code := runBin(t, bin, "init-target",
+			"--repo", repo,
+			"--out", outDir,
+			"--state-files", "events.jsonl:jsonl:id",
+			"--lock-path", "app.lock",
+			"--json",
+		)
+		if code != schema.ExitPass {
+			t.Fatalf("init-target cli expected exit 0, got %d: stderr=%s stdout=%s", code, stderr, stdout)
+		}
+		initRep, err := schema.ParseInitTargetReport([]byte(stdout))
+		if err != nil {
+			t.Fatalf("ParseInitTargetReport: %v", err)
+		}
+		if initRep.Adapter != schema.TargetAdapterCLI || initRep.DetectedFrom != "go-main-cli" {
+			t.Fatalf("unexpected init report: %+v", initRep)
+		}
+
+		// Verify all generated starter cassettes against both buggy (exit 1) and fixed (exit 0) via --target <outDir>!
+		for _, casName := range []string{"duplicate-retry.json", "partial-write.json", "stale-lock.json"} {
+			casPath := filepath.Join(outDir, "cassettes", casName)
+			_, stderr, code = runBin(t, bin, "verify", "--target", outDir, "--cassette", casPath, "--mode", "buggy", "--json")
+			if code != schema.ExitConfirmed {
+				t.Fatalf("verify %s buggy expected exit 1, got %d (stderr=%s)", casName, code, stderr)
+			}
+			_, stderr, code = runBin(t, bin, "verify", "--target", outDir, "--cassette", casPath, "--mode", "fixed", "--json")
+			if code != schema.ExitPass {
+				t.Fatalf("verify %s fixed expected exit 0, got %d (stderr=%s)", casName, code, stderr)
+			}
+		}
+
+		// Shrink a bloated cassette -> 1-minimal + Schema 1 export + replay + emit-test!
+		bloatedPath := filepath.Join(work, "cli-bloated.json")
+		rawBloated, _ := schema.MarshalCassette(&schema.Cassette{
+			Schema: 1,
+			ID:     "cli-bloated",
+			Oracle: &schema.OracleSpec{Invariant: "target_contract", RequireFaultTriggered: true},
+			Steps: []schema.Step{
+				{Op: "noop"},
+				{Op: "apply", Key: "noise", Value: "1"},
+				{Op: "apply", Key: "req-1", Value: "100"},
+				{Op: "fault", Kind: "duplicate", Count: 2},
+				{Op: "noop"},
+			},
+		})
+		if err := os.WriteFile(bloatedPath, rawBloated, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		shrunkPath := filepath.Join(work, "cli-shrunk.json")
+		schema1Path := filepath.Join(work, "cli-schema1.json")
+		stdout, stderr, code = runBin(t, bin, "shrink",
+			"--target", initRep.ManifestPath,
+			"--cassette", bloatedPath,
+			"--mode", "buggy",
+			"--out", shrunkPath,
+			"--export-schema1", schema1Path,
+			"--json",
+		)
+		if code != schema.ExitConfirmed {
+			t.Fatalf("shrink cli expected exit 1, got %d: stderr=%s stdout=%s", code, stderr, stdout)
+		}
+		verdict, err := schema.ParseVerdict([]byte(stdout))
+		if err != nil {
+			t.Fatalf("ParseVerdict shrink: %v", err)
+		}
+		if verdict.Shrink == nil || !verdict.Shrink.OneMinimal || verdict.Shrink.ShrunkSteps != 2 {
+			t.Fatalf("expected 1-minimal 2-step shrink stats, got %+v", verdict.Shrink)
+		}
+
+		// Exported Schema 1 replays deterministically against manifest target: buggy=1, fixed=0.
+		_, stderr, code = runBin(t, bin, "replay", "--target", initRep.ManifestPath, "--cassette", schema1Path, "--mode", "buggy", "--json")
+		if code != schema.ExitConfirmed {
+			t.Fatalf("replay Schema 1 buggy expected exit 1, got %d (stderr=%s)", code, stderr)
+		}
+		_, stderr, code = runBin(t, bin, "replay", "--target", initRep.ManifestPath, "--cassette", schema1Path, "--mode", "fixed", "--json")
+		if code != schema.ExitPass {
+			t.Fatalf("replay Schema 1 fixed expected exit 0, got %d (stderr=%s)", code, stderr)
+		}
+
+		// Emitted Go regression test compiles, fails on buggy, passes on fixed!
+		reproMod := filepath.Join(work, "cli-repro-mod")
+		if err := os.MkdirAll(reproMod, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(reproMod, "go.mod"), []byte("module example.com/clirepro\n\ngo 1.24\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		emittedTest := filepath.Join(reproMod, "cli_regression_test.go")
+		_, stderr, code = runBin(t, bin, "replay", "--target", initRep.ManifestPath, "--cassette", shrunkPath, "--mode", "buggy",
+			"--emit-test", emittedTest, "--test-pkg", "clirepro_test", "--json")
+		if code != schema.ExitConfirmed {
+			t.Fatalf("replay --emit-test expected exit 1, got %d (stderr=%s)", code, stderr)
+		}
+		goTestBuggy := exec.Command("go", "test", "-count=1", "-v", "./...")
+		goTestBuggy.Dir = reproMod
+		goTestBuggy.Env = append(os.Environ(), "GOPROXY=off", "GOSUMDB=off", "DEEPREL_BIN="+bin, "DEEPREL_TARGET="+initRep.ManifestPath, "DEEPREL_MODE=buggy")
+		if out, err := goTestBuggy.CombinedOutput(); err == nil || !strings.Contains(string(out), "reliability regression reproduced") {
+			t.Fatalf("expected emitted test to fail reproducing regression on buggy, err=%v out=%s", err, string(out))
+		}
+		goTestFixed := exec.Command("go", "test", "-count=1", "-v", "./...")
+		goTestFixed.Dir = reproMod
+		goTestFixed.Env = append(os.Environ(), "GOPROXY=off", "GOSUMDB=off", "DEEPREL_BIN="+bin, "DEEPREL_TARGET="+initRep.ManifestPath, "DEEPREL_MODE=fixed")
+		if out, err := goTestFixed.CombinedOutput(); err != nil {
+			t.Fatalf("expected emitted test to pass on fixed, err=%v out=%s", err, string(out))
+		}
+	})
+
+	// 2. Synthetic Go HTTP repo: auto-detected HTTP -> init-target -> verify -> shrink -> Schema 1 replay.
+	t.Run("http_init_verify_shrink_replay", func(t *testing.T) {
+		repo := filepath.Join(work, "http-repo")
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.com/e2ehttp\n\ngo 1.24\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		httpSrc := `package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"flag"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+)
+
+type reqBody struct {
+	Key   string ` + "`json:\"key\"`" + `
+	Value string ` + "`json:\"value\"`" + `
+}
+
+type rec struct {
+	ID    string ` + "`json:\"id\"`" + `
+	Value string ` + "`json:\"value\"`" + `
+}
+
+func main() {
+	mode := flag.String("mode", "buggy", "mode")
+	flag.Parse()
+
+	dir := os.Getenv("DEEPREL_STATE_DIR")
+	if dir == "" {
+		dir = "."
+	}
+	logPath := filepath.Join(dir, "events.jsonl")
+	if *mode == "fixed" {
+		if raw, err := os.ReadFile(logPath); err == nil {
+			var keep []string
+			for _, line := range strings.Split(string(raw), "\n") {
+				s := strings.TrimSpace(line)
+				if s == "" {
+					continue
+				}
+				var r rec
+				if json.Unmarshal([]byte(s), &r) == nil && r.ID != "" {
+					keep = append(keep, s)
+				}
+			}
+			_ = os.WriteFile(logPath, []byte(strings.Join(keep, "\n")+"\n"), 0o644)
+		}
+	}
+
+	var mu sync.Mutex
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/apply", func(w http.ResponseWriter, r *http.Request) {
+		var body reqBody
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		key := body.Key
+		if h := r.Header.Get("Idempotency-Key"); h != "" {
+			key = h
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		seen := map[string]bool{}
+		if f, err := os.Open(logPath); err == nil {
+			sc := bufio.NewScanner(f)
+			for sc.Scan() {
+				var r rec
+				if json.Unmarshal([]byte(strings.TrimSpace(sc.Text())), &r) == nil && r.ID != "" {
+					seen[r.ID] = true
+				}
+			}
+			_ = f.Close()
+		}
+		if *mode == "fixed" && seen[key] {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		line, _ := json.Marshal(rec{ID: key, Value: body.Value})
+		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_, _ = f.Write(append(line, '\n'))
+		_ = f.Sync()
+		_ = f.Close()
+		w.WriteHeader(http.StatusOK)
+	})
+	_ = http.ListenAndServe(os.Getenv("ADDR"), mux)
+}
+`
+		if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte(httpSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		outDir := filepath.Join(work, "http-scaffold")
+		stdout, stderr, code := runBin(t, bin, "init-target",
+			"--repo", repo,
+			"--out", outDir,
+			"--state-files", "events.jsonl:jsonl:id",
+			"--json",
+		)
+		if code != schema.ExitPass {
+			t.Fatalf("init-target http expected exit 0, got %d: stderr=%s stdout=%s", code, stderr, stdout)
+		}
+		initRep, err := schema.ParseInitTargetReport([]byte(stdout))
+		if err != nil {
+			t.Fatalf("ParseInitTargetReport http: %v", err)
+		}
+		if initRep.Adapter != schema.TargetAdapterHTTP || initRep.DetectedFrom != "go-main-http" {
+			t.Fatalf("unexpected http init report: %+v", initRep)
+		}
+
+		for _, casName := range []string{"duplicate-retry.json", "partial-write.json"} {
+			casPath := filepath.Join(outDir, "cassettes", casName)
+			_, stderr, code = runBin(t, bin, "verify", "--target", initRep.ManifestPath, "--cassette", casPath, "--mode", "buggy", "--json")
+			if code != schema.ExitConfirmed {
+				t.Fatalf("http verify %s buggy expected exit 1, got %d (stderr=%s)", casName, code, stderr)
+			}
+			_, stderr, code = runBin(t, bin, "verify", "--target", initRep.ManifestPath, "--cassette", casPath, "--mode", "fixed", "--json")
+			if code != schema.ExitPass {
+				t.Fatalf("http verify %s fixed expected exit 0, got %d (stderr=%s)", casName, code, stderr)
+			}
+		}
+
+		s1Path := filepath.Join(work, "http-schema1.json")
+		stdout, stderr, code = runBin(t, bin, "shrink",
+			"--target", initRep.ManifestPath,
+			"--cassette", filepath.Join(outDir, "cassettes", "partial-write.json"),
+			"--mode", "buggy",
+			"--export-schema1", s1Path,
+			"--json",
+		)
+		if code != schema.ExitConfirmed {
+			t.Fatalf("http shrink expected exit 1, got %d (stderr=%s stdout=%s)", code, stderr, stdout)
+		}
+		_, stderr, code = runBin(t, bin, "replay", "--target", initRep.ManifestPath, "--cassette", s1Path, "--mode", "buggy", "--json")
+		if code != schema.ExitConfirmed {
+			t.Fatalf("http Schema 1 buggy expected exit 1, got %d (stderr=%s)", code, stderr)
+		}
+		_, stderr, code = runBin(t, bin, "replay", "--target", initRep.ManifestPath, "--cassette", s1Path, "--mode", "fixed", "--json")
+		if code != schema.ExitPass {
+			t.Fatalf("http Schema 1 fixed expected exit 0, got %d (stderr=%s)", code, stderr)
+		}
+	})
+
+	// 3. Synthetic Go test-only repo: auto-detected go-test -> init-target -> verify -> shrink -> Schema 1 replay.
+	t.Run("go_test_init_verify_shrink_replay", func(t *testing.T) {
+		repo := filepath.Join(work, "gotest-repo")
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.com/e2egotest\n\ngo 1.24\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		testSrc := `package e2egotest
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestRecoverStore(t *testing.T) {
+	dir := os.Getenv("DEEPREL_STATE_DIR")
+	if dir == "" {
+		dir = t.TempDir()
+	}
+	mode := os.Getenv("DEEPREL_MODE")
+	if mode == "" {
+		mode = "buggy"
+	}
+	p := filepath.Join(dir, "store.json")
+	var doc map[string]int
+	if raw, err := os.ReadFile(p); err == nil {
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			if mode != "fixed" {
+				t.Fatalf("corrupted store.json: %v", err)
+			}
+			doc = map[string]int{}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if doc == nil {
+		doc = map[string]int{}
+	}
+	doc["count"]++
+	out, _ := json.Marshal(doc)
+	if err := os.WriteFile(p, out, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+`
+		if err := os.WriteFile(filepath.Join(repo, "store_test.go"), []byte(testSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		outDir := filepath.Join(work, "gotest-scaffold")
+		stdout, stderr, code := runBin(t, bin, "init-target",
+			"--repo", repo,
+			"--out", outDir,
+			"--state-files", "store.json:json",
+			"--json",
+		)
+		if code != schema.ExitPass {
+			t.Fatalf("init-target go-test expected exit 0, got %d: stderr=%s stdout=%s", code, stderr, stdout)
+		}
+		initRep, err := schema.ParseInitTargetReport([]byte(stdout))
+		if err != nil {
+			t.Fatalf("ParseInitTargetReport go-test: %v", err)
+		}
+		if initRep.Adapter != schema.TargetAdapterGoTest || initRep.DetectedFrom != "go-test-pkg" {
+			t.Fatalf("unexpected go-test init report: %+v", initRep)
+		}
+		casPath := filepath.Join(outDir, "cassettes", "partial-write.json")
+		_, stderr, code = runBin(t, bin, "verify", "--target", initRep.ManifestPath, "--cassette", casPath, "--mode", "buggy", "--json")
+		if code != schema.ExitConfirmed {
+			t.Fatalf("go-test verify buggy expected exit 1, got %d (stderr=%s)", code, stderr)
+		}
+		_, stderr, code = runBin(t, bin, "verify", "--target", initRep.ManifestPath, "--cassette", casPath, "--mode", "fixed", "--json")
+		if code != schema.ExitPass {
+			t.Fatalf("go-test verify fixed expected exit 0, got %d (stderr=%s)", code, stderr)
+		}
+		s1Path := filepath.Join(work, "gotest-schema1.json")
+		_, stderr, code = runBin(t, bin, "shrink", "--target", initRep.ManifestPath, "--cassette", casPath, "--mode", "buggy",
+			"--export-schema1", s1Path, "--json")
+		if code != schema.ExitConfirmed {
+			t.Fatalf("go-test shrink expected exit 1, got %d (stderr=%s)", code, stderr)
+		}
+		_, stderr, code = runBin(t, bin, "replay", "--target", initRep.ManifestPath, "--cassette", s1Path, "--mode", "buggy", "--json")
+		if code != schema.ExitConfirmed {
+			t.Fatalf("go-test Schema 1 buggy expected exit 1, got %d (stderr=%s)", code, stderr)
+		}
+		_, stderr, code = runBin(t, bin, "replay", "--target", initRep.ManifestPath, "--cassette", s1Path, "--mode", "fixed", "--json")
+		if code != schema.ExitPass {
+			t.Fatalf("go-test Schema 1 fixed expected exit 0, got %d (stderr=%s)", code, stderr)
+		}
+	})
+
+	// 4. Non-Go executable script target via --cmd + fail-closed init-target guards!
+	t.Run("shell_cli_and_fail_closed_init_target", func(t *testing.T) {
+		repo := filepath.Join(work, "shell-repo")
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		script := `#!/bin/sh
+set -eu
+LOG="$DEEPREL_STATE_DIR/events.jsonl"
+KEY="${DEEPREL_STEP_KEY:-k}"
+VAL="${DEEPREL_STEP_VALUE:-1}"
+if [ "${DEEPREL_MODE:-buggy}" = "fixed" ] && [ -f "$LOG" ] && grep -q "\"id\":\"$KEY\"" "$LOG"; then
+  exit 0
+fi
+printf '{"id":"%s","val":"%s"}\n' "$KEY" "$VAL" >> "$LOG"
+`
+		if err := os.WriteFile(filepath.Join(repo, "worker.sh"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		outDir := filepath.Join(work, "shell-scaffold")
+		stdout, stderr, code := runBin(t, bin, "init-target",
+			"--repo", repo,
+			"--out", outDir,
+			"--state-files", "events.jsonl:jsonl:id",
+			"--json",
+		)
+		if code != schema.ExitPass {
+			t.Fatalf("init-target shell expected exit 0, got %d: stderr=%s stdout=%s", code, stderr, stdout)
+		}
+		initRep, err := schema.ParseInitTargetReport([]byte(stdout))
+		if err != nil {
+			t.Fatalf("ParseInitTargetReport shell: %v", err)
+		}
+		if initRep.Adapter != schema.TargetAdapterCLI || initRep.DetectedFrom != "repo-executable" {
+			t.Fatalf("expected repo-executable cli, got %+v", initRep)
+		}
+		dupCas := filepath.Join(outDir, "cassettes", "duplicate-retry.json")
+		_, stderr, code = runBin(t, bin, "verify", "--target", initRep.ManifestPath, "--cassette", dupCas, "--mode", "buggy", "--json")
+		if code != schema.ExitConfirmed {
+			t.Fatalf("shell verify buggy expected exit 1, got %d (stderr=%s)", code, stderr)
+		}
+		_, stderr, code = runBin(t, bin, "verify", "--target", initRep.ManifestPath, "--cassette", dupCas, "--mode", "fixed", "--json")
+		if code != schema.ExitPass {
+			t.Fatalf("shell verify fixed expected exit 0, got %d (stderr=%s)", code, stderr)
+		}
+
+		// Refusing to overwrite without --force -> exit 2; with --force -> exit 0.
+		_, _, code = runBin(t, bin, "init-target", "--repo", repo, "--out", outDir, "--json")
+		if code != schema.ExitError {
+			t.Fatalf("init-target overwrite without --force expected exit 2, got %d", code)
+		}
+		_, stderr, code = runBin(t, bin, "init-target", "--repo", repo, "--out", outDir, "--force", "--json")
+		if code != schema.ExitPass {
+			t.Fatalf("init-target with --force expected exit 0, got %d (stderr=%s)", code, stderr)
+		}
+
+		// Fail-closed validation checks: extra positional arg, non-loopback health URL, path traversal.
+		badCalls := [][]string{
+			{"init-target", "--repo", repo, "--out", filepath.Join(work, "bad1"), "extra-arg"},
+			{"init-target", "--repo", repo, "--kind", "http", "--cmd", "./worker.sh", "--health-url", "http://example.com/healthz", "--out", filepath.Join(work, "bad2")},
+			{"init-target", "--repo", repo, "--state-files", "../etc/passwd", "--out", filepath.Join(work, "bad3")},
+			{"init-target", "--repo", repo, "--socket-path", "../bad.sock", "--out", filepath.Join(work, "bad4")},
+			{"init-target", "--repo", repo, "--lock-path", "/tmp/abs.lock", "--out", filepath.Join(work, "bad5")},
+		}
+		for i, args := range badCalls {
+			_, _, code = runBin(t, bin, args...)
+			if code != schema.ExitError {
+				t.Fatalf("bad init-target call[%d] (%v) expected exit 2, got %d", i, args, code)
+			}
+		}
+
+		// Closed stdout pipe (EPIPE) on init-target MUST exit 2 with output write diagnostic.
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = r.Close()
+		defer w.Close()
+		var errBuf bytes.Buffer
+		cmd := exec.Command(bin, "init-target", "--repo", repo, "--out", filepath.Join(work, "epipe-out"), "--json")
+		cmd.Stdout = w
+		cmd.Stderr = &errBuf
+		runErr := cmd.Run()
+		var ee *exec.ExitError
+		if !errors.As(runErr, &ee) || ee.ExitCode() != schema.ExitError {
+			t.Fatalf("init-target EPIPE expected exit 2, got err=%v stderr=%s", runErr, errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), "output write error") {
+			t.Fatalf("expected output write error on stderr, got %q", errBuf.String())
+		}
+	})
+
+	// 5. Go CLI reading DEEPREL_MODE env var WITHOUT a --mode flag must NOT receive bogus --mode args.
+	t.Run("go_cli_without_mode_flag_not_injected", func(t *testing.T) {
+		repo := filepath.Join(work, "envmode-repo")
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.com/envmode\n\ngo 1.24\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		src := `package main
+
+import (
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+func main() {
+	op := flag.String("op", "apply", "op")
+	key := flag.String("key", "", "key")
+	val := flag.String("value", "", "value")
+	flag.Parse()
+	_ = op
+	dir := os.Getenv("DEEPREL_STATE_DIR")
+	logPath := filepath.Join(dir, "events.jsonl")
+	mode := os.Getenv("DEEPREL_MODE")
+	if raw, err := os.ReadFile(logPath); err == nil && mode == "fixed" && strings.Contains(string(raw), "\""+*key+"\"") {
+		return
+	}
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	_, _ = fmt.Fprintf(f, "{\"id\":%q,\"val\":%q}\n", *key, *val)
+	_ = f.Close()
+}
+`
+		if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		outDir := filepath.Join(work, "envmode-scaffold")
+		stdout, stderr, code := runBin(t, bin, "init-target", "--repo", repo, "--out", outDir, "--state-files", "events.jsonl:jsonl:id", "--json")
+		if code != schema.ExitPass {
+			t.Fatalf("init-target envmode expected exit 0, got %d (stderr=%s)", code, stderr)
+		}
+		initRep, err := schema.ParseInitTargetReport([]byte(stdout))
+		if err != nil {
+			t.Fatalf("ParseInitTargetReport: %v", err)
+		}
+		dupCas := filepath.Join(outDir, "cassettes", "duplicate-retry.json")
+		_, stderr, code = runBin(t, bin, "verify", "--target", initRep.ManifestPath, "--cassette", dupCas, "--mode", "buggy", "--json")
+		if code != schema.ExitConfirmed {
+			t.Fatalf("envmode verify buggy expected exit 1, got %d (stderr=%s)", code, stderr)
+		}
+		_, stderr, code = runBin(t, bin, "verify", "--target", initRep.ManifestPath, "--cassette", dupCas, "--mode", "fixed", "--json")
+		if code != schema.ExitPass {
+			t.Fatalf("envmode verify fixed expected exit 0, got %d (stderr=%s)", code, stderr)
+		}
+	})
+}

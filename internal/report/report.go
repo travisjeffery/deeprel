@@ -215,3 +215,27 @@ func FormatSummaryText(r schema.SummaryReport) []byte {
 	}
 	return b.Bytes()
 }
+
+// FormatInitTargetText renders a concise human-readable summary for `deeprel init-target`.
+func FormatInitTargetText(r *schema.InitTargetReport) []byte {
+	var b bytes.Buffer
+	fmt.Fprintf(&b, "deeprel init-target: name=%s adapter=%s detected_from=%s\n", r.Name, r.Adapter, r.DetectedFrom)
+	fmt.Fprintf(&b, "  manifest:  %s\n", r.ManifestPath)
+	if r.ReadmePath != "" {
+		fmt.Fprintf(&b, "  readme:    %s\n", r.ReadmePath)
+	}
+	fmt.Fprintf(&b, "  cassettes: %d\n", len(r.Cassettes))
+	for _, c := range r.Cassettes {
+		fmt.Fprintf(&b, "    - %s\n", c)
+	}
+	if cmd := r.Commands["verify"]; cmd != "" {
+		fmt.Fprintf(&b, "  next (verify): %s\n", cmd)
+	}
+	if cmd := r.Commands["shrink"]; cmd != "" {
+		fmt.Fprintf(&b, "  next (shrink): %s\n", cmd)
+	}
+	if cmd := r.Commands["replay"]; cmd != "" {
+		fmt.Fprintf(&b, "  next (replay): %s\n", cmd)
+	}
+	return b.Bytes()
+}
