@@ -570,6 +570,97 @@ func ParseStepToken(token string) (Step, error) {
 				}
 				st.Count = n
 			}
+		case "sigkill_node", "isolate_node":
+			if len(parts) >= 3 {
+				st.Key = parts[2]
+			}
+		case "block_pair":
+			if len(parts) >= 3 {
+				st.Key = parts[2]
+			}
+			if len(parts) >= 4 {
+				st.Value = parts[3]
+			}
+		case "drop_next_conn":
+			if len(parts) == 3 {
+				st.Key = parts[2]
+			} else if len(parts) >= 4 {
+				st.Key = parts[2]
+				st.Value = parts[3]
+			}
+			if len(parts) >= 5 {
+				n, err := strconv.Atoi(parts[4])
+				if err != nil {
+					return Step{}, fmt.Errorf("compact drop_next_conn fault %q invalid count %q", token, parts[4])
+				}
+				st.Count = n
+			}
+		case "delay":
+			if len(parts) == 4 {
+				st.Key = parts[2]
+				n, err := strconv.Atoi(parts[3])
+				if err != nil {
+					return Step{}, fmt.Errorf("compact delay fault %q invalid timeout_ms %q", token, parts[3])
+				}
+				st.TimeoutMS = n
+			} else if len(parts) >= 5 {
+				st.Key = parts[2]
+				st.Value = parts[3]
+				n, err := strconv.Atoi(parts[4])
+				if err != nil {
+					return Step{}, fmt.Errorf("compact delay fault %q invalid timeout_ms %q", token, parts[4])
+				}
+				st.TimeoutMS = n
+			} else if len(parts) == 3 {
+				st.Key = parts[2]
+			}
+		case "heal_all":
+			// No extra fields required.
+		case "http_timeout":
+			if len(parts) == 3 {
+				if n, err := strconv.Atoi(parts[2]); err == nil {
+					st.TimeoutMS = n
+				} else {
+					st.At = parts[2]
+				}
+			} else if len(parts) >= 4 {
+				st.At = parts[2]
+				n, err := strconv.Atoi(parts[3])
+				if err != nil {
+					return Step{}, fmt.Errorf("compact http_timeout fault %q invalid timeout_ms %q", token, parts[3])
+				}
+				st.TimeoutMS = n
+			}
+		case "http_body_drop":
+			if len(parts) == 3 {
+				if n, err := strconv.Atoi(parts[2]); err == nil {
+					st.Bytes = n
+				} else {
+					st.At = parts[2]
+				}
+			} else if len(parts) >= 4 {
+				st.At = parts[2]
+				n, err := strconv.Atoi(parts[3])
+				if err != nil {
+					return Step{}, fmt.Errorf("compact http_body_drop fault %q invalid bytes %q", token, parts[3])
+				}
+				st.Bytes = n
+			}
+		case "http_redirect", "sql_error", "sql_lock_timeout", "sql_stale_tx", "ctx_cancel", "ctx_deadline":
+			if len(parts) >= 3 {
+				st.At = parts[2]
+			}
+			if len(parts) >= 4 {
+				if st.Kind == "ctx_deadline" || st.Kind == "ctx_cancel" || st.Kind == "sql_lock_timeout" {
+					if n, err := strconv.Atoi(parts[3]); err == nil {
+						st.TimeoutMS = n
+					} else {
+						st.Value = strings.Join(parts[3:], ":")
+					}
+				} else {
+					st.Value = strings.Join(parts[3:], ":")
+				}
+			}
 		default:
 			if len(parts) >= 3 {
 				st.At = parts[2]

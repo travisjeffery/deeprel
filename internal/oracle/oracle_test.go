@@ -269,5 +269,106 @@ func TestEvaluateStrictVerdictClassification(t *testing.T) {
 		if v.Status != schema.StatusConfirmed || v.ExitCode != schema.ExitConfirmed || len(v.Violations) != 5 {
 			t.Fatalf("expected confirmed/1 with 5 violations, got %s/%d (%d violations): %+v", v.Status, v.ExitCode, len(v.Violations), v.Violations)
 		}
+
+		// proxy_leaked_conns > 0 fails target_contract deterministically.
+		leakObs := &schema.Observation{
+			Schema:    1,
+			Kind:      "deeprel-observation",
+			Invariant: InvariantTargetContract,
+			Exercised: true,
+			Metrics: map[string]float64{
+				"leaked_processes":   0,
+				"proxy_leaked_conns": 2,
+			},
+			Facts: map[string]any{"state_corrupted": false, "recovery_failed": false},
+		}
+		v = Evaluate(tc, leakObs, faults, nil, "", 3)
+		if v.Status != schema.StatusConfirmed || v.ExitCode != schema.ExitConfirmed {
+			t.Fatalf("expected confirmed/1 for leaked proxy conns, got %s/%d: %s", v.Status, v.ExitCode, v.Summary)
+		}
+	})
+
+	t.Run("external_observation_facts_faults_triggered_accounting", func(t *testing.T) {
+		cas := &schema.Cassette{
+			Schema: 1,
+			Oracle: &schema.OracleSpec{
+				Invariant:             InvariantCustomAssertions,
+				RequireFaultTriggered: true,
+				Assertions: []schema.Assertion{
+					{Name: "no_stale_writes", Metric: "stale_writes", Op: "eq", Value: 0},
+				},
+			},
+			Steps: []schema.Step{{Op: "probe"}},
+		}
+
+		truthyCases := []struct {
+			name string
+			val  any
+		}{
+			{"positive_float", float64(2)},
+			{"positive_int", int(1)},
+			{"bool_true", true},
+			{"string_slice", []any{"isolate_node:node1"}},
+			{"go_string_slice", []string{"block_pair:n1->n2"}},
+			{"object_slice_triggered", []any{map[string]any{"kind": "isolate_node", "triggered": true}}},
+		}
+		for _, tc := range truthyCases {
+			t.Run("truthy_"+tc.name, func(t *testing.T) {
+				badObs := &schema.Observation{
+					Schema:    1,
+					Kind:      "deeprel-observation",
+					Exercised: true,
+					Metrics:   map[string]float64{"stale_writes": 1},
+					Facts:     map[string]any{"faults_triggered": tc.val},
+				}
+				v := Evaluate(cas, badObs, nil, nil, "", 5)
+				if v.Status != schema.StatusConfirmed || v.ExitCode != schema.ExitConfirmed {
+					t.Fatalf("expected confirmed/1 when observation.facts.faults_triggered=%v, got %s/%d: %s", tc.val, v.Status, v.ExitCode, v.Summary)
+				}
+				if len(v.FaultsApplied) != 1 || !v.FaultsApplied[0].Triggered || v.FaultsApplied[0].Kind != "external" {
+					t.Fatalf("expected synthesized external FaultEvent, got %+v", v.FaultsApplied)
+				}
+
+				cleanObs := &schema.Observation{
+					Schema:    1,
+					Kind:      "deeprel-observation",
+					Exercised: true,
+					Metrics:   map[string]float64{"stale_writes": 0},
+					Facts:     map[string]any{"faults_triggered": tc.val},
+				}
+				v2 := Evaluate(cas, cleanObs, nil, nil, "", 5)
+				if v2.Status != schema.StatusRefuted || v2.ExitCode != schema.ExitPass {
+					t.Fatalf("expected refuted/0 on clean observation with faults_triggered=%v, got %s/%d", tc.val, v2.Status, v2.ExitCode)
+				}
+			})
+		}
+
+		falsyCases := []struct {
+			name string
+			val  any
+		}{
+			{"zero", float64(0)},
+			{"negative", float64(-1)},
+			{"bool_false", false},
+			{"empty_slice", []any{}},
+			{"blank_string_slice", []any{"   "}},
+			{"untriggered_object_slice", []any{map[string]any{"kind": "isolate_node", "triggered": false}}},
+			{"nil", nil},
+		}
+		for _, tc := range falsyCases {
+			t.Run("falsy_"+tc.name, func(t *testing.T) {
+				badObs := &schema.Observation{
+					Schema:    1,
+					Kind:      "deeprel-observation",
+					Exercised: true,
+					Metrics:   map[string]float64{"stale_writes": 1},
+					Facts:     map[string]any{"faults_triggered": tc.val},
+				}
+				v := Evaluate(cas, badObs, nil, nil, "", 5)
+				if v.Status != schema.StatusInconclusive || v.ExitCode != schema.ExitInconclusive {
+					t.Fatalf("expected inconclusive/3 when observation.facts.faults_triggered=%v (even with violation), got %s/%d: %s", tc.val, v.Status, v.ExitCode, v.Summary)
+				}
+			})
+		}
 	})
 }

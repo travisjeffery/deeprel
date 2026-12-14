@@ -19,6 +19,16 @@ const (
 	EnvNotifyFD        = "DEEPREL_FP_NOTIFY_FD"
 	EnvAckFD           = "DEEPREL_FP_ACK_FD"
 	EnvBrokenPipeFD    = "DEEPREL_BROKEN_PIPE_FD"
+
+	// Service-level fault env vars wired between the go-test adapter and faulttest helpers.
+	EnvFaultKind       = "DEEPREL_FAULT_KIND"
+	EnvFaultAt         = "DEEPREL_FAULT_AT"
+	EnvFaultValue      = "DEEPREL_FAULT_VALUE"
+	EnvFaultBytes      = "DEEPREL_FAULT_BYTES"
+	EnvFaultCount      = "DEEPREL_FAULT_COUNT"
+	EnvFaultTimeoutMS  = "DEEPREL_FAULT_TIMEOUT_MS"
+	EnvFaultArgsJSON   = "DEEPREL_FAULT_ARGS_JSON"
+	EnvFaultEventsFile = "DEEPREL_FAULT_EVENTS_FILE"
 )
 
 // ErrInjectedFailpoint is returned to target code when an "error" failpoint fires.

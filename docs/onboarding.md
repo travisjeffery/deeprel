@@ -1,6 +1,6 @@
 # Stage 2 Target Onboarding Guide
 
-`deeprel` supports low-friction Stage 2 fault verification for arbitrary CLI binaries, HTTP services, Go test packages, and Cargo/Rust crates without writing custom harness glue.
+`deeprel` supports low-friction Stage 2 fault verification for arbitrary CLI binaries, HTTP services, Go test packages, Cargo/Rust crates, and multi-node TCP/daemon clusters without writing custom harness glue.
 
 Use `deeprel init-target` to inspect a repository offline and scaffold a declarative Target Manifest (`deeprel-target.json`) plus starter Cassette v1 schedules ready for `deeprel verify`, `deeprel shrink`, and `deeprel replay`.
 
@@ -47,7 +47,7 @@ deeprel replay --target .deeprel/deeprel-target.json --cassette .deeprel/shrunk.
 
 ---
 
-## 2. Adapter Modes (`cli` | `http` | `go-test` | `rust-test`)
+## 2. Adapter Modes (`cli` | `http` | `go-test` | `rust-test` | `cluster`)
 
 ### CLI Adapter (`--kind cli`)
 
@@ -137,9 +137,189 @@ Exit classification for `rust-test`:
 - Pre-fault panic/crash outside libtest, CLI/option usage errors (`error: unexpected argument`, `unknown op:`, exit 2 + `Usage:`), or compile errors -> `error` (exit `2`)
 - `running 0 tests` -> `inconclusive` (exit `3`)
 
+### Multi-Node Cluster & L4 TCP Chaos Proxy Adapter (`--kind cluster`)
+
+Manages a multi-node daemon cluster (1..16 nodes) inside a single isolated sandbox with distinct loopback TCP ports per node, a persistent per-node data directory (`DEEPREL_NODE_STATE_DIR`), TCP connect (or optional HTTP) readiness probing, strict process-group reaping on teardown, and a built-in zero-root stdlib **L4 TCP chaos proxy mesh**.
+
+For every ordered peer pair `(from -> to)`, the proxy opens a dedicated loopback TCP listener so peer identity is known strictly at L4 without protocol parsing or root privileges. Every node receives its proxied peer endpoints in `DEEPREL_PEERS` and `DEEPREL_PEER_ADDR_<PEER_ID>`, while workload drivers and `observe_cmd` receive real node/client endpoints and `DEEPREL_CLUSTER_TOPOLOGY_FILE`.
+
+```bash
+deeprel init-target \
+  --repo ./my-distributed-broker \
+  --kind cluster \
+  --nodes 3 \
+  --client-ports \
+  --step-cmd '${BIN} client' \
+  --json
+```
+
+Example cluster manifest (`deeprel-target.json`):
+
+```json
+{
+  "schema": 1,
+  "kind": "deeprel-target",
+  "name": "raft-kv-cluster",
+  "adapter": "cluster",
+  "workdir": ".",
+  "build": {
+    "cmd": ["go", "build", "-buildvcs=false", "-o", "${BIN}", "./cmd/kvnode"]
+  },
+  "command": ["${BIN}", "daemon"],
+  "modes": {
+    "buggy": { "args": ["--mode", "buggy"] },
+    "fixed": { "args": ["--mode", "fixed"] }
+  },
+  "cluster": {
+    "node_count": 3,
+    "ready_timeout_ms": 5000,
+    "shutdown_timeout_ms": 1500,
+    "client_ports": true,
+    "ready_mode": "tcp",
+    "step_cmd": ["${BIN}", "client"]
+  },
+  "observe_cmd": ["${BIN}", "observe"],
+  "oracle": {
+    "invariant": "target_contract",
+    "require_fault_triggered": true,
+    "assertions": [
+      { "name": "no_stale_leader_writes", "metric": "stale_writes", "op": "eq", "value": 0 }
+    ]
+  }
+}
+```
+
+Cluster lifecycle and L4 TCP chaos steps (accepted both as top-level `op` and as `{"op":"fault","kind":"..."}`):
+
+| Operation / Fault | Parameters | Behavior |
+|---|---|---|
+| `start_cluster` / `stop_cluster` | — | Starts all nodes (probing TCP or HTTP readiness) or gracefully stops all nodes. |
+| `start_node` / `stop_node` / `restart_node` | `key` or `args.node` | Manages a single node while preserving `${NODE_STATE_DIR}` and ports. |
+| `sigkill_node` | `key` or `args.node` | Delivers real OS `SIGKILL` to the node's process group (`-pgid`) and reaps children. |
+| `isolate_node` | `key` or `args.node` | Blocks all inbound and outbound peer links for the node and **immediately severs all active TCP sockets** (`SetLinger(0)` + close). |
+| `block_pair` | `key` (`from`), `value` (`to`), optional `args.bidirectional: "true"` | Blocks peer traffic `from -> to` (or both directions) and immediately severs matching active TCP sockets. |
+| `drop_next_conn` | `key`/`value` (or `args.from`/`args.to`), optional `count` (default 1) | Immediately resets the next `count` newly accepted TCP connections on the matching link; marked triggered only once a connection is actually dropped. |
+| `delay` | `key` (target node or `from`), optional `value` (`to`), `timeout_ms` | Injects artificial latency on new connections and forwarded TCP chunks; marked triggered once traffic hits the delayed link. |
+| `heal_all` | — | Clears all isolations, blocked pairs, pending drops, and delays (does not by itself satisfy `require_fault_triggered: true`). |
+
+Cluster placeholders and environment variables:
+
+- `${NODE_ID}` / `DEEPREL_NODE_ID`, `${NODE_INDEX}` / `DEEPREL_NODE_INDEX`, `${NODE_STATE_DIR}` / `DEEPREL_NODE_STATE_DIR`
+- `${NODE_PORT}` / `${NODE_ADDR}` / `DEEPREL_NODE_PORT` / `DEEPREL_NODE_ADDR` (real peer listen address)
+- `${CLIENT_PORT}` / `${CLIENT_ADDR}` / `DEEPREL_CLIENT_PORT` / `DEEPREL_CLIENT_ADDR` (distinct port when `client_ports: true`)
+- `${PEERS}` / `DEEPREL_PEERS` (`peer=127.0.0.1:proxyPort,...`) and `${PEER_ADDR_<ID>}` / `DEEPREL_PEER_ADDR_<ID>` (routed through L4 chaos proxy)
+- `${ALL_NODES}` / `DEEPREL_ALL_NODES`, `${ALL_CLIENT_NODES}` / `DEEPREL_ALL_CLIENT_NODES`, `${NODE_ADDR_<ID>}`, `${CLIENT_ADDR_<ID>}`, `${CLUSTER_TOPOLOGY_FILE}` / `DEEPREL_CLUSTER_TOPOLOGY_FILE`
+
+#### External & Cluster Fault Accounting (`observation.facts.faults_triggered`)
+
+Custom cluster harnesses or `observe_cmd` probes that inject faults outside `deeprel`'s built-in `op: "fault"` steps can report triggered faults in `observation.facts.faults_triggered` as a positive integer (`2`), boolean (`true`), or non-empty triggered list (`["isolate_node:node1"]`):
+
+```json
+{
+  "schema": 1,
+  "kind": "deeprel-observation",
+  "exercised": true,
+  "metrics": { "stale_writes": 1 },
+  "facts": { "faults_triggered": 1 }
+}
+```
+
+When `require_fault_triggered: true`, the deterministic oracle honors `observation.facts.faults_triggered` (rejecting `0`, `false`, or `[]` as `inconclusive`, exit `3`), so external and cluster chaos campaigns work natively with `deeprel verify` and `deeprel shrink`.
+
 ---
 
-## 3. Declarative Manifest (`deeprel-target.json`)
+## 3. Go Service-Level Fault-Injection Helpers (`faulttest`)
+
+Package `github.com/travisjeffery/deeprel/faulttest` provides stdlib-only, zero-external-dependency fault helpers for Go services that run both standalone in plain `go test` and declaratively under `deeprel`'s `go-test` adapter.
+
+Scaffold a ready-to-adapt template and starter service-fault cassettes in one command:
+
+```bash
+deeprel init-target \
+  --repo ./my-go-service \
+  --kind go-test \
+  --service-faults \
+  --json
+```
+
+When a cassette step arms a service fault (`http_timeout`, `http_redirect`, `http_body_drop`, `sql_error`, `sql_lock_timeout`, `sql_stale_tx`, `ctx_cancel`, `ctx_deadline`), `deeprel` passes `DEEPREL_FAULT_*` and `DEEPREL_FAULT_EVENTS_FILE` to the compiled Go test binary. Calling `faulttest.FromEnv()` reads the armed fault (or returns a clean no-op controller when no fault step is present) and automatically records every real activation back to `deeprel`'s oracle.
+
+### HTTP Faults (Timeout, Cross-Host 302 Redirect, Mid-Body TCP Drop)
+
+```go
+func TestUpstreamClientFaults(t *testing.T) {
+	ctrl := faulttest.FromEnv()
+	srv := faulttest.NewHTTPServer(ctrl, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"ok":true}`+"\n")
+	}))
+	defer srv.Close()
+
+	body, err := myClient.Fetch(context.Background(), srv.URL()+"/upstream", "Bearer secret")
+	if ctrl.TriggeredCount() == 0 {
+		return // shrinker precondition guard (no fault armed)
+	}
+	if srv.RedirectSink().HeaderLeaked("Authorization") {
+		t.Fatalf("cross-host 302 redirect leaked Authorization to %s", srv.RedirectURL())
+	}
+	if err == nil && len(body) > 0 && ctrl.Events()[0].Kind == faulttest.KindHTTPBodyDrop {
+		t.Fatalf("client ignored mid-body TCP drop/truncation")
+	}
+}
+```
+
+Use `faulttest.WrapTransport(baseRT, ctrl)` when injecting HTTP timeout, cross-host redirect, or mid-body `io.ErrUnexpectedEOF` faults directly at the `http.RoundTripper` layer without binding sockets.
+
+### SQL & Lock Error Injection (`database/sql/driver` Wrapper + `MemoryDB`)
+
+Wrap any existing `database/sql/driver.Connector` (or `driver.Driver` via `ConnectorFromDriver`) with `faulttest.NewSQLInjector(ctrl)` — or use `faulttest.OpenMemoryDB(ctrl)` for zero-dependency offline pool/session-lock tests:
+
+```go
+func TestAdvisoryUnlockAndTransactions(t *testing.T) {
+	ctrl := faulttest.FromEnv()
+	db, mem := faulttest.OpenMemoryDB(ctrl) // or faulttest.NewSQLInjector(ctrl).OpenDB(realConnector)
+	defer db.Close()
+
+	_ = runWithAdvisoryLock(context.Background(), db, "job-lock")
+	if ctrl.TriggeredCount() == 0 {
+		return // shrinker precondition guard
+	}
+	if leaked := mem.LeakedLocks(); len(leaked) > 0 {
+		t.Fatalf("session advisory lock leaked in sql.DB pool after unlock error: %v", leaked)
+	}
+}
+```
+
+Supported SQL cassette faults:
+
+- `{"op":"fault","kind":"sql_lock_timeout","at":"UPDATE leases","timeout_ms":25}` -> injects `faulttest.ErrLockTimeout`
+- `{"op":"fault","kind":"sql_stale_tx","at":"COMMIT"}` -> poisons the transaction and returns `faulttest.ErrStaleTransaction`
+- `{"op":"fault","kind":"sql_error","at":"pg_advisory_unlock","value":"bad_conn"}` -> injects `driver.ErrBadConn` (or `deadlock`, `lock_timeout`, `stale_tx`, or custom error text)
+
+### Context Cancel & Deadline Faults
+
+```go
+func TestCleanupOnCallerCancel(t *testing.T) {
+	ctrl := faulttest.FromEnv()
+	ctx, cancel := faulttest.ContextFromController(context.Background(), ctrl, "cleanup")
+	defer cancel()
+
+	store := &CleanupStore{}
+	_ = putWithCleanup(ctx, store)
+	if ctrl.TriggeredCount() == 0 {
+		return // shrinker precondition guard
+	}
+	if !store.Cleaned {
+		t.Fatal("cleanup skipped because canceled/expired caller context was reused")
+	}
+}
+```
+
+For zero-sleep deterministic cancellation at an exact call boundary (for example singleflight coalescing or lock-wait handoff), use `gate := faulttest.NewCancelGate(parent, ctrl, "flight", 2)` and call `gate.Tick()` synchronously.
+
+---
+
+## 4. Declarative Manifest (`deeprel-target.json`)
 
 Example manifest:
 
@@ -191,7 +371,7 @@ Substituted per argv token / env value without shell evaluation:
 
 ---
 
-## 4. Fault Primitives & Deterministic `target_contract` Oracle
+## 5. Fault Primitives & Deterministic `target_contract` Oracle
 
 Generic targets support all Stage 2 fault primitives:
 
@@ -209,6 +389,15 @@ Generic targets support all Stage 2 fault primitives:
 | `stale_lock` | Creates a stale lockfile containing a verified dead PID (or `value`) at `path` (or `lock_path`). |
 | `readonly_dir` / `writable_dir` | Toggles `0555` / `0755` permissions on a validated sandbox directory (always restored on teardown). |
 | `timeout` | Enforces a bounded `timeout_ms` deadline and reaps the entire subprocess group (`-pgid`) with `SIGKILL`. |
+| `sigkill_node` | (`cluster`) Sends `SIGKILL` to a specific cluster node process group (`-pgid`) and reaps children cleanly. |
+| `isolate_node` | (`cluster`) Partitions a node from all peers in the L4 TCP chaos proxy and immediately severs active sockets. |
+| `block_pair` | (`cluster`) Blocks directed (or bidirectional) peer traffic `from -> to` and immediately severs matching active sockets. |
+| `drop_next_conn` | (`cluster`) Drops the next `count` accepted TCP connections on the matching peer link (triggered only when a drop occurs). |
+| `delay` | (`cluster`) Injects artificial TCP latency (`timeout_ms`) on new connections and forwarded stream data. |
+| `heal_all` | (`cluster`) Clears all active network partitions, pending drops, and delays (never satisfies `require_fault_triggered: true` alone). |
+| `http_timeout` / `http_redirect` / `http_body_drop` | (`go-test` / `faulttest`) Arms HTTP timeout/stall, cross-host 302 redirect, or real hijacked mid-body TCP drop/reset. |
+| `sql_error` / `sql_lock_timeout` / `sql_stale_tx` | (`go-test` / `faulttest`) Arms `database/sql/driver` SQL error, lock timeout, or stale-transaction faults. |
+| `ctx_cancel` / `ctx_deadline` | (`go-test` / `faulttest`) Arms deterministic context cancellation or deadline expiration. |
 
 When evaluating `invariant: "target_contract"`, the deterministic binary oracle checks:
 
@@ -217,7 +406,33 @@ When evaluating `invariant: "target_contract"`, the deterministic binary oracle 
 - Post-fault startup/execution recovery -> `recovery_failed == false`, `post_fault_failures == 0` (including target panics/aborts occurring *after* fault injection, while keeping pre-fault crashes and driver/CLI usage errors fail-closed at exit `2`)
 - HTTP health & status contracts -> `http_5xx_count == 0`, `http_status_mismatches == 0`
 - Go / Rust test assertions -> `tests_failed == 0`
-- Strict teardown -> `leaked_processes == 0`
+- Strict teardown -> `leaked_processes == 0`, `proxy_leaked_conns == 0`
 - Any additional explicit `oracle.assertions` (e.g., `epipe_silent_zero_exits == 0`)
 
-On-disk faults (`truncate`, `partial_write`, `overwrite`, `bitflip`, `stale_socket`, `stale_lock`) require at least one subsequent target execution step before marking a run exercised, and `require_fault_triggered: true` is enforced strictly before `confirmed`; otherwise the oracle reports `inconclusive` (exit `3`). When authoring custom drivers or `observe_cmd` probes for `deeprel shrink`, ensure post-fault verification steps check their own setup preconditions (or keep `require_fault_triggered: true`) so delta shrinking always converges to a genuine fault-preserving 1-minimal reproducer.
+On-disk faults (`truncate`, `partial_write`, `overwrite`, `bitflip`, `stale_socket`, `stale_lock`) and un-severed cluster network faults require at least one subsequent execution step before marking a run exercised, and `require_fault_triggered: true` is enforced strictly before `confirmed`; otherwise the oracle reports `inconclusive` (exit `3`).
+
+---
+
+## 6. Shrinker Precondition Guard Pattern
+
+Delta shrinking (`deeprel shrink`) repeatedly deletes setup and fault steps to find a 1-minimal failing schedule. Even with `require_fault_triggered: true`, if a post-fault assertion or probe **assumes** earlier setup steps ran (for example asserting a new leader took over without checking that a different leader was actually elected, or failing trivially when a Go test runs with no fault armed), shrinking can retain unrelated steps or trip an unintended failure mode.
+
+Follow two rules when writing custom probes, cluster checks, and `faulttest` Go tests:
+
+1. **Keep `require_fault_triggered: true`** (and report `observation.facts.faults_triggered` for external/cluster harnesses) so deleting the sole fault step always classifies as `inconclusive` (exit `3`), never `confirmed` (exit `1`).
+2. **Guard post-fault assertions on their setup/fault preconditions** so the probe is a clean no-op when setup or fault injection did not occur:
+
+```go
+// Bad: assumes isolate_node happened and fails even if no new leader was elected.
+if probeStaleLeaderAccepted() {
+	recordViolation("stale_leader_write")
+}
+
+// Good: explicitly checks the precondition (new leader elected / fault triggered)
+// before reporting an invariant violation.
+if newLeader != "" && newLeader != origLeader && probeStaleLeaderAccepted(origLeader) {
+	recordViolation("stale_leader_write")
+}
+```
+
+In Go `faulttest` suites, check `if ctrl.TriggeredCount() == 0 { return }` before asserting fault-conditioned invariants. When `deeprel shrink` removes the fault step, `faulttest.FromEnv()` arms no fault, the healthy test passes (`refuted`), and delta debugging converges deterministically to the minimal fault-preserving reproducer.

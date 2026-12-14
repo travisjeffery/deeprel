@@ -50,30 +50,39 @@ type armedFault struct {
 }
 
 type runTracker struct {
-	stepsExecuted         int
-	anyFaultTriggered     bool
-	pendingOnDiskRecovery bool
-	recoveryFailed        bool
-	recoveryReason        string
-	postFaultFailures     int
-	postFaultCrashes      int
-	epipeRuns             int
-	epipeSilentZeroExits  int
-	epipeNonZeroExits     int
-	epipeSignaledSIGPIPE  int
-	timeoutFaults         int
-	httpRequests          int
-	http5xxCount          int
-	httpStatusMismatches  int
-	testsRun              int
-	testsPassed           int
-	testsFailed           int
-	failedTests           []string
-	ackedKeys             map[string]float64
-	inDoubtKeys           map[string]float64
-	hasAckedNumeric       bool
-	hasInDoubtNumeric     bool
-	leakedProcesses       int
+	stepsExecuted           int
+	anyFaultTriggered       bool
+	pendingOnDiskRecovery   bool
+	pendingClusterFaultStep bool
+	recoveryFailed          bool
+	recoveryReason          string
+	postFaultFailures       int
+	postFaultCrashes        int
+	epipeRuns               int
+	epipeSilentZeroExits    int
+	epipeNonZeroExits       int
+	epipeSignaledSIGPIPE    int
+	timeoutFaults           int
+	httpRequests            int
+	http5xxCount            int
+	httpStatusMismatches    int
+	testsRun                int
+	testsPassed             int
+	testsFailed             int
+	failedTests             []string
+	ackedKeys               map[string]float64
+	inDoubtKeys             map[string]float64
+	hasAckedNumeric         bool
+	hasInDoubtNumeric       bool
+	leakedProcesses         int
+	clusterNodesStarted     int
+	clusterSigkills         int
+	proxySocketsSevered     int64
+	proxyConnsBlocked       int64
+	proxyConnsDropped       int64
+	proxyDelayedOps         int64
+	proxyLeakedConns        int64
+	externalFaultEvents     []schema.FaultEvent
 }
 
 type managedHTTPServer struct {
@@ -135,11 +144,13 @@ func Execute(ctx context.Context, prepared *Prepared, c *schema.Cassette, opts R
 	runDir := filepath.Join(rootDir, "r")
 	homeDir := filepath.Join(rootDir, "h")
 	tmpDir := filepath.Join(rootDir, "t")
+	faultEventsPath := filepath.Join(runDir, "fault-events.jsonl")
 
 	var (
 		readOnlyDirs []string
 		activeServer *managedHTTPServer
 		httpClient   *http.Client
+		clusterRT    *clusterRuntime
 	)
 	tracker := &runTracker{
 		ackedKeys:   make(map[string]float64),
@@ -147,6 +158,10 @@ func Execute(ctx context.Context, prepared *Prepared, c *schema.Cassette, opts R
 	}
 
 	defer func() {
+		if clusterRT != nil {
+			_ = clusterRT.teardown(tracker, false, true)
+			clusterRT = nil
+		}
 		if activeServer != nil {
 			if leaked := stopHTTPServer(activeServer, shutdownDuration(m), true); leaked {
 				tracker.leakedProcesses++
@@ -241,8 +256,16 @@ func Execute(ctx context.Context, prepared *Prepared, c *schema.Cassette, opts R
 		}
 	}
 
+	if m.Adapter == schema.TargetAdapterCluster {
+		var cErr error
+		clusterRT, cErr = newClusterRuntime(prepared, mode, c.Seed, stateDir, runDir, homeDir, tmpDir, faultEventsPath)
+		if cErr != nil {
+			return finish(sandbox.RunResult{HarnessErr: cErr, ErrorDetail: cErr.Error()})
+		}
+	}
+
 	baseVars := func() map[string]string {
-		return map[string]string{
+		v := map[string]string{
 			"STATE_DIR":   stateDir,
 			"RUN_DIR":     runDir,
 			"HOME":        homeDir,
@@ -257,6 +280,10 @@ func Execute(ctx context.Context, prepared *Prepared, c *schema.Cassette, opts R
 			"LOCK_PATH":   lockFull,
 			"MODE":        mode,
 		}
+		if clusterRT != nil {
+			return clusterRT.clusterVars(v)
+		}
+		return v
 	}
 
 	if m.Adapter == schema.TargetAdapterHTTP {
@@ -314,7 +341,7 @@ func Execute(ctx context.Context, prepared *Prepared, c *schema.Cassette, opts R
 		}
 
 		vars := baseVars()
-		srv, err := startManagedHTTPServer(ctx, prepared, mode, vars, stateDir, runDir, homeDir, tmpDir, c.Seed)
+		srv, err := startManagedHTTPServer(ctx, prepared, mode, vars, stateDir, runDir, homeDir, tmpDir, c.Seed, faultEventsPath)
 		if err != nil {
 			return err
 		}
@@ -401,15 +428,24 @@ func Execute(ctx context.Context, prepared *Prepared, c *schema.Cassette, opts R
 
 		switch m.Adapter {
 		case schema.TargetAdapterCLI:
-			return runCLIStep(ctx, prepared, mode, c, st, stepIdx, activeFault, baseVars(), stateDir, runDir, homeDir, tmpDir, stepTimeout, readOnlySet, tracker)
+			return runCLIStep(ctx, prepared, mode, c, st, stepIdx, activeFault, baseVars(), stateDir, runDir, homeDir, tmpDir, faultEventsPath, stepTimeout, readOnlySet, tracker)
 		case schema.TargetAdapterHTTP:
 			return runHTTPStep(ctx, prepared, st, stepIdx, activeFault, baseVars(), httpClient, healthURL, baseURL, stepTimeout, &activeServer, ensureHTTPServer, tracker)
 		case schema.TargetAdapterGoTest:
-			return runGoTestStep(ctx, prepared, mode, c, st, stepIdx, activeFault, baseVars(), stateDir, runDir, homeDir, tmpDir, stepTimeout, readOnlySet, tracker)
+			return runGoTestStep(ctx, prepared, mode, c, st, stepIdx, activeFault, baseVars(), stateDir, runDir, homeDir, tmpDir, faultEventsPath, stepTimeout, readOnlySet, tracker)
 		case schema.TargetAdapterRustTest:
-			return runRustTestStep(ctx, prepared, mode, c, st, stepIdx, activeFault, baseVars(), stateDir, runDir, homeDir, tmpDir, stepTimeout, readOnlySet, tracker)
+			return runRustTestStep(ctx, prepared, mode, c, st, stepIdx, activeFault, baseVars(), stateDir, runDir, homeDir, tmpDir, faultEventsPath, stepTimeout, readOnlySet, tracker)
+		case schema.TargetAdapterCluster:
+			return clusterRT.runClusterStep(ctx, st, stepIdx, activeFault, baseVars(), stepTimeout, readOnlySet, &faultsApplied, tracker)
 		default:
 			return schema.FaultEvent{}, false, fmt.Errorf("unsupported adapter %q", m.Adapter)
+		}
+	}
+
+	drainExternalFaults := func() {
+		if len(tracker.externalFaultEvents) > 0 {
+			faultsApplied = append(faultsApplied, tracker.externalFaultEvents...)
+			tracker.externalFaultEvents = nil
 		}
 	}
 
@@ -420,10 +456,11 @@ func Execute(ctx context.Context, prepared *Prepared, c *schema.Cassette, opts R
 		if hasEv {
 			faultsApplied = append(faultsApplied, ev)
 		}
+		drainExternalFaults()
 		if err != nil {
 			return err
 		}
-		if st.Op != "noop" && st.Op != "start" && st.Op != "stop" && st.Op != "restart" {
+		if st.Op != "noop" && st.Op != "start" && st.Op != "stop" && st.Op != "restart" && !isClusterControlOp(st.Op) {
 			copied := st
 			lastWorkStep = &copied
 		}
@@ -666,6 +703,7 @@ func Execute(ctx context.Context, prepared *Prepared, c *schema.Cassette, opts R
 					if hasEv {
 						faultsApplied = append(faultsApplied, ev)
 					}
+					drainExternalFaults()
 					if err != nil {
 						return finish(sandbox.RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
 					}
@@ -719,6 +757,20 @@ func Execute(ctx context.Context, prepared *Prepared, c *schema.Cassette, opts R
 
 			case fault.KindFailpoint, fault.KindClosedPipe, fault.KindTimeout:
 				armFault(idx, st)
+
+			case fault.KindSIGKILLNode, fault.KindIsolateNode, fault.KindBlockPair, fault.KindDropNextConn, fault.KindDelay, fault.KindHealAll:
+				if m.Adapter != schema.TargetAdapterCluster || clusterRT == nil {
+					err := fmt.Errorf("step %d: fault kind %q is only supported by adapter %q", idx, st.Kind, schema.TargetAdapterCluster)
+					return finish(sandbox.RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
+				}
+				if err := clusterRT.execClusterFault(st.Kind, st, idx, &faultsApplied, tracker); err != nil {
+					return finish(sandbox.RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
+				}
+
+			case fault.KindHTTPTimeout, fault.KindHTTPRedirect, fault.KindHTTPBodyDrop,
+				fault.KindSQLError, fault.KindSQLLockTimeout, fault.KindSQLStaleTx,
+				fault.KindCtxCancel, fault.KindCtxDeadline:
+				armFault(idx, st)
 			}
 			continue
 		}
@@ -740,6 +792,14 @@ func Execute(ctx context.Context, prepared *Prepared, c *schema.Cassette, opts R
 		})
 	}
 
+	// Cleanly stop any managed cluster nodes and close L4 TCP chaos proxy before observing state.
+	if clusterRT != nil {
+		clusterRT.syncProxyFaults(faultsApplied, tracker)
+		if err := clusterRT.teardown(tracker, true, false); err != nil {
+			return finish(sandbox.RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
+		}
+	}
+
 	// Cleanly stop any managed HTTP server before inspecting durable state files.
 	if activeServer != nil {
 		srv := activeServer
@@ -758,9 +818,23 @@ func Execute(ctx context.Context, prepared *Prepared, c *schema.Cassette, opts R
 			}
 		}
 	}
+	if m.Adapter == schema.TargetAdapterHTTP {
+		if httpRecs, _ := readNewFaultEvents(faultEventsPath, 0); len(httpRecs) > 0 {
+			for _, rec := range httpRecs {
+				tracker.anyFaultTriggered = true
+				faultsApplied = append(faultsApplied, schema.FaultEvent{
+					StepIndex: -1,
+					Kind:      rec.Kind,
+					At:        rec.At,
+					Triggered: true,
+					Detail:    rec.Detail,
+				})
+			}
+		}
+	}
 
 	// Build deterministic post-run Observation (plus optional custom observe_cmd).
-	obs, err := buildObservation(ctx, prepared, mode, c, stateDir, runDir, homeDir, tmpDir, baseVars(), stepTimeout, tracker)
+	obs, err := buildObservation(ctx, prepared, mode, c, stateDir, runDir, homeDir, tmpDir, faultEventsPath, baseVars(), stepTimeout, tracker, faultsApplied, clusterRT)
 	if err != nil {
 		return finish(sandbox.RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
 	}
@@ -780,7 +854,7 @@ func runCLIStep(
 	stepIdx int,
 	activeFault *armedFault,
 	bVars map[string]string,
-	stateDir, runDir, homeDir, tmpDir string,
+	stateDir, runDir, homeDir, tmpDir, faultEventsPath string,
 	stepTimeout time.Duration,
 	readOnlySet map[string]struct{},
 	tracker *runTracker,
@@ -808,7 +882,8 @@ func runCLIStep(
 		return schema.FaultEvent{}, false, errors.New("cli target resolved empty argv")
 	}
 
-	env := buildTargetEnv(prepared, mode, vars, stateDir, runDir, homeDir, tmpDir, c.Seed, &st, "")
+	beforeOffset := fileSizeOrZero(faultEventsPath)
+	env := buildTargetEnv(prepared, mode, vars, stateDir, runDir, homeDir, tmpDir, c.Seed, &st, "", faultEventsPath)
 	sr, err := execManagedSubprocess(ctx, managedExecConfig{
 		Argv:    argv,
 		Dir:     stateDir,
@@ -822,6 +897,8 @@ func runCLIStep(
 	if sr.Leaked {
 		tracker.leakedProcesses++
 	}
+	newRecs, _ := readNewFaultEvents(faultEventsPath, beforeOffset)
+	svcEv, svcHasEv := applyRecordedServiceFaultEvents(stepIdx, activeFault, sr, newRecs, tracker)
 	tracker.stepsExecuted++
 	tracker.pendingOnDiskRecovery = false
 
@@ -832,13 +909,13 @@ func runCLIStep(
 	// Pre-fault crash/traceback ALWAYS fails closed (exit 2); post-fault recovery crashes
 	// feed into target_contract recovery_failed (exit 1) so shrink can minimize them.
 	if sig := detectCrashSignature(sr.Stderr); sig != "" {
-		faultActive := tracker.anyFaultTriggered || (activeFault != nil && sr.FaultTriggered)
+		faultActive := tracker.anyFaultTriggered || (activeFault != nil && sr.FaultTriggered) || (svcHasEv && svcEv.Triggered)
 		if !faultActive {
 			return schema.FaultEvent{}, false, fmt.Errorf("step %d (%s) emitted crash/traceback (%s): %s", stepIdx, st.Op, sig, trimPreview(sr.Stderr))
 		}
-		var ev schema.FaultEvent
-		hasEv := false
-		if activeFault != nil {
+		ev := svcEv
+		hasEv := svcHasEv
+		if !hasEv && activeFault != nil {
 			hasEv = true
 			ev = schema.FaultEvent{
 				StepIndex: activeFault.stepIndex,
@@ -856,9 +933,9 @@ func runCLIStep(
 		return ev, hasEv, nil
 	}
 
-	var ev schema.FaultEvent
-	hasEv := false
-	if activeFault != nil {
+	ev := svcEv
+	hasEv := svcHasEv
+	if activeFault != nil && !fault.IsServiceFaultKind(activeFault.step.Kind) {
 		hasEv = true
 		ev = schema.FaultEvent{
 			StepIndex: activeFault.stepIndex,
@@ -1210,7 +1287,7 @@ func runGoTestStep(
 	stepIdx int,
 	activeFault *armedFault,
 	bVars map[string]string,
-	stateDir, runDir, homeDir, tmpDir string,
+	stateDir, runDir, homeDir, tmpDir, faultEventsPath string,
 	stepTimeout time.Duration,
 	readOnlySet map[string]struct{},
 	tracker *runTracker,
@@ -1237,7 +1314,8 @@ func runGoTestStep(
 		return schema.FaultEvent{}, false, errors.New("go-test target resolved empty argv")
 	}
 
-	env := buildTargetEnv(prepared, mode, vars, stateDir, runDir, homeDir, tmpDir, c.Seed, &st, "")
+	beforeOffset := fileSizeOrZero(faultEventsPath)
+	env := buildTargetEnv(prepared, mode, vars, stateDir, runDir, homeDir, tmpDir, c.Seed, &st, "", faultEventsPath)
 	sr, err := execManagedSubprocess(ctx, managedExecConfig{
 		Argv:    argv,
 		Dir:     stateDir,
@@ -1252,18 +1330,21 @@ func runGoTestStep(
 		tracker.leakedProcesses++
 	}
 
+	newRecs, _ := readNewFaultEvents(faultEventsPath, beforeOffset)
+	svcEv, svcHasEv := applyRecordedServiceFaultEvents(stepIdx, activeFault, sr, newRecs, tracker)
+
 	combined := sr.Stdout + "\n" + sr.Stderr
 	if detectUsageError(combined, sr.ExitCode) {
 		return schema.FaultEvent{}, false, fmt.Errorf("step %d (%s) go-test flag/regexp error: %s", stepIdx, st.Op, trimPreview(combined))
 	}
 	if sig := detectCrashSignature(combined); sig != "" {
-		faultActive := tracker.anyFaultTriggered || (activeFault != nil && sr.FaultTriggered)
+		faultActive := tracker.anyFaultTriggered || (activeFault != nil && sr.FaultTriggered) || (svcHasEv && svcEv.Triggered)
 		if !faultActive {
 			return schema.FaultEvent{}, false, fmt.Errorf("step %d (%s) go-test emitted crash/traceback (%s): %s", stepIdx, st.Op, sig, trimPreview(combined))
 		}
-		var ev schema.FaultEvent
-		hasEv := false
-		if activeFault != nil {
+		ev := svcEv
+		hasEv := svcHasEv
+		if !hasEv && activeFault != nil {
 			hasEv = true
 			ev = schema.FaultEvent{
 				StepIndex: activeFault.stepIndex,
@@ -1283,9 +1364,9 @@ func runGoTestStep(
 		return ev, hasEv, nil
 	}
 
-	var ev schema.FaultEvent
-	hasEv := false
-	if activeFault != nil {
+	ev := svcEv
+	hasEv := svcHasEv
+	if activeFault != nil && !fault.IsServiceFaultKind(activeFault.step.Kind) {
 		hasEv = true
 		ev = schema.FaultEvent{
 			StepIndex: activeFault.stepIndex,
@@ -1448,7 +1529,7 @@ func runRustTestStep(
 	stepIdx int,
 	activeFault *armedFault,
 	bVars map[string]string,
-	stateDir, runDir, homeDir, tmpDir string,
+	stateDir, runDir, homeDir, tmpDir, faultEventsPath string,
 	stepTimeout time.Duration,
 	readOnlySet map[string]struct{},
 	tracker *runTracker,
@@ -1475,7 +1556,7 @@ func runRustTestStep(
 		return schema.FaultEvent{}, false, errors.New("rust-test target resolved empty argv")
 	}
 
-	env := buildTargetEnv(prepared, mode, vars, stateDir, runDir, homeDir, tmpDir, c.Seed, &st, "")
+	env := buildTargetEnv(prepared, mode, vars, stateDir, runDir, homeDir, tmpDir, c.Seed, &st, "", faultEventsPath)
 	sr, err := execManagedSubprocess(ctx, managedExecConfig{
 		Argv:    argv,
 		Dir:     stateDir,
@@ -1720,6 +1801,9 @@ func execManagedSubprocess(ctx context.Context, cfg managedExecConfig) (managedE
 
 	if cfg.Armed != nil {
 		switch {
+		case fault.IsServiceFaultKind(cfg.Armed.step.Kind):
+			env = appendServiceFaultEnv(env, cfg.Armed.step)
+
 		case cfg.Armed.step.Kind == fault.KindClosedPipe && cfg.Armed.step.At == "":
 			var err error
 			brokenW, err = fault.MakeBrokenPipe()
@@ -1983,12 +2067,13 @@ func startManagedHTTPServer(
 	vars map[string]string,
 	stateDir, runDir, homeDir, tmpDir string,
 	seed int64,
+	faultEventsPath string,
 ) (*managedHTTPServer, error) {
 	argv := buildBaseArgv(prepared, mode, vars)
 	if len(argv) == 0 {
 		return nil, errors.New("http target resolved empty command")
 	}
-	env := buildTargetEnv(prepared, mode, vars, stateDir, runDir, homeDir, tmpDir, seed, nil, "")
+	env := buildTargetEnv(prepared, mode, vars, stateDir, runDir, homeDir, tmpDir, seed, nil, "", faultEventsPath)
 
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = stateDir
@@ -2159,13 +2244,15 @@ func buildObservation(
 	prepared *Prepared,
 	mode string,
 	c *schema.Cassette,
-	stateDir, runDir, homeDir, tmpDir string,
+	stateDir, runDir, homeDir, tmpDir, faultEventsPath string,
 	bVars map[string]string,
 	stepTimeout time.Duration,
 	tracker *runTracker,
+	faultsApplied []schema.FaultEvent,
+	clusterRT *clusterRuntime,
 ) (*schema.Observation, error) {
 	m := prepared.Manifest
-	exercised := tracker.stepsExecuted > 0 && !tracker.pendingOnDiskRecovery
+	exercised := tracker.stepsExecuted > 0 && !tracker.pendingOnDiskRecovery && !tracker.pendingClusterFaultStep
 
 	sfRes, err := observeStateFiles(stateDir, m.StateFiles, exercised, tracker)
 	if err != nil {
@@ -2177,8 +2264,16 @@ func buildObservation(
 		invariant = m.Oracle.Invariant
 	}
 
+	triggeredCount := 0
+	for _, f := range faultsApplied {
+		if f.Triggered {
+			triggeredCount++
+		}
+	}
+
 	metrics := map[string]float64{
 		"steps_executed":               float64(tracker.stepsExecuted),
+		"faults_triggered":             float64(triggeredCount),
 		"corrupted_state_files":        float64(sfRes.corruptedFiles),
 		"missing_required_state_files": float64(sfRes.missingRequired),
 		"duplicate_applies":            float64(sfRes.duplicateApplies),
@@ -2196,6 +2291,15 @@ func buildObservation(
 		"tests_passed":                 float64(tracker.testsPassed),
 		"tests_failed":                 float64(tracker.testsFailed),
 		"leaked_processes":             float64(tracker.leakedProcesses),
+	}
+	if m.Adapter == schema.TargetAdapterCluster {
+		metrics["cluster_nodes_started"] = float64(tracker.clusterNodesStarted)
+		metrics["cluster_sigkills"] = float64(tracker.clusterSigkills)
+		metrics["proxy_sockets_severed"] = float64(tracker.proxySocketsSevered)
+		metrics["proxy_conns_blocked"] = float64(tracker.proxyConnsBlocked)
+		metrics["proxy_conns_dropped"] = float64(tracker.proxyConnsDropped)
+		metrics["proxy_delayed_ops"] = float64(tracker.proxyDelayedOps)
+		metrics["proxy_leaked_conns"] = float64(tracker.proxyLeakedConns)
 	}
 	if sfRes.totalRecords > 0 || sfRes.uniqueKeys > 0 {
 		metrics["total_records"] = float64(sfRes.totalRecords)
@@ -2226,8 +2330,11 @@ func buildObservation(
 	facts := map[string]any{
 		"state_corrupted":              sfRes.corruptedFiles > 0,
 		"recovery_failed":              tracker.recoveryFailed,
-		"pending_post_fault_execution": tracker.pendingOnDiskRecovery,
+		"pending_post_fault_execution": tracker.pendingOnDiskRecovery || tracker.pendingClusterFaultStep,
 		"adapter":                      m.Adapter,
+	}
+	if triggeredCount > 0 {
+		facts["faults_triggered"] = float64(triggeredCount)
 	}
 	if sfRes.corruptReason != "" {
 		facts["corrupt_reason"] = sfRes.corruptReason
@@ -2259,7 +2366,12 @@ func buildObservation(
 		if len(argv) > 0 {
 			argv[0] = resolveCommandBinary(argv[0], prepared.WorkDir)
 		}
-		env := buildTargetEnv(prepared, mode, bVars, stateDir, runDir, homeDir, tmpDir, c.Seed, nil, obsPath)
+		var env []string
+		if clusterRT != nil {
+			env = clusterRT.buildClusterStepEnv(bVars, nil, obsPath)
+		} else {
+			env = buildTargetEnv(prepared, mode, bVars, stateDir, runDir, homeDir, tmpDir, c.Seed, nil, obsPath, faultEventsPath)
+		}
 		sr, err := execManagedSubprocess(ctx, managedExecConfig{
 			Argv:    argv,
 			Dir:     stateDir,
@@ -2294,6 +2406,7 @@ func buildObservation(
 			"http_status_mismatches":       {},
 			"tests_failed":                 {},
 			"leaked_processes":             {},
+			"proxy_leaked_conns":           {},
 		}
 		for k, v := range customObs.Metrics {
 			if _, mono := monotonicViolationMetrics[k]; mono {
@@ -2309,13 +2422,20 @@ func buildObservation(
 					continue
 				}
 			}
+			if k == "faults_triggered" {
+				existingTrig, _ := oracle.FactFaultsTriggered(obs.Facts[k])
+				newTrig, _ := oracle.FactFaultsTriggered(v)
+				if existingTrig && !newTrig {
+					continue
+				}
+			}
 			obs.Facts[k] = v
 		}
 		if customObs.Invariant != "" {
 			obs.Invariant = customObs.Invariant
 		}
 		// Never allow observe_cmd to override unexercised or pending-on-disk-recovery guards.
-		if tracker.stepsExecuted == 0 || tracker.pendingOnDiskRecovery {
+		if tracker.stepsExecuted == 0 || tracker.pendingOnDiskRecovery || tracker.pendingClusterFaultStep {
 			obs.Exercised = false
 		} else {
 			obs.Exercised = obs.Exercised || customObs.Exercised
@@ -2969,6 +3089,7 @@ func buildTargetEnv(
 	seed int64,
 	st *schema.Step,
 	obsFile string,
+	faultEventsPath string,
 ) []string {
 	pathVal := "/usr/local/bin:/usr/bin:/bin"
 	if p := os.Getenv("PATH"); p != "" {
@@ -2984,6 +3105,9 @@ func buildTargetEnv(
 		"DEEPREL_SEED":        strconv.FormatInt(seed, 10),
 		"DEEPREL_NO_NETWORK":  "1",
 		"DEEPREL_MODE":        mode,
+	}
+	if faultEventsPath != "" {
+		envMap[fault.EnvFaultEventsFile] = faultEventsPath
 	}
 	if vars["SOCKET_PATH"] != "" {
 		envMap["DEEPREL_SOCKET_PATH"] = vars["SOCKET_PATH"]
@@ -3214,4 +3338,151 @@ func (l *limitedBuffer) String() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.buf.String()
+}
+
+type recordedFaultEvent struct {
+	Kind   string `json:"kind"`
+	At     string `json:"at,omitempty"`
+	Detail string `json:"detail,omitempty"`
+}
+
+func appendServiceFaultEnv(env []string, st schema.Step) []string {
+	env = append(env, fault.EnvFaultKind+"="+st.Kind)
+	if st.At != "" {
+		env = append(env, fault.EnvFaultAt+"="+st.At)
+	}
+	if st.Value != "" {
+		env = append(env, fault.EnvFaultValue+"="+st.Value)
+	}
+	if st.Bytes > 0 {
+		env = append(env, fault.EnvFaultBytes+"="+strconv.Itoa(st.Bytes))
+	}
+	if st.Count > 0 {
+		env = append(env, fault.EnvFaultCount+"="+strconv.Itoa(st.Count))
+	}
+	if st.TimeoutMS > 0 {
+		env = append(env, fault.EnvFaultTimeoutMS+"="+strconv.Itoa(st.TimeoutMS))
+	}
+	if len(st.Args) > 0 {
+		if raw, err := json.Marshal(st.Args); err == nil {
+			env = append(env, fault.EnvFaultArgsJSON+"="+string(raw))
+		}
+	}
+	return env
+}
+
+func fileSizeOrZero(path string) int64 {
+	if path == "" {
+		return 0
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	return fi.Size()
+}
+
+func readNewFaultEvents(path string, offset int64) ([]recordedFaultEvent, int64) {
+	if path == "" {
+		return nil, offset
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, offset
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.Size() <= offset {
+		return nil, offset
+	}
+	if offset > 0 {
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			return nil, offset
+		}
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, schema.MaxObsBytes))
+	if err != nil {
+		return nil, offset
+	}
+	newOffset := offset + int64(len(raw))
+	var out []recordedFaultEvent
+	sc := bufio.NewScanner(bytes.NewReader(raw))
+	sc.Buffer(make([]byte, 0, 16*1024), 256*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var rec recordedFaultEvent
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			continue
+		}
+		if strings.TrimSpace(rec.Kind) == "" {
+			continue
+		}
+		out = append(out, rec)
+	}
+	return out, newOffset
+}
+
+func applyRecordedServiceFaultEvents(
+	stepIdx int,
+	activeFault *armedFault,
+	_ managedExecResult,
+	recs []recordedFaultEvent,
+	tracker *runTracker,
+) (schema.FaultEvent, bool) {
+	var (
+		ev    schema.FaultEvent
+		hasEv bool
+	)
+	matchedArmed := false
+	if activeFault != nil && fault.IsServiceFaultKind(activeFault.step.Kind) {
+		hasEv = true
+		ev = schema.FaultEvent{
+			StepIndex: activeFault.stepIndex,
+			Kind:      activeFault.step.Kind,
+			At:        activeFault.step.At,
+			Path:      activeFault.step.Path,
+			Triggered: false,
+			Detail:    fmt.Sprintf("armed service fault %s did not trigger during step", activeFault.step.Kind),
+		}
+		for _, rec := range recs {
+			if rec.Kind == activeFault.step.Kind && !matchedArmed {
+				matchedArmed = true
+				ev.Triggered = true
+				if rec.At != "" && ev.At == "" {
+					ev.At = rec.At
+				}
+				if rec.Detail != "" {
+					ev.Detail = rec.Detail
+				} else {
+					ev.Detail = fmt.Sprintf("service fault %s triggered", rec.Kind)
+				}
+				tracker.anyFaultTriggered = true
+				continue
+			}
+			tracker.anyFaultTriggered = true
+			tracker.externalFaultEvents = append(tracker.externalFaultEvents, schema.FaultEvent{
+				StepIndex: stepIdx,
+				Kind:      rec.Kind,
+				At:        rec.At,
+				Triggered: true,
+				Detail:    rec.Detail,
+			})
+		}
+		return ev, hasEv
+	}
+
+	for _, rec := range recs {
+		tracker.anyFaultTriggered = true
+		tracker.externalFaultEvents = append(tracker.externalFaultEvents, schema.FaultEvent{
+			StepIndex: stepIdx,
+			Kind:      rec.Kind,
+			At:        rec.At,
+			Triggered: true,
+			Detail:    rec.Detail,
+		})
+	}
+	return schema.FaultEvent{}, false
 }

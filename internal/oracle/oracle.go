@@ -1,9 +1,11 @@
 package oracle
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 
 	"github.com/travisjeffery/deeprel/internal/schema"
 )
@@ -125,6 +127,20 @@ func Evaluate(c *schema.Cassette, obs *schema.Observation, faults []schema.Fault
 			if f.Triggered {
 				triggered = true
 				break
+			}
+		}
+		if !triggered {
+			if extTriggered, detail := ObservationFaultsTriggered(obs); extTriggered {
+				triggered = true
+				extCopy := make([]schema.FaultEvent, len(v.FaultsApplied), len(v.FaultsApplied)+1)
+				copy(extCopy, v.FaultsApplied)
+				extCopy = append(extCopy, schema.FaultEvent{
+					StepIndex: -1,
+					Kind:      "external",
+					Triggered: true,
+					Detail:    detail,
+				})
+				v.FaultsApplied = extCopy
 			}
 		}
 		if !triggered {
@@ -306,10 +322,11 @@ func evalTargetContract(obs *schema.Observation) ([]schema.Violation, bool) {
 	httpMismatch, hasHTTPMismatch := metricVal(obs, "http_status_mismatches")
 	testsFailed, hasTestsFailed := metricVal(obs, "tests_failed")
 	leakedProcs, hasLeaked := metricVal(obs, "leaked_processes")
+	leakedConns, hasLeakedConns := metricVal(obs, "proxy_leaked_conns")
 
 	if !hasCorrupt && !hasCorruptCount && !hasMissingReq && !hasDup &&
 		!(hasActual && hasExpected) && !hasRecoveryFailed && !hasPostFaultFails &&
-		!hasHTTP5xx && !hasHTTPMismatch && !hasTestsFailed && !hasLeaked {
+		!hasHTTP5xx && !hasHTTPMismatch && !hasTestsFailed && !hasLeaked && !hasLeakedConns {
 		return nil, true
 	}
 
@@ -404,6 +421,15 @@ func evalTargetContract(obs *schema.Observation) ([]schema.Violation, bool) {
 			Message:   fmt.Sprintf("detected %.0f leaked child process(es) after teardown", leakedProcs),
 		})
 	}
+	if hasLeakedConns && leakedConns > 0 {
+		violations = append(violations, schema.Violation{
+			Invariant: InvariantTargetContract,
+			Rule:      "proxy_leaked_conns == 0",
+			Expected:  "0",
+			Actual:    fmt.Sprintf("%.0f", leakedConns),
+			Message:   fmt.Sprintf("detected %.0f leaked chaos-proxy socket(s) after teardown", leakedConns),
+		})
+	}
 	return violations, false
 }
 
@@ -492,4 +518,99 @@ func boolFact(obs *schema.Observation, key string) (bool, bool) {
 	}
 	b, ok := v.(bool)
 	return b, ok
+}
+
+// ObservationFaultsTriggered reports whether observation.facts.faults_triggered records at least one
+// externally or cluster-triggered fault (positive number, boolean true, or non-empty triggered list).
+func ObservationFaultsTriggered(obs *schema.Observation) (bool, string) {
+	if obs == nil || obs.Facts == nil {
+		return false, ""
+	}
+	raw, ok := obs.Facts["faults_triggered"]
+	if !ok || raw == nil {
+		return false, ""
+	}
+	return FactFaultsTriggered(raw)
+}
+
+// FactFaultsTriggered evaluates an observation.facts.faults_triggered value strictly and fail-closed.
+func FactFaultsTriggered(raw any) (bool, string) {
+	if raw == nil {
+		return false, ""
+	}
+	switch v := raw.(type) {
+	case bool:
+		if v {
+			return true, "observation.facts.faults_triggered=true"
+		}
+		return false, ""
+	case float64:
+		if !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0 {
+			return true, fmt.Sprintf("observation.facts.faults_triggered=%.6g", v)
+		}
+		return false, ""
+	case int:
+		if v > 0 {
+			return true, fmt.Sprintf("observation.facts.faults_triggered=%d", v)
+		}
+		return false, ""
+	case int64:
+		if v > 0 {
+			return true, fmt.Sprintf("observation.facts.faults_triggered=%d", v)
+		}
+		return false, ""
+	case uint:
+		if v > 0 {
+			return true, fmt.Sprintf("observation.facts.faults_triggered=%d", v)
+		}
+		return false, ""
+	case uint64:
+		if v > 0 {
+			return true, fmt.Sprintf("observation.facts.faults_triggered=%d", v)
+		}
+		return false, ""
+	case json.Number:
+		if f, err := v.Float64(); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 {
+			return true, fmt.Sprintf("observation.facts.faults_triggered=%s", v.String())
+		}
+		return false, ""
+	case []string:
+		var names []string
+		for _, s := range v {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				names = append(names, trimmed)
+			}
+		}
+		if len(names) > 0 {
+			return true, fmt.Sprintf("observation.facts.faults_triggered=[%s]", strings.Join(names, ", "))
+		}
+		return false, ""
+	case []any:
+		var names []string
+		for _, elem := range v {
+			switch item := elem.(type) {
+			case string:
+				if trimmed := strings.TrimSpace(item); trimmed != "" {
+					names = append(names, trimmed)
+				}
+			case map[string]any:
+				if trig, hasTrig := item["triggered"].(bool); hasTrig && !trig {
+					continue
+				}
+				if kind, ok := item["kind"].(string); ok && strings.TrimSpace(kind) != "" {
+					names = append(names, strings.TrimSpace(kind))
+				} else if name, ok := item["name"].(string); ok && strings.TrimSpace(name) != "" {
+					names = append(names, strings.TrimSpace(name))
+				} else if len(item) > 0 {
+					names = append(names, "fault")
+				}
+			}
+		}
+		if len(names) > 0 {
+			return true, fmt.Sprintf("observation.facts.faults_triggered=[%s]", strings.Join(names, ", "))
+		}
+		return false, ""
+	default:
+		return false, ""
+	}
 }

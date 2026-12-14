@@ -243,6 +243,12 @@ func FormatInitTargetText(r *schema.InitTargetReport) []byte {
 	for _, c := range r.Cassettes {
 		fmt.Fprintf(&b, "    - %s\n", c)
 	}
+	if len(r.Templates) > 0 {
+		fmt.Fprintf(&b, "  templates: %d\n", len(r.Templates))
+		for _, tmpl := range r.Templates {
+			fmt.Fprintf(&b, "    - %s\n", tmpl)
+		}
+	}
 	if cmd := r.Commands["verify"]; cmd != "" {
 		fmt.Fprintf(&b, "  next (verify): %s\n", cmd)
 	}

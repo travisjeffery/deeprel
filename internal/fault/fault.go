@@ -30,6 +30,24 @@ const (
 	KindStaleLock    = "stale_lock"
 	KindOverwrite    = "overwrite"
 	KindBitflip      = "bitflip"
+
+	// Cluster / L4 TCP chaos proxy fault primitives (cluster adapter).
+	KindSIGKILLNode  = "sigkill_node"
+	KindIsolateNode  = "isolate_node"
+	KindBlockPair    = "block_pair"
+	KindDropNextConn = "drop_next_conn"
+	KindDelay        = "delay"
+	KindHealAll      = "heal_all"
+
+	// Service-level fault primitives (go-test adapter / faulttest helpers).
+	KindHTTPTimeout    = "http_timeout"
+	KindHTTPRedirect   = "http_redirect"
+	KindHTTPBodyDrop   = "http_body_drop"
+	KindSQLError       = "sql_error"
+	KindSQLLockTimeout = "sql_lock_timeout"
+	KindSQLStaleTx     = "sql_stale_tx"
+	KindCtxCancel      = "ctx_cancel"
+	KindCtxDeadline    = "ctx_deadline"
 )
 
 // ValidKind reports whether kind is a supported Stage 2 fault primitive.
@@ -48,7 +66,53 @@ func ValidKind(kind string) bool {
 		KindStaleSocket,
 		KindStaleLock,
 		KindOverwrite,
-		KindBitflip:
+		KindBitflip,
+		KindSIGKILLNode,
+		KindIsolateNode,
+		KindBlockPair,
+		KindDropNextConn,
+		KindDelay,
+		KindHealAll,
+		KindHTTPTimeout,
+		KindHTTPRedirect,
+		KindHTTPBodyDrop,
+		KindSQLError,
+		KindSQLLockTimeout,
+		KindSQLStaleTx,
+		KindCtxCancel,
+		KindCtxDeadline:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsClusterFaultKind reports whether kind is a multi-node cluster or L4 TCP chaos proxy fault primitive.
+func IsClusterFaultKind(kind string) bool {
+	switch kind {
+	case KindSIGKILLNode,
+		KindIsolateNode,
+		KindBlockPair,
+		KindDropNextConn,
+		KindDelay,
+		KindHealAll:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsServiceFaultKind reports whether kind is a service-level fault primitive wired into faulttest / go-test.
+func IsServiceFaultKind(kind string) bool {
+	switch kind {
+	case KindHTTPTimeout,
+		KindHTTPRedirect,
+		KindHTTPBodyDrop,
+		KindSQLError,
+		KindSQLLockTimeout,
+		KindSQLStaleTx,
+		KindCtxCancel,
+		KindCtxDeadline:
 		return true
 	default:
 		return false

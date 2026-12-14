@@ -29,11 +29,15 @@ const (
 // InitOptions configures `deeprel init-target` repository inspection and scaffolding.
 type InitOptions struct {
 	RepoDir        string
-	Kind           string // auto | cli | http | go-test | rust-test
+	Kind           string // auto | cli | http | go-test | rust-test | cluster
 	Name           string
 	OutDir         string
 	Cmd            []string
 	BuildCmd       []string
+	StepCmd        []string
+	Nodes          int
+	ClientPorts    bool
+	ServiceFaults  bool
 	Pkg            string
 	HealthURL      string
 	HTTPPath       string
@@ -93,9 +97,12 @@ func Init(_ context.Context, opts InitOptions) (*schema.InitTargetReport, error)
 		kind = "auto"
 	}
 	switch kind {
-	case "auto", schema.TargetAdapterCLI, schema.TargetAdapterHTTP, schema.TargetAdapterGoTest, schema.TargetAdapterRustTest:
+	case "auto", schema.TargetAdapterCLI, schema.TargetAdapterHTTP, schema.TargetAdapterGoTest, schema.TargetAdapterRustTest, schema.TargetAdapterCluster:
 	default:
-		return nil, fmt.Errorf("unsupported --kind %q (expected auto, cli, http, go-test, or rust-test)", opts.Kind)
+		return nil, fmt.Errorf("unsupported --kind %q (expected auto, cli, http, go-test, rust-test, or cluster)", opts.Kind)
+	}
+	if opts.Nodes < 0 || opts.Nodes > schema.MaxClusterNodes {
+		return nil, fmt.Errorf("invalid --nodes %d (must be between 1 and %d)", opts.Nodes, schema.MaxClusterNodes)
 	}
 
 	outDir := strings.TrimSpace(opts.OutDir)
@@ -146,6 +153,9 @@ func Init(_ context.Context, opts InitOptions) (*schema.InitTargetReport, error)
 	detectedFrom := "flag"
 	if kind == "auto" {
 		switch {
+		case opts.Nodes > 0 || len(opts.StepCmd) > 0:
+			kind = schema.TargetAdapterCluster
+			detectedFrom = "flag:cluster"
 		case opts.HealthURL != "":
 			kind = schema.TargetAdapterHTTP
 			detectedFrom = "flag:health-url"
@@ -237,7 +247,7 @@ func Init(_ context.Context, opts InitOptions) (*schema.InitTargetReport, error)
 			} else {
 				selectedPkg = det.goMainCLIPkg
 			}
-		case schema.TargetAdapterCLI:
+		case schema.TargetAdapterCLI, schema.TargetAdapterCluster:
 			if det.goMainCLIPkg != "" {
 				selectedPkg = det.goMainCLIPkg
 			} else {
@@ -410,6 +420,50 @@ func Init(_ context.Context, opts InitOptions) (*schema.InitTargetReport, error)
 			TestPattern:      strings.TrimSpace(opts.TestPattern),
 			CompileTimeoutMS: 120000,
 		}
+
+	case schema.TargetAdapterCluster:
+		if len(opts.Cmd) > 0 {
+			manifest.Command = append([]string(nil), opts.Cmd...)
+		} else if manifest.Build != nil {
+			manifest.Command = []string{"${BIN}"}
+		} else if det.hasGoMod && selectedPkg != "" {
+			manifest.Build = &schema.TargetBuildSpec{
+				Cmd: []string{"go", "build", "-buildvcs=false", "-o", "${BIN}", normalizeGoPkg(selectedPkg)},
+			}
+			manifest.Command = []string{"${BIN}"}
+		} else if det.cargo.hasCargo && det.cargo.primaryBin != "" {
+			pkgName, binName, err := selectCargoBinCrate(det.cargo, opts.Pkg)
+			if err != nil {
+				return nil, err
+			}
+			buildCmd := []string{"cargo", "build", "--offline"}
+			if det.cargo.isWorkspace && pkgName != "" {
+				buildCmd = append(buildCmd, "-p", pkgName)
+			}
+			buildCmd = append(buildCmd, "--bin", binName)
+			manifest.Build = &schema.TargetBuildSpec{
+				Cmd:       buildCmd,
+				Binary:    "target/debug/" + binName,
+				TimeoutMS: 120000,
+			}
+			manifest.Command = []string{"${BIN}"}
+		} else if det.executableRel != "" {
+			manifest.Command = []string{"./" + det.executableRel}
+		} else {
+			return nil, fmt.Errorf("cluster target requires --cmd, --build-cmd, or a buildable Go/Cargo binary in %q", absRepo)
+		}
+		nodeCount := opts.Nodes
+		if nodeCount <= 0 {
+			nodeCount = 3
+		}
+		manifest.Cluster = &schema.TargetClusterSpec{
+			NodeCount:         nodeCount,
+			ReadyTimeoutMS:    5000,
+			ShutdownTimeoutMS: 1500,
+			ClientPorts:       opts.ClientPorts,
+			StepCmd:           append([]string(nil), opts.StepCmd...),
+			ReadyMode:         "tcp",
+		}
 	}
 
 	if err := schema.ValidateTargetManifest(manifest); err != nil {
@@ -432,7 +486,7 @@ func Init(_ context.Context, opts InitOptions) (*schema.InitTargetReport, error)
 	}
 
 	cassettesDir := filepath.Join(outDir, "cassettes")
-	starterCassettes := buildStarterCassettes(manifest)
+	starterCassettes := buildStarterCassettes(manifest, opts.ServiceFaults)
 	cassetteNames := make([]string, 0, len(starterCassettes))
 	for fn := range starterCassettes {
 		cassetteNames = append(cassetteNames, fn)
@@ -453,11 +507,21 @@ func Init(_ context.Context, opts InitOptions) (*schema.InitTargetReport, error)
 		writtenCassettes = append(writtenCassettes, casPath)
 	}
 
+	var writtenTemplates []string
+	if manifest.Adapter == schema.TargetAdapterGoTest && opts.ServiceFaults {
+		tmplPath := filepath.Join(outDir, "templates", "deeprel_service_faults_test.go.tmpl")
+		tmplBody := renderGoServiceFaultsTemplate(sanitizeGoTestPkgName(manifest.Name))
+		if err := report.WriteFileChecked(tmplPath, tmplBody); err != nil {
+			return nil, fmt.Errorf("write Go service fault template %q: %w", tmplPath, err)
+		}
+		writtenTemplates = append(writtenTemplates, tmplPath)
+	}
+
 	primaryCassette := selectPrimaryCassette(writtenCassettes)
 
 	commands := buildExampleCommands(manifest, manifestPath, primaryCassette, outDir)
 	readmePath := filepath.Join(outDir, "README.md")
-	readmeBody := renderOnboardingReadme(manifest, manifestPath, writtenCassettes, commands)
+	readmeBody := renderOnboardingReadme(manifest, manifestPath, writtenCassettes, writtenTemplates, commands)
 	if err := report.WriteFileChecked(readmePath, readmeBody); err != nil {
 		return nil, fmt.Errorf("write onboarding README: %w", err)
 	}
@@ -472,12 +536,13 @@ func Init(_ context.Context, opts InitOptions) (*schema.InitTargetReport, error)
 		OutDir:       outDir,
 		ManifestPath: manifestPath,
 		Cassettes:    writtenCassettes,
+		Templates:    writtenTemplates,
 		ReadmePath:   readmePath,
 		Commands:     commands,
 	}, nil
 }
 
-func buildStarterCassettes(m *schema.TargetManifest) map[string]*schema.Cassette {
+func buildStarterCassettes(m *schema.TargetManifest, includeServiceFaults bool) map[string]*schema.Cassette {
 	out := make(map[string]*schema.Cassette)
 	makeCas := func(id string, steps []schema.Step) *schema.Cassette {
 		return &schema.Cassette{
@@ -641,6 +706,32 @@ func buildStarterCassettes(m *schema.TargetManifest) map[string]*schema.Cassette
 				{Op: "test", Key: pattern},
 			})
 		}
+		if includeServiceFaults {
+			out["http-redirect.json"] = makeCas("http-redirect", []schema.Step{
+				{Op: "fault", Kind: "http_redirect", At: "/upstream"},
+				{Op: "test", Key: "^TestServiceHTTPFaults$"},
+			})
+			out["http-timeout.json"] = makeCas("http-timeout", []schema.Step{
+				{Op: "fault", Kind: "http_timeout", At: "/upstream", TimeoutMS: 300},
+				{Op: "test", Key: "^TestServiceHTTPFaults$"},
+			})
+			out["http-body-drop.json"] = makeCas("http-body-drop", []schema.Step{
+				{Op: "fault", Kind: "http_body_drop", At: "/upstream", Bytes: 16},
+				{Op: "test", Key: "^TestServiceHTTPFaults$"},
+			})
+			out["sql-lock-timeout.json"] = makeCas("sql-lock-timeout", []schema.Step{
+				{Op: "fault", Kind: "sql_lock_timeout", At: "UPDATE"},
+				{Op: "test", Key: "^TestServiceSQLAndLockFaults$"},
+			})
+			out["sql-stale-tx.json"] = makeCas("sql-stale-tx", []schema.Step{
+				{Op: "fault", Kind: "sql_stale_tx", At: "COMMIT"},
+				{Op: "test", Key: "^TestServiceSQLAndLockFaults$"},
+			})
+			out["ctx-cancel.json"] = makeCas("ctx-cancel", []schema.Step{
+				{Op: "fault", Kind: "ctx_cancel", At: "request"},
+				{Op: "test", Key: "^TestServiceContextFaults$"},
+			})
+		}
 
 	case schema.TargetAdapterRustTest:
 		pattern := ""
@@ -686,6 +777,42 @@ func buildStarterCassettes(m *schema.TargetManifest) map[string]*schema.Cassette
 				{Op: "test", Key: pattern},
 			})
 		}
+
+	case schema.TargetAdapterCluster:
+		firstNode := "node1"
+		secondNode := "node2"
+		if m.Cluster != nil && len(m.Cluster.Nodes) > 0 {
+			firstNode = m.Cluster.Nodes[0].ID
+			if len(m.Cluster.Nodes) > 1 {
+				secondNode = m.Cluster.Nodes[1].ID
+			} else {
+				secondNode = firstNode
+			}
+		}
+		out["sigkill-restart-node.json"] = makeCas("sigkill-restart-node", []schema.Step{
+			{Op: "start_cluster"},
+			{Op: "sigkill_node", Key: firstNode},
+			{Op: "restart_node", Key: firstNode},
+		})
+		if firstNode != secondNode {
+			out["isolate-node.json"] = makeCas("isolate-node", []schema.Step{
+				{Op: "start_cluster"},
+				{Op: "isolate_node", Key: firstNode},
+				{Op: "wait", TimeoutMS: 100},
+				{Op: "heal_all"},
+			})
+			out["block-pair.json"] = makeCas("block-pair", []schema.Step{
+				{Op: "start_cluster"},
+				{Op: "block_pair", Key: firstNode, Value: secondNode},
+				{Op: "wait", TimeoutMS: 100},
+				{Op: "heal_all"},
+			})
+			out["drop-next-conn.json"] = makeCas("drop-next-conn", []schema.Step{
+				{Op: "start_cluster"},
+				{Op: "drop_next_conn", Key: firstNode, Value: secondNode, Count: 1},
+				{Op: "wait", TimeoutMS: 100},
+			})
+		}
 	}
 
 	return out
@@ -695,7 +822,7 @@ func selectPrimaryCassette(paths []string) string {
 	if len(paths) == 0 {
 		return ""
 	}
-	preferred := []string{"duplicate-retry.json", "sigkill-recovery.json", "partial-write.json"}
+	preferred := []string{"duplicate-retry.json", "sigkill-recovery.json", "sigkill-restart-node.json", "isolate-node.json", "partial-write.json"}
 	for _, want := range preferred {
 		for _, p := range paths {
 			if filepath.Base(p) == want {
@@ -737,7 +864,7 @@ func isRustManifest(m *schema.TargetManifest) bool {
 	return false
 }
 
-func renderOnboardingReadme(m *schema.TargetManifest, manifestPath string, cassettes []string, cmds map[string]string) []byte {
+func renderOnboardingReadme(m *schema.TargetManifest, manifestPath string, cassettes, templates []string, cmds map[string]string) []byte {
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "# deeprel Stage 2 Target: %s\n\n", m.Name)
 	fmt.Fprintf(&b, "- **Adapter:** `%s`\n", m.Adapter)
@@ -754,7 +881,32 @@ func renderOnboardingReadme(m *schema.TargetManifest, manifestPath string, casse
 	for _, c := range cassettes {
 		fmt.Fprintf(&b, "- `%s`\n", c)
 	}
+	if len(templates) > 0 {
+		b.WriteString("\n## Go Service Fault Templates (`faulttest`)\n\n")
+		for _, t := range templates {
+			fmt.Fprintf(&b, "- `%s`\n", t)
+		}
+	} else if m.Adapter == schema.TargetAdapterGoTest {
+		b.WriteString("\nTip: pass `--service-faults` to scaffold stdlib Go service fault templates and starter cassettes (HTTP timeout/redirect/body-drop, SQL lock timeout/stale tx, context cancel/deadline) wired to `github.com/travisjeffery/deeprel/faulttest`.\n")
+	}
 	return b.Bytes()
+}
+
+func sanitizeGoTestPkgName(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(raw) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' {
+			b.WriteRune(r)
+		}
+	}
+	s := b.String()
+	if s == "" || (s[0] >= '0' && s[0] <= '9') {
+		s = "service_" + s
+	}
+	if !strings.HasSuffix(s, "_test") {
+		s += "_test"
+	}
+	return s
 }
 
 func detectRepo(repoDir string) repoDetection {

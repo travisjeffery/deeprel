@@ -508,6 +508,10 @@ func Execute(ctx context.Context, c *schema.Cassette, opts RunOptions) RunResult
 
 			case fault.KindSIGKILL, fault.KindFailpoint, fault.KindClosedPipe, fault.KindTimeout:
 				armFault(idx, st)
+
+			default:
+				err := fmt.Errorf("step %d: fault kind %q requires a declarative target manifest adapter", idx, st.Kind)
+				return finish(RunResult{HarnessErr: err, ErrorDetail: err.Error(), FaultsApplied: faultsApplied})
 			}
 			continue
 		}

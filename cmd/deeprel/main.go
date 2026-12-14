@@ -81,7 +81,7 @@ func usageText() string {
 
 Usage:
   deeprel scan        [--target DIR|FILE] [--include PATTERN ...] [--max-files N] [--include-generated] [--provider none|mock|openai|cli] [--scanner-cmd CMD] [--out FILE] [--json]
-  deeprel init-target [--repo DIR] [--kind auto|cli|http|go-test|rust-test] [--out DIR] [--cmd CMD] [--health-url URL] [--state-files SPEC ...] [--json]
+  deeprel init-target [--repo DIR] [--kind auto|cli|http|go-test|rust-test|cluster] [--out DIR] [--cmd CMD] [--step-cmd CMD] [--nodes N] [--client-ports] [--service-faults] [--health-url URL] [--state-files SPEC ...] [--json]
   deeprel verify      (--cassette FILE | --scan FILE [--candidate ID]) [--target DIR|BIN|MANIFEST] [--mode buggy|fixed] [--out FILE] [--json]
   deeprel shrink      --cassette FILE [--target DIR|BIN|MANIFEST] [--mode buggy|fixed] [--max-iters N] [--out FILE] [--export-schema1 FILE] [--json]
   deeprel replay      --cassette FILE [--target DIR|BIN|MANIFEST] [--mode buggy|fixed] [--emit-test FILE] [--test-lang auto|go|rust|rust-tokio] [--export-schema1 FILE] [--out FILE] [--json]
@@ -228,11 +228,15 @@ func cmdInitTarget(ctx context.Context, args []string, stdout, stderr io.Writer)
 	fs := flag.NewFlagSet("init-target", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	repoDir := fs.String("repo", ".", "target repository directory to inspect")
-	kind := fs.String("kind", "auto", "target adapter kind: auto, cli, http, go-test, or rust-test")
+	kind := fs.String("kind", "auto", "target adapter kind: auto, cli, http, go-test, rust-test, or cluster")
 	name := fs.String("name", "", "target name (defaults to repository directory name)")
 	outDir := fs.String("out", "", "output directory for scaffolded manifest and cassettes (defaults to <repo>/.deeprel)")
 	cmdStr := fs.String("cmd", "", "explicit target command argv (quoted tokens, no shell)")
 	buildCmdStr := fs.String("build-cmd", "", "optional offline build command argv (quoted tokens, no shell)")
+	stepCmdStr := fs.String("step-cmd", "", "optional cluster workload step driver command argv (cluster adapter, no shell)")
+	nodes := fs.Int("nodes", 0, "number of managed cluster nodes for cluster adapter (default 3 when --kind cluster)")
+	clientPorts := fs.Bool("client-ports", false, "allocate separate per-node client TCP ports (${CLIENT_PORT}/${CLIENT_ADDR}) for cluster adapter")
+	serviceFaults := fs.Bool("service-faults", false, "scaffold Go service-level fault test template and starter cassettes (go-test adapter)")
 	pkgPath := fs.String("pkg", "", "optional Go package path or Cargo crate name relative to --repo")
 	healthURL := fs.String("health-url", "", "loopback HTTP health URL for http targets (e.g. http://127.0.0.1:${PORT}/healthz)")
 	httpPath := fs.String("http-path", "", "default HTTP workload request path (e.g. /apply)")
@@ -257,7 +261,7 @@ func cmdInitTarget(ctx context.Context, args []string, stdout, stderr io.Writer)
 		return schema.ExitError
 	}
 
-	var cmdArgv, buildArgv []string
+	var cmdArgv, buildArgv, stepArgv []string
 	var err error
 	if strings.TrimSpace(*cmdStr) != "" {
 		cmdArgv, err = target.SplitArgv(*cmdStr)
@@ -273,6 +277,13 @@ func cmdInitTarget(ctx context.Context, args []string, stdout, stderr io.Writer)
 			return schema.ExitError
 		}
 	}
+	if strings.TrimSpace(*stepCmdStr) != "" {
+		stepArgv, err = target.SplitArgv(*stepCmdStr)
+		if err != nil {
+			fmt.Fprintf(stderr, "deeprel init-target: invalid --step-cmd: %v\n", err)
+			return schema.ExitError
+		}
+	}
 
 	rep, err := target.Init(ctx, target.InitOptions{
 		RepoDir:        *repoDir,
@@ -281,6 +292,10 @@ func cmdInitTarget(ctx context.Context, args []string, stdout, stderr io.Writer)
 		OutDir:         *outDir,
 		Cmd:            cmdArgv,
 		BuildCmd:       buildArgv,
+		StepCmd:        stepArgv,
+		Nodes:          *nodes,
+		ClientPorts:    *clientPorts,
+		ServiceFaults:  *serviceFaults,
 		Pkg:            *pkgPath,
 		HealthURL:      *healthURL,
 		HTTPPath:       *httpPath,

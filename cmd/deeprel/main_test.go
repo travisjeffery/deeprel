@@ -1391,3 +1391,228 @@ func TestCLIScanMaxFilesGeneratedFlagAndRustEmitTest(t *testing.T) {
 		t.Fatalf("expected #[tokio::test] in emitted tokio test:\n%s", string(tokioRaw))
 	}
 }
+
+func TestCLIClusterAndGoServiceFaultsE2E(t *testing.T) {
+	bin := buildDeeprelBinary(t)
+	root := repoRoot(t)
+	work := t.TempDir()
+
+	// 1. CLI init-target --kind cluster + verify starter sigkill-restart cassette on a real TCP daemon.
+	clusterRepo := filepath.Join(work, "cluster-repo")
+	if err := os.MkdirAll(clusterRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(clusterRepo, "go.mod"), []byte("module example.com/clicluster\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	daemonSrc := `package main
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"os/signal"
+	"syscall"
+)
+
+func main() {
+	addr := os.Getenv("DEEPREL_NODE_ADDR")
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "listen %s: %v\n", addr, err)
+		os.Exit(1)
+	}
+	defer ln.Close()
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		<-sigCh
+		_ = ln.Close()
+	}()
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		_ = c.Close()
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(clusterRepo, "main.go"), []byte(daemonSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	clusterOut := filepath.Join(work, "cluster-scaffold")
+	stdout, stderr, code := runBin(t, bin,
+		"init-target",
+		"--repo", clusterRepo,
+		"--kind", "cluster",
+		"--nodes", "3",
+		"--out", clusterOut,
+		"--json",
+	)
+	if code != schema.ExitPass {
+		t.Fatalf("init-target cluster expected exit 0, got %d (stderr=%s)", code, stderr)
+	}
+	initRep, err := schema.ParseInitTargetReport([]byte(stdout))
+	if err != nil {
+		t.Fatalf("ParseInitTargetReport cluster: %v\nstdout=%s", err, stdout)
+	}
+	if initRep.Adapter != schema.TargetAdapterCluster {
+		t.Fatalf("expected cluster adapter, got %q", initRep.Adapter)
+	}
+
+	sigkillCas := filepath.Join(clusterOut, "cassettes", "sigkill-restart-node.json")
+	stdout, stderr, code = runBin(t, bin,
+		"verify",
+		"--target", initRep.ManifestPath,
+		"--cassette", sigkillCas,
+		"--json",
+	)
+	if code != schema.ExitPass {
+		t.Fatalf("verify cluster sigkill-restart expected exit 0, got %d (stdout=%s stderr=%s)", code, stdout, stderr)
+	}
+	vCluster, err := schema.ParseVerdict([]byte(stdout))
+	if err != nil {
+		t.Fatalf("ParseVerdict cluster: %v", err)
+	}
+	if vCluster.Status != schema.StatusRefuted || vCluster.Observation.Metrics["cluster_sigkills"] != 1 || vCluster.Observation.Metrics["leaked_processes"] != 0 || vCluster.Observation.Metrics["proxy_leaked_conns"] != 0 {
+		t.Fatalf("unexpected cluster verdict: %+v obs=%+v", vCluster, vCluster.Observation)
+	}
+
+	// 2. CLI init-target --kind go-test --service-faults + verify buggy confirmed, shrink -> Schema 1, replay fixed refuted!
+	svcRepo := filepath.Join(work, "svc-repo")
+	if err := os.MkdirAll(svcRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	svcMod := "module example.com/clisvc\n\ngo 1.24\n\nrequire github.com/travisjeffery/deeprel v0.0.0\n\nreplace github.com/travisjeffery/deeprel => " + filepath.ToSlash(root) + "\n"
+	if err := os.WriteFile(filepath.Join(svcRepo, "go.mod"), []byte(svcMod), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	svcTestSrc := `package clisvc
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"testing"
+
+	"github.com/travisjeffery/deeprel/faulttest"
+)
+
+func TestServiceHTTPFaults(t *testing.T) {
+	ctrl := faulttest.FromEnv()
+	srv := faulttest.NewHTTPServer(ctrl, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "{\"ok\":true}\n")
+	}))
+	defer srv.Close()
+
+	client := &http.Client{}
+	if ctrl.Mode() == "fixed" {
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if len(via) > 0 && req.URL.Host != via[0].URL.Host {
+				return errors.New("cross-host redirect refused")
+			}
+			return nil
+		}
+	} else {
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if len(via) > 0 {
+				req.Header.Set("Authorization", via[0].Header.Get("Authorization"))
+			}
+			return nil
+		}
+	}
+
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL()+"/upstream", nil)
+	req.Header.Set("Authorization", "Bearer top-secret")
+	resp, err := client.Do(req)
+	if err == nil {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+	if ctrl.TriggeredCount() == 0 {
+		return
+	}
+	if srv.RedirectSink().HeaderLeaked("Authorization") {
+		t.Fatal("leaked Authorization across cross-host 302 redirect")
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(svcRepo, "svc_test.go"), []byte(svcTestSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svcOut := filepath.Join(work, "svc-scaffold")
+	stdout, stderr, code = runBin(t, bin,
+		"init-target",
+		"--repo", svcRepo,
+		"--kind", "go-test",
+		"--service-faults",
+		"--out", svcOut,
+		"--json",
+	)
+	if code != schema.ExitPass {
+		t.Fatalf("init-target go-test --service-faults expected exit 0, got %d (stderr=%s)", code, stderr)
+	}
+	svcInitRep, err := schema.ParseInitTargetReport([]byte(stdout))
+	if err != nil {
+		t.Fatalf("ParseInitTargetReport svc: %v\nstdout=%s", err, stdout)
+	}
+	if len(svcInitRep.Templates) != 1 {
+		t.Fatalf("expected 1 template in init-target report, got %v", svcInitRep.Templates)
+	}
+
+	// Bloated cassette with noise around http_redirect -> shrink via CLI and export Schema 1!
+	bloatedPath := filepath.Join(work, "bloated-redirect.json")
+	bloatedJSON := `{
+  "schema": 1,
+  "id": "cli-http-redirect",
+  "oracle": { "invariant": "target_contract", "require_fault_triggered": true },
+  "steps": [
+    { "op": "noop" },
+    { "op": "fault", "kind": "http_redirect", "at": "/upstream" },
+    { "op": "test", "key": "^TestServiceHTTPFaults$" },
+    { "op": "noop" }
+  ]
+}`
+	if err := os.WriteFile(bloatedPath, []byte(bloatedJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	shrunkPath := filepath.Join(work, "shrunk.json")
+	s1Path := filepath.Join(work, "shrunk.schema1.json")
+	stdout, stderr, code = runBin(t, bin,
+		"shrink",
+		"--target", svcInitRep.ManifestPath,
+		"--cassette", bloatedPath,
+		"--mode", "buggy",
+		"--out", shrunkPath,
+		"--export-schema1", s1Path,
+		"--json",
+	)
+	if code != schema.ExitConfirmed {
+		t.Fatalf("shrink buggy redirect expected exit 1, got %d (stdout=%s stderr=%s)", code, stdout, stderr)
+	}
+	vShrink, err := schema.ParseVerdict([]byte(stdout))
+	if err != nil {
+		t.Fatalf("ParseVerdict shrink: %v", err)
+	}
+	if vShrink.Shrink == nil || !vShrink.Shrink.OneMinimal || vShrink.Shrink.ShrunkSteps != 2 {
+		t.Fatalf("expected 1-minimal 2-step shrink, got %+v", vShrink.Shrink)
+	}
+
+	// Replay minimal Schema 1 on fixed mode -> refuted (exit 0)!
+	stdout, stderr, code = runBin(t, bin,
+		"replay",
+		"--target", svcInitRep.ManifestPath,
+		"--cassette", s1Path,
+		"--mode", "fixed",
+		"--json",
+	)
+	if code != schema.ExitPass {
+		t.Fatalf("replay Schema 1 on fixed mode expected exit 0, got %d (stdout=%s stderr=%s)", code, stdout, stderr)
+	}
+}

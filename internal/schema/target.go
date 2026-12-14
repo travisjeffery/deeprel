@@ -15,6 +15,10 @@ const (
 	TargetAdapterHTTP     = "http"
 	TargetAdapterGoTest   = "go-test"
 	TargetAdapterRustTest = "rust-test"
+	TargetAdapterCluster  = "cluster"
+
+	// MaxClusterNodes bounds the number of managed daemon processes in a single cluster run.
+	MaxClusterNodes = 16
 )
 
 // TargetBuildSpec describes an optional offline build command run once before sandbox execution.
@@ -56,6 +60,26 @@ type TargetRustTestSpec struct {
 	TestTarget       string `json:"test_target,omitempty"`
 	TestPattern      string `json:"test_pattern,omitempty"`
 	CompileTimeoutMS int    `json:"compile_timeout_ms,omitempty"`
+}
+
+// TargetClusterNodeSpec declares an explicit cluster member ID and optional per-node command/args/env overrides.
+type TargetClusterNodeSpec struct {
+	ID      string            `json:"id"`
+	Command []string          `json:"command,omitempty"`
+	Args    []string          `json:"args,omitempty"`
+	Env     map[string]string `json:"env,omitempty"`
+}
+
+// TargetClusterSpec configures a declarative multi-node daemon cluster with a built-in L4 TCP chaos proxy.
+type TargetClusterSpec struct {
+	NodeCount         int                     `json:"node_count,omitempty"`
+	Nodes             []TargetClusterNodeSpec `json:"nodes,omitempty"`
+	ReadyTimeoutMS    int                     `json:"ready_timeout_ms,omitempty"`
+	ShutdownTimeoutMS int                     `json:"shutdown_timeout_ms,omitempty"`
+	ClientPorts       bool                    `json:"client_ports,omitempty"`
+	StepCmd           []string                `json:"step_cmd,omitempty"`
+	ReadyMode         string                  `json:"ready_mode,omitempty"`  // tcp (default) | http
+	HealthPath        string                  `json:"health_path,omitempty"` // used when ready_mode == "http"
 }
 
 // TargetStateFile declares a durable state file inside DEEPREL_STATE_DIR verified by the deterministic observer.
@@ -109,7 +133,7 @@ type TargetManifest struct {
 	Schema        int                           `json:"schema"`
 	Kind          string                        `json:"kind"` // "deeprel-target"
 	Name          string                        `json:"name"`
-	Adapter       string                        `json:"adapter"` // cli | http | go-test | rust-test
+	Adapter       string                        `json:"adapter"` // cli | http | go-test | rust-test | cluster
 	WorkDir       string                        `json:"workdir,omitempty"`
 	Build         *TargetBuildSpec              `json:"build,omitempty"`
 	Command       []string                      `json:"command,omitempty"`
@@ -120,6 +144,7 @@ type TargetManifest struct {
 	HTTP          *TargetHTTPSpec               `json:"http,omitempty"`
 	GoTest        *TargetGoTestSpec             `json:"go_test,omitempty"`
 	RustTest      *TargetRustTestSpec           `json:"rust_test,omitempty"`
+	Cluster       *TargetClusterSpec            `json:"cluster,omitempty"`
 	StateFiles    []TargetStateFile             `json:"state_files,omitempty"`
 	SocketPath    string                        `json:"socket_path,omitempty"`
 	LockPath      string                        `json:"lock_path,omitempty"`
@@ -140,6 +165,7 @@ type InitTargetReport struct {
 	OutDir       string            `json:"out_dir"`
 	ManifestPath string            `json:"manifest_path"`
 	Cassettes    []string          `json:"cassettes"`
+	Templates    []string          `json:"templates,omitempty"`
 	ReadmePath   string            `json:"readme_path,omitempty"`
 	Commands     map[string]string `json:"commands,omitempty"`
 }
@@ -160,6 +186,7 @@ var (
 		"http":           {},
 		"go_test":        {},
 		"rust_test":      {},
+		"cluster":        {},
 		"state_files":    {},
 		"socket_path":    {},
 		"lock_path":      {},
@@ -199,6 +226,22 @@ var (
 		"test_pattern":       {},
 		"compile_timeout_ms": {},
 	}
+	allowedTargetClusterKeys = map[string]struct{}{
+		"node_count":          {},
+		"nodes":               {},
+		"ready_timeout_ms":    {},
+		"shutdown_timeout_ms": {},
+		"client_ports":        {},
+		"step_cmd":            {},
+		"ready_mode":          {},
+		"health_path":         {},
+	}
+	allowedTargetClusterNodeKeys = map[string]struct{}{
+		"id":      {},
+		"command": {},
+		"args":    {},
+		"env":     {},
+	}
 	allowedTargetStateFileKeys = map[string]struct{}{
 		"path":             {},
 		"format":           {},
@@ -224,6 +267,7 @@ var (
 		"out_dir":       {},
 		"manifest_path": {},
 		"cassettes":     {},
+		"templates":     {},
 		"readme_path":   {},
 		"commands":      {},
 	}
@@ -421,6 +465,69 @@ func ParseTargetManifest(raw []byte) (*TargetManifest, error) {
 		m.RustTest = rt
 	}
 
+	if rawCluster, exists := obj["cluster"]; exists && rawCluster != nil {
+		cObj, ok := rawCluster.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("field \"cluster\" must be an object, got %T", rawCluster)
+		}
+		if err := checkAllowedKeys(cObj, allowedTargetClusterKeys, "target.cluster"); err != nil {
+			return nil, err
+		}
+		cs := &TargetClusterSpec{}
+		if cs.NodeCount, _, err = optionalInt(cObj, "node_count"); err != nil {
+			return nil, err
+		}
+		if cs.ReadyTimeoutMS, _, err = optionalInt(cObj, "ready_timeout_ms"); err != nil {
+			return nil, err
+		}
+		if cs.ShutdownTimeoutMS, _, err = optionalInt(cObj, "shutdown_timeout_ms"); err != nil {
+			return nil, err
+		}
+		if cs.ClientPorts, _, err = optionalBool(cObj, "client_ports"); err != nil {
+			return nil, err
+		}
+		if cs.StepCmd, err = optionalStringSlice(cObj, "step_cmd"); err != nil {
+			return nil, err
+		}
+		if cs.ReadyMode, _, err = optionalString(cObj, "ready_mode"); err != nil {
+			return nil, err
+		}
+		if cs.HealthPath, _, err = optionalString(cObj, "health_path"); err != nil {
+			return nil, err
+		}
+		if rawNodes, exists := cObj["nodes"]; exists && rawNodes != nil {
+			arr, ok := rawNodes.([]any)
+			if !ok {
+				return nil, fmt.Errorf("cluster.nodes must be an array, got %T", rawNodes)
+			}
+			cs.Nodes = make([]TargetClusterNodeSpec, 0, len(arr))
+			for i, elem := range arr {
+				nObj, ok := elem.(map[string]any)
+				if !ok {
+					return nil, fmt.Errorf("cluster.nodes[%d] must be an object", i)
+				}
+				if err := checkAllowedKeys(nObj, allowedTargetClusterNodeKeys, fmt.Sprintf("target.cluster.nodes[%d]", i)); err != nil {
+					return nil, err
+				}
+				var ns TargetClusterNodeSpec
+				if ns.ID, _, err = optionalString(nObj, "id"); err != nil {
+					return nil, err
+				}
+				if ns.Command, err = optionalStringSlice(nObj, "command"); err != nil {
+					return nil, err
+				}
+				if ns.Args, err = optionalStringSlice(nObj, "args"); err != nil {
+					return nil, err
+				}
+				if ns.Env, err = optionalStringMap(nObj, "env"); err != nil {
+					return nil, err
+				}
+				cs.Nodes = append(cs.Nodes, ns)
+			}
+		}
+		m.Cluster = cs
+	}
+
 	if rawSF, exists := obj["state_files"]; exists && rawSF != nil {
 		arr, ok := rawSF.([]any)
 		if !ok {
@@ -524,9 +631,9 @@ func ValidateTargetManifest(m *TargetManifest) error {
 		return errors.New("target manifest requires non-empty name without control characters")
 	}
 	switch m.Adapter {
-	case TargetAdapterCLI, TargetAdapterHTTP, TargetAdapterGoTest, TargetAdapterRustTest:
+	case TargetAdapterCLI, TargetAdapterHTTP, TargetAdapterGoTest, TargetAdapterRustTest, TargetAdapterCluster:
 	default:
-		return fmt.Errorf("unsupported target adapter %q (expected cli, http, go-test, or rust-test)", m.Adapter)
+		return fmt.Errorf("unsupported target adapter %q (expected cli, http, go-test, rust-test, or cluster)", m.Adapter)
 	}
 	if m.WorkDir != "" {
 		if err := ValidateTargetPath(m.WorkDir); err != nil {
@@ -648,6 +755,9 @@ func ValidateTargetManifest(m *TargetManifest) error {
 		if m.RustTest != nil {
 			return errors.New("rust_test block is only valid for adapter \"rust-test\"")
 		}
+		if m.Cluster != nil {
+			return errors.New("cluster block is only valid for adapter \"cluster\"")
+		}
 		if len(m.Command) == 0 && m.Build == nil {
 			return errors.New("cli adapter requires command or build.cmd")
 		}
@@ -657,6 +767,9 @@ func ValidateTargetManifest(m *TargetManifest) error {
 		}
 		if m.RustTest != nil {
 			return errors.New("rust_test block is only valid for adapter \"rust-test\"")
+		}
+		if m.Cluster != nil {
+			return errors.New("cluster block is only valid for adapter \"cluster\"")
 		}
 		if len(m.Command) == 0 && m.Build == nil {
 			return errors.New("http adapter requires command or build.cmd")
@@ -696,6 +809,9 @@ func ValidateTargetManifest(m *TargetManifest) error {
 		if m.RustTest != nil {
 			return errors.New("rust_test block is only valid for adapter \"rust-test\"")
 		}
+		if m.Cluster != nil {
+			return errors.New("cluster block is only valid for adapter \"cluster\"")
+		}
 		if m.GoTest != nil {
 			if m.GoTest.Package != "" {
 				if err := validateRelativeOrDot(m.GoTest.Package); err != nil {
@@ -715,6 +831,9 @@ func ValidateTargetManifest(m *TargetManifest) error {
 		}
 		if m.GoTest != nil {
 			return errors.New("go_test block is only valid for adapter \"go-test\"")
+		}
+		if m.Cluster != nil {
+			return errors.New("cluster block is only valid for adapter \"cluster\"")
 		}
 		if m.RustTest != nil {
 			if m.RustTest.Package != "" {
@@ -736,12 +855,127 @@ func ValidateTargetManifest(m *TargetManifest) error {
 				return fmt.Errorf("rust_test.compile_timeout_ms must be >= 0 (got %d)", m.RustTest.CompileTimeoutMS)
 			}
 		}
+	case TargetAdapterCluster:
+		if m.HTTP != nil {
+			return errors.New("http block is only valid for adapter \"http\"")
+		}
+		if m.GoTest != nil {
+			return errors.New("go_test block is only valid for adapter \"go-test\"")
+		}
+		if m.RustTest != nil {
+			return errors.New("rust_test block is only valid for adapter \"rust-test\"")
+		}
+		if m.Cluster == nil {
+			return errors.New("cluster adapter requires a \"cluster\" configuration block")
+		}
+		cs := m.Cluster
+		if cs.ReadyTimeoutMS < 0 || cs.ShutdownTimeoutMS < 0 {
+			return errors.New("cluster timeouts must be >= 0")
+		}
+		switch cs.ReadyMode {
+		case "", "tcp":
+			if cs.HealthPath != "" {
+				return errors.New("cluster.health_path is only valid when cluster.ready_mode is \"http\"")
+			}
+		case "http":
+			if cs.HealthPath != "" {
+				if err := ValidateURLPath(cs.HealthPath); err != nil {
+					return fmt.Errorf("cluster.health_path: %w", err)
+				}
+			}
+		default:
+			return fmt.Errorf("unsupported cluster.ready_mode %q (expected tcp or http)", cs.ReadyMode)
+		}
+		if len(cs.StepCmd) > 0 {
+			if strings.TrimSpace(cs.StepCmd[0]) == "" {
+				return errors.New("cluster.step_cmd[0] must not be empty")
+			}
+			for i, tok := range cs.StepCmd {
+				if hasControlChars(tok) {
+					return fmt.Errorf("cluster.step_cmd[%d] contains control characters", i)
+				}
+			}
+		}
+		if len(cs.Nodes) > 0 {
+			if len(cs.Nodes) > MaxClusterNodes {
+				return fmt.Errorf("cluster.nodes exceeds maximum (%d > %d)", len(cs.Nodes), MaxClusterNodes)
+			}
+			if cs.NodeCount > 0 && cs.NodeCount != len(cs.Nodes) {
+				return fmt.Errorf("cluster.node_count (%d) conflicts with len(cluster.nodes) (%d)", cs.NodeCount, len(cs.Nodes))
+			}
+			if cs.NodeCount < 0 {
+				return fmt.Errorf("cluster.node_count must be >= 0 (got %d)", cs.NodeCount)
+			}
+			seenIDs := make(map[string]struct{}, len(cs.Nodes))
+			allNodesHaveCmd := true
+			for i, n := range cs.Nodes {
+				if err := ValidateClusterNodeID(n.ID); err != nil {
+					return fmt.Errorf("cluster.nodes[%d].id: %w", i, err)
+				}
+				if _, dup := seenIDs[n.ID]; dup {
+					return fmt.Errorf("duplicate cluster node id %q", n.ID)
+				}
+				seenIDs[n.ID] = struct{}{}
+				if len(n.Command) == 0 {
+					allNodesHaveCmd = false
+				} else if strings.TrimSpace(n.Command[0]) == "" {
+					return fmt.Errorf("cluster.nodes[%d].command[0] must not be empty", i)
+				}
+				for j, tok := range n.Command {
+					if hasControlChars(tok) {
+						return fmt.Errorf("cluster.nodes[%d].command[%d] contains control characters", i, j)
+					}
+				}
+				for j, tok := range n.Args {
+					if hasControlChars(tok) {
+						return fmt.Errorf("cluster.nodes[%d].args[%d] contains control characters", i, j)
+					}
+				}
+				for k, v := range n.Env {
+					if !isValidEnvName(k) {
+						return fmt.Errorf("cluster.nodes[%d].env invalid variable name %q", i, k)
+					}
+					if hasControlChars(v) {
+						return fmt.Errorf("cluster.nodes[%d].env[%q] contains control characters", i, k)
+					}
+				}
+			}
+			if len(m.Command) == 0 && m.Build == nil && !allNodesHaveCmd {
+				return errors.New("cluster adapter requires top-level command/build.cmd or per-node command on every node")
+			}
+		} else {
+			if cs.NodeCount <= 0 || cs.NodeCount > MaxClusterNodes {
+				return fmt.Errorf("cluster requires node_count between 1 and %d or explicit nodes", MaxClusterNodes)
+			}
+			if len(m.Command) == 0 && m.Build == nil {
+				return errors.New("cluster adapter requires command or build.cmd")
+			}
+		}
 	}
 
 	if m.Build == nil && m.Adapter != TargetAdapterGoTest && m.Adapter != TargetAdapterRustTest {
 		for _, tok := range m.Command {
 			if strings.Contains(tok, "${BIN}") {
 				return errors.New("command references ${BIN} without build.cmd or go-test/rust-test adapter")
+			}
+		}
+		if m.Cluster != nil {
+			for i, n := range m.Cluster.Nodes {
+				for _, tok := range n.Command {
+					if strings.Contains(tok, "${BIN}") {
+						return fmt.Errorf("cluster.nodes[%d].command references ${BIN} without build.cmd", i)
+					}
+				}
+				for _, tok := range n.Args {
+					if strings.Contains(tok, "${BIN}") {
+						return fmt.Errorf("cluster.nodes[%d].args references ${BIN} without build.cmd", i)
+					}
+				}
+			}
+			for _, tok := range m.Cluster.StepCmd {
+				if strings.Contains(tok, "${BIN}") {
+					return errors.New("cluster.step_cmd references ${BIN} without build.cmd")
+				}
 			}
 		}
 	}
@@ -828,6 +1062,9 @@ func ParseInitTargetReport(raw []byte) (*InitTargetReport, error) {
 		return nil, err
 	}
 	if rep.Cassettes, err = optionalStringSlice(obj, "cassettes"); err != nil {
+		return nil, err
+	}
+	if rep.Templates, err = optionalStringSlice(obj, "templates"); err != nil {
 		return nil, err
 	}
 	if rep.ReadmePath, _, err = optionalString(obj, "readme_path"); err != nil {
@@ -920,4 +1157,23 @@ func validateHTTPMethod(m string) error {
 	default:
 		return fmt.Errorf("unsupported HTTP method %q", m)
 	}
+}
+
+// ValidateClusterNodeID checks that id is a safe, portable cluster node identifier
+// usable in sandbox subdirectory paths and environment variable names.
+func ValidateClusterNodeID(id string) error {
+	if id == "" || len(id) > 64 {
+		return fmt.Errorf("node id %q must be 1..64 characters", id)
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		isAlnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 && !isAlnum {
+			return fmt.Errorf("node id %q must start with an ASCII letter or digit", id)
+		}
+		if !isAlnum && c != '_' && c != '-' {
+			return fmt.Errorf("node id %q contains invalid character %q", id, c)
+		}
+	}
+	return nil
 }
