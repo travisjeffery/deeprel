@@ -226,6 +226,40 @@ func TestParseGoTestJSONStreamOversizedEscapedLine(t *testing.T) {
 	}
 }
 
+func TestParseGoTestJSONStreamBuildOutputAndBuildFailEvents(t *testing.T) {
+	// Go 1.24+ build-output events omit Package and carry ImportPath; they must not create
+	// a phantom "" package state that flips allPackagesFinished to false.
+	streamWithBuildWarn := strings.Join([]string{
+		`{"ImportPath":"example.com/cgowarn","Action":"build-output","Output":"# example.com/cgowarn\n"}`,
+		`{"ImportPath":"example.com/cgowarn","Action":"build-output","Output":"warn.go:4:2: warning: benign\n"}`,
+		`{"Action":"start","Package":"example.com/cgowarn"}`,
+		`{"Action":"run","Package":"example.com/cgowarn","Test":"TestRecovered"}`,
+		`{"Action":"output","Package":"example.com/cgowarn","Test":"TestRecovered","Output":"2026/01/01 recovered panic: caught\n"}`,
+		`{"Action":"output","Package":"example.com/cgowarn","Test":"TestRecovered","Output":"    warn_test.go:12: caught failure\n"}`,
+		`{"Action":"output","Package":"example.com/cgowarn","Test":"TestRecovered","Output":"--- FAIL: TestRecovered (0.00s)\n"}`,
+		`{"Action":"fail","Package":"example.com/cgowarn","Test":"TestRecovered"}`,
+		`{"Action":"output","Package":"example.com/cgowarn","Output":"FAIL\n"}`,
+		`{"Action":"fail","Package":"example.com/cgowarn"}`,
+	}, "\n") + "\n"
+
+	parsed := parseGoTestJSONStream(streamWithBuildWarn)
+	if !parsed.allPackagesFinished || parsed.failCount != 1 || parsed.failedBuild != "" {
+		t.Fatalf("build-output must not break allPackagesFinished: %+v", parsed)
+	}
+	if sig := detectUnrecoveredGoTestCrash(parsed, "2026/01/01 recovered panic: caught\n", 1); sig != "" {
+		t.Fatalf("expected no crash signature after clean FAIL with build-output, got %q", sig)
+	}
+
+	streamWithBuildFail := strings.Join([]string{
+		`{"ImportPath":"example.com/broken","Action":"build-output","Output":"broken.go:3:1: syntax error\n"}`,
+		`{"ImportPath":"example.com/broken","Action":"build-fail"}`,
+	}, "\n") + "\n"
+	parsedFail := parseGoTestJSONStream(streamWithBuildFail)
+	if parsedFail.failedBuild != "example.com/broken" {
+		t.Fatalf("expected failedBuild=example.com/broken from build-fail event, got %+v", parsedFail)
+	}
+}
+
 func TestBuildGoTestArgvStripsManifestRunPreservesDashArgs(t *testing.T) {
 	prep := &Prepared{
 		WorkDir: t.TempDir(),
@@ -234,7 +268,7 @@ func TestBuildGoTestArgvStripsManifestRunPreservesDashArgs(t *testing.T) {
 			Kind:    "deeprel-target",
 			Name:    "argv-strip-test",
 			Adapter: schema.TargetAdapterGoTest,
-			Command: []string{"go", "test", "-v", "-run", "^TestDefault$", "--run=^TestAlsoDefault$", "./...", "-args", "-run", "keep-binary-flag"},
+			Command: []string{"go", "test", "-v", "-run", "^TestDefault$", "--run=^TestAlsoDefault$", "-test.run", "^TestThird$", "--test.run=^TestFourth$", "./...", "-args", "-run", "keep-binary-flag"},
 		},
 	}
 
@@ -243,8 +277,10 @@ func TestBuildGoTestArgvStripsManifestRunPreservesDashArgs(t *testing.T) {
 	if !strings.Contains(joined, "-run ^TestSpecific$") {
 		t.Fatalf("expected explicit step -run ^TestSpecific$, got: %v", got)
 	}
-	if strings.Contains(joined, "^TestDefault$") || strings.Contains(joined, "^TestAlsoDefault$") {
-		t.Fatalf("expected manifest -run flags stripped before -args, got: %v", got)
+	for _, oldPat := range []string{"^TestDefault$", "^TestAlsoDefault$", "^TestThird$", "^TestFourth$"} {
+		if strings.Contains(joined, oldPat) {
+			t.Fatalf("expected manifest run filter %q stripped before -args, got: %v", oldPat, got)
+		}
 	}
 	if !strings.HasSuffix(joined, "-args -run keep-binary-flag") {
 		t.Fatalf("expected -args tail preserved verbatim, got: %v", got)

@@ -3224,6 +3224,8 @@ func TestSpecific(t *testing.T) {
 		for _, cmdSpec := range [][]string{
 			{"go", "test", "-run", "^TestDefault$", "."},
 			{"go", "test", "-run=^TestDefault$", "."},
+			{"go", "test", "-test.run", "^TestDefault$", "."},
+			{"go", "test", "--test.run=^TestDefault$", "."},
 		} {
 			m := &schema.TargetManifest{
 				Schema:  1,
@@ -3272,6 +3274,100 @@ func TestSpecific(t *testing.T) {
 			if vDef.Status != schema.StatusRefuted || vDef.ExitCode != schema.ExitPass {
 				t.Fatalf("cmd=%v default step expected refuted/0, got %s/%d: %s", cmdSpec, vDef.Status, vDef.ExitCode, vDef.Summary)
 			}
+		}
+	})
+
+	t.Run("cgo_build_output_warning_preserves_recovered_panic_classification", func(t *testing.T) {
+		repo := t.TempDir()
+		writeFiles(t, repo, map[string]string{
+			"go.mod": "module example.com/cgowarn\n\ngo 1.24\n",
+			"warn.go": `package cgowarn
+
+/*
+#warning "benign cgo compiler warning for build-output JSON event"
+static int cgo_add(int a, int b) { return a + b; }
+*/
+import "C"
+
+func Add(a, b int) int {
+	return int(C.cgo_add(C.int(a), C.int(b)))
+}
+`,
+			"warn_test.go": `package cgowarn
+
+import (
+	"log"
+	"testing"
+)
+
+func TestRecoveredPanicWithStderr(t *testing.T) {
+	if Add(1, 2) != 3 {
+		t.Fatal("bad math")
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("recovered panic: %v", r)
+			t.Fatalf("caught:\npanic: %v", r)
+		}
+	}()
+	panic("simulated bug")
+}
+
+func TestPassingLogRecoveredPanic(t *testing.T) {
+	if Add(2, 3) != 5 {
+		t.Fatal("bad math")
+	}
+	log.Printf("recovered panic: handled cleanly")
+}
+
+func TestUnrecoveredPanicWithCGOWarning(t *testing.T) {
+	_ = Add(1, 1)
+	panic("real unrecovered crash")
+}
+`,
+		})
+
+		m := &schema.TargetManifest{
+			Schema:  1,
+			Kind:    "deeprel-target",
+			Name:    "cgo-build-output-warn",
+			Adapter: schema.TargetAdapterGoTest,
+			WorkDir: repo,
+			CGO:     true,
+			Command: []string{"go", "test", "."},
+		}
+		prep, err := target.Prepare(ctx, m, filepath.Join(repo, "deeprel-target.json"))
+		if err != nil {
+			t.Fatalf("Prepare cgo warning target: %v", err)
+		}
+		defer prep.Close()
+
+		evalPat := func(pat string) schema.Verdict {
+			cas := &schema.Cassette{
+				Schema: 1,
+				Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: false, RequireFaultTriggeredSet: true},
+				Steps:  []schema.Step{{Op: "test", Key: pat}},
+			}
+			res := target.Execute(ctx, prep, cas, target.RunOptions{StepTimeout: 30 * time.Second})
+			return oracle.Evaluate(target.EffectiveCassetteForOracle(cas, m), res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+		}
+
+		vRec := evalPat("^TestRecoveredPanicWithStderr$")
+		if vRec.Status != schema.StatusConfirmed || vRec.ExitCode != schema.ExitConfirmed {
+			t.Fatalf("cgo build-output + recovered panic expected confirmed/1, got %s/%d: %s", vRec.Status, vRec.ExitCode, vRec.Summary)
+		}
+		if !strings.Contains(strings.Join(factLines(t, vRec), "\n"), "caught:") {
+			t.Fatalf("expected 'caught:' in failed_test_output, got %#v", vRec.Observation.Facts["failed_test_output"])
+		}
+
+		vPass := evalPat("^TestPassingLogRecoveredPanic$")
+		if vPass.Status != schema.StatusRefuted || vPass.ExitCode != schema.ExitPass {
+			t.Fatalf("cgo build-output + passing log recovered panic expected refuted/0, got %s/%d: %s", vPass.Status, vPass.ExitCode, vPass.Summary)
+		}
+
+		vUnrec := evalPat("^TestUnrecoveredPanicWithCGOWarning$")
+		if vUnrec.Status != schema.StatusError || vUnrec.ExitCode != schema.ExitError {
+			t.Fatalf("cgo build-output + unrecovered panic expected error/2, got %s/%d: %s", vUnrec.Status, vUnrec.ExitCode, vUnrec.Summary)
 		}
 	})
 }

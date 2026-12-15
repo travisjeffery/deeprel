@@ -1534,6 +1534,7 @@ type goTestPackageState struct {
 type goTestJSONEvent struct {
 	Action      string  `json:"Action"`
 	Package     string  `json:"Package"`
+	ImportPath  string  `json:"ImportPath"`
 	Test        string  `json:"Test"`
 	Elapsed     float64 `json:"Elapsed"`
 	Output      string  `json:"Output"`
@@ -1728,6 +1729,24 @@ func parseGoTestJSONStream(raw string) goTestParseResult {
 		}
 		if ev.FailedBuild != "" && res.failedBuild == "" {
 			res.failedBuild = ev.FailedBuild
+		}
+		// Go 1.24+ emits build-output / build-fail events with ImportPath and empty Package;
+		// handle them before getPkg so they never create a phantom "" package entry.
+		switch ev.Action {
+		case "build-output":
+			return true
+		case "build-fail":
+			if res.failedBuild == "" {
+				if ev.ImportPath != "" {
+					res.failedBuild = ev.ImportPath
+				} else {
+					res.failedBuild = "build-fail"
+				}
+			}
+			return true
+		}
+		if ev.ImportPath != "" && ev.Package == "" {
+			return true
 		}
 		ps := getPkg(ev.Package)
 		switch ev.Action {
@@ -3419,7 +3438,7 @@ func buildGoTestArgv(prepared *Prepared, mode string, st schema.Step, vars map[s
 		} else if tpl, ok := m.StepTemplates["*"]; ok && tpl.Args != nil {
 			tail = append(tail, expandSlice(tpl.Args, vars)...)
 		} else {
-			if !hasAnyFlag(tail, "-count", "--count") {
+			if !hasAnyFlag(tail, "-count", "--count", "-test.count", "--test.count") {
 				extra = append(extra, "-count=1")
 			}
 			pattern := "^Test"
@@ -3434,9 +3453,9 @@ func buildGoTestArgv(prepared *Prepared, mode string, st schema.Step, vars map[s
 				explicitRun = true
 			}
 			if explicitRun {
-				tail = stripFlagArgs(tail, []string{"-args", "--"}, "-run", "--run")
+				tail = stripFlagArgs(tail, []string{"-args", "--"}, "-run", "--run", "-test.run", "--test.run")
 				extra = append(extra, "-run", pattern)
-			} else if !hasAnyFlag(tail, "-run", "--run") {
+			} else if !hasAnyFlag(tail, "-run", "--run", "-test.run", "--test.run") {
 				extra = append(extra, "-run", pattern)
 			}
 		}
@@ -3448,7 +3467,7 @@ func buildGoTestArgv(prepared *Prepared, mode string, st schema.Step, vars map[s
 		if len(m.Args) > 0 {
 			mArgs := expandSlice(m.Args, vars)
 			if explicitRun {
-				mArgs = stripFlagArgs(mArgs, []string{"-args", "--"}, "-run", "--run")
+				mArgs = stripFlagArgs(mArgs, []string{"-args", "--"}, "-run", "--run", "-test.run", "--test.run")
 			}
 			base = append(base, mArgs...)
 		}
@@ -3456,7 +3475,7 @@ func buildGoTestArgv(prepared *Prepared, mode string, st schema.Step, vars map[s
 			if ov, ok := m.Modes[mode]; ok && len(ov.Args) > 0 {
 				ovArgs := expandSlice(ov.Args, vars)
 				if explicitRun {
-					ovArgs = stripFlagArgs(ovArgs, []string{"-args", "--"}, "-run", "--run")
+					ovArgs = stripFlagArgs(ovArgs, []string{"-args", "--"}, "-run", "--run", "-test.run", "--test.run")
 				}
 				base = append(base, ovArgs...)
 			}
