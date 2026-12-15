@@ -152,6 +152,7 @@ func scanStatic(absRoot string, includes []string, maxFiles int, includeGenerate
 	}
 
 	fset := token.NewFileSet()
+	var parsedGo []parsedGoFile
 	for _, sf := range matched {
 		fi, err := os.Stat(sf.fullPath)
 		if err != nil || fi.IsDir() || fi.Size() > MaxScanFileBytes {
@@ -180,7 +181,11 @@ func scanStatic(absRoot string, includes []string, maxFiles int, includeGenerate
 				continue
 			}
 			stats.GoFilesParsed++
-			findings = append(findings, analyzeGoFile(fset, parsed, sf.relPath, src)...)
+			parsedGo = append(parsedGo, parsedGoFile{
+				relPath: sf.relPath,
+				src:     src,
+				file:    parsed,
+			})
 		case kindRust:
 			stats.RustFilesScanned++
 			findings = append(findings, analyzeRustFile(sf.relPath, src)...)
@@ -197,6 +202,10 @@ func scanStatic(absRoot string, includes []string, maxFiles int, includeGenerate
 			stats.ConfigFilesScanned++
 			findings = append(findings, analyzeConfigFile(sf.relPath, src)...)
 		}
+	}
+
+	if len(parsedGo) > 0 {
+		findings = append(findings, analyzeGoFiles(fset, parsedGo)...)
 	}
 
 	summaries := buildFileSummaries(docs, summaryFileCap, summaryTotalCap)

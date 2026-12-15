@@ -3,6 +3,7 @@ package scan
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/travisjeffery/deeprel/internal/schema"
@@ -31,6 +32,7 @@ var (
 	reRustStateAssign  = regexp.MustCompile(`\b(?:self\.)?(?:term|epoch|generation|current_term|leader_id|cursor|offset|last_applied|commit_index|high_water)\s*=\s*[^=]`)
 	reRustSyncCall     = regexp.MustCompile(`\b(?:sync_dir|fsync_dir|dir_sync|fsync|fdatasync)\s*\(`)
 	reRustDirSyncCall  = regexp.MustCompile(`\b(?:sync_dir|fsync_dir|dir_sync)\s*\(`)
+	reRustIntConstDecl = regexp.MustCompile(`^\s*(?:pub(?:\s*\([^)]*\))?\s+)?const\s+([A-Z_][A-Z0-9_]*)\s*:\s*(?:usize|u8|u16|u32|u64|u128|isize|i32|i64)\s*=\s*([0-9][0-9_]*|0x[0-9a-fA-F_]+)\s*;`)
 )
 
 func analyzeRustFile(relPath, src string) []schema.Candidate {
@@ -40,6 +42,7 @@ func analyzeRustFile(relPath, src string) []schema.Candidate {
 	cleanMeta := scanRustLineMeta(clean)
 	origLines := strings.Split(src, "\n")
 	cleanLines := strings.Split(clean, "\n")
+	intConsts := extractRustIntConsts(cleanLines)
 
 	scopes := extractRustFunctions(cleanLines, cleanMeta)
 	if len(scopes) == 0 {
@@ -158,7 +161,7 @@ func analyzeRustFile(relPath, src string) []schema.Candidate {
 		}
 
 		// 5. partial-write-io-timeout: Unchecked unwrap()/expect() on disk/IO or recovery paths.
-		if uLine, detail, severity, hit := findRustUncheckedIORecoveryUnwrap(cleanLines, sc, fnLower); hit && isInnermostForLine(sc, uLine) {
+		if uLine, detail, severity, hit := findRustUncheckedIORecoveryUnwrap(cleanLines, sc, fnLower, intConsts); hit && isInnermostForLine(sc, uLine) {
 			out = append(out, schema.Candidate{
 				Class:      schema.ClassPartialWriteIOTimeout,
 				Title:      "Unchecked unwrap/expect on disk I/O or recovery path",
@@ -288,7 +291,7 @@ func rustHasDirSync(block, blockLower string) bool {
 	return false
 }
 
-func findRustUncheckedIORecoveryUnwrap(cleanLines []string, sc rustFuncScope, fnLower string) (int, string, string, bool) {
+func findRustUncheckedIORecoveryUnwrap(cleanLines []string, sc rustFuncScope, fnLower string, intConsts map[string]int64) (int, string, string, bool) {
 	isRecoveryFn := strings.Contains(fnLower, "recover") ||
 		strings.Contains(fnLower, "restore") ||
 		strings.Contains(fnLower, "reopen") ||
@@ -308,43 +311,950 @@ func findRustUncheckedIORecoveryUnwrap(cleanLines []string, sc rustFuncScope, fn
 		"fs::read", "fs::write", "fs::rename", "fs::remove", "fs::metadata",
 		"file::open", "file::create", "openoptions", "read_exact", "read_to_end",
 		"read_to_string", "read_dir", ".seek(", ".metadata(", ".sync_all(", ".sync_data(",
-		".write_all(", ".set_len(", "from_slice(", "from_str(", "from_reader(",
+		".write_all(", ".set_len(", "from_slice(", "new_from_slice(", "from_str(", "from_reader(",
 		"from_be_bytes", "from_le_bytes", "from_utf8(", "try_into(",
 	}
 
 	for ln := sc.startLine; ln <= sc.endLine && ln <= len(cleanLines); ln++ {
 		line := cleanLines[ln-1]
-		if !reRustUnwrapExpect.MatchString(line) {
+		matches := reRustUnwrapExpect.FindAllStringIndex(line, -1)
+		if len(matches) == 0 {
 			continue
 		}
-		// Skip common non-disk mutex/time idioms unless paired with explicit I/O tokens.
-		lineLower := strings.ToLower(line)
-		ctxText := lineLower
-		if ln > sc.startLine {
-			ctxText = strings.ToLower(cleanLines[ln-2]) + " " + lineLower
-		}
 
-		matchedIO := ""
-		for _, tok := range ioTokens {
-			if strings.Contains(ctxText, tok) {
-				matchedIO = tok
-				break
+		// Inspect each .unwrap() / .expect(...) occurrence on this line independently.
+		// When an occurrence is provably safe, mask only that safe sub-expression on maskedLine
+		// so outer fallible calls (e.g. fs::read_to_string(format!("{}", u32::from_be_bytes(buf[0..4].try_into().unwrap()))).unwrap())
+		// remain fully visible while unrelated .lock().unwrap() calls are not contaminated.
+		// Only pull preceding continuation lines when this occurrence's receiver actually continues
+		// from an earlier line (leading '.', empty prefix, or unmatched closing ')' / ']').
+		maskedLine := []byte(line)
+		for _, m := range matches {
+			exprStart, unmatchedParens, unmatchedBrackets, unmatchedBraces, needsPrev := analyzeRustExprOnLine(string(maskedLine), m[0])
+			var prevRaw, prevMasked string
+			if needsPrev {
+				prevRaw, prevMasked = collectRustContinuationPrefix(cleanLines, sc.startLine, ln, unmatchedParens, unmatchedBrackets, unmatchedBraces, intConsts)
 			}
-		}
-		if matchedIO != "" {
-			sev := "medium"
-			if isRecoveryFn {
-				sev = "high"
+
+			prefixRaw := line[exprStart:m[0]]
+			if prevRaw != "" {
+				prefixRaw = prevRaw + " " + prefixRaw
 			}
-			return ln, fmt.Sprintf("uses unchecked unwrap/expect on disk/IO operation (%s)", strings.TrimSuffix(matchedIO, "(")), sev, true
-		}
-		if isRecoveryFn && !strings.Contains(lineLower, ".lock()") && !strings.Contains(lineLower, ".read().unwrap") &&
-			!strings.Contains(lineLower, ".write().unwrap") && !strings.Contains(lineLower, "systemtime") &&
-			!strings.Contains(lineLower, "nonzero") {
-			return ln, "uses unchecked unwrap/expect on recovery/load path", "high", true
+			if isProvablySafeRustUnwrapPrefix(prefixRaw, intConsts) {
+				maskSafeRustUnwrapSpan(line, maskedLine, m[0], m[1])
+				continue
+			}
+
+			occSegment := string(maskedLine[exprStart:m[1]])
+			occLower := strings.ToLower(occSegment)
+			ctxText := occLower
+			if prevMasked != "" {
+				ctxText = strings.ToLower(prevMasked) + " " + occLower
+			}
+
+			matchedIO := ""
+			for _, tok := range ioTokens {
+				if rustContainsToken(ctxText, tok) {
+					matchedIO = tok
+					break
+				}
+			}
+			if matchedIO != "" {
+				sev := "medium"
+				if isRecoveryFn {
+					sev = "high"
+				}
+				return ln, fmt.Sprintf("uses unchecked unwrap/expect on disk/IO operation (%s)", strings.TrimSuffix(matchedIO, "(")), sev, true
+			}
+			if isRecoveryFn && !isExemptRustRecoveryUnwrap(ctxText) {
+				return ln, "uses unchecked unwrap/expect on recovery/load path", "high", true
+			}
 		}
 	}
 	return 0, "", "", false
+}
+
+func extractRustIntConsts(cleanLines []string) map[string]int64 {
+	out := make(map[string]int64)
+	for _, line := range cleanLines {
+		m := reRustIntConstDecl.FindStringSubmatch(line)
+		if len(m) != 3 {
+			continue
+		}
+		if v, ok := parseRustIntLiteral(m[2]); ok {
+			out[m[1]] = v
+		}
+	}
+	return out
+}
+
+func rustContainsToken(haystack, tok string) bool {
+	if len(tok) == 0 {
+		return false
+	}
+	// Tokens starting with an identifier character (e.g. "from_slice(") must not match inside
+	// a longer identifier such as "new_from_slice(".
+	requireBoundary := isIdentChar(tok[0])
+	start := 0
+	for {
+		idx := strings.Index(haystack[start:], tok)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		if !requireBoundary || pos == 0 || !isIdentChar(haystack[pos-1]) {
+			return true
+		}
+		start = pos + 1
+	}
+}
+
+func isProvablySafeRustUnwrapPrefix(prefix string, intConsts map[string]int64) bool {
+	if isSafeRustFixedSliceTryInto(prefix, intConsts) {
+		return true
+	}
+	if isSafeRustHMACNewFromSlice(prefix) {
+		return true
+	}
+	return false
+}
+
+func isExemptRustRecoveryUnwrap(ctxLower string) bool {
+	return strings.Contains(ctxLower, ".lock()") ||
+		strings.Contains(ctxLower, ".read().unwrap") || strings.Contains(ctxLower, ".read() .unwrap") ||
+		strings.Contains(ctxLower, ".write().unwrap") || strings.Contains(ctxLower, ".write() .unwrap") ||
+		strings.Contains(ctxLower, "systemtime") || strings.Contains(ctxLower, "nonzero")
+}
+
+// skipRustCharLitBackward detects a Rust char literal ending at s[i] == '\”
+// (e.g. `')'`, `'"'`, `'\”`) and returns the index of its opening quote so a backward
+// scanner skips the inner byte without disturbing Rust lifetime tokens like `'a`.
+func skipRustCharLitBackward(s string, i int) int {
+	if i >= 3 && s[i-2] == '\\' && s[i-3] == '\'' {
+		return i - 3
+	}
+	if i >= 2 && s[i-2] == '\'' && s[i-1] != '\\' && s[i-1] != '\'' {
+		return i - 2
+	}
+	return i
+}
+
+// analyzeRustExprOnLine walks backward from matchStart on line to locate the start of the
+// current unwrap/expect expression (stopping at any top-level ';', ',', or unmatched opening
+// '(', '[', '{' outside string/char literals) and determines whether the receiver continues
+// from preceding lines (empty prefix, leading '.', or unmatched closing ')' / ']' / '}').
+func analyzeRustExprOnLine(line string, matchStart int) (exprStart, unmatchedParens, unmatchedBrackets, unmatchedBraces int, needsPrev bool) {
+	if matchStart > len(line) {
+		matchStart = len(line)
+	}
+	parenDepth := 0
+	bracketDepth := 0
+	braceDepth := 0
+	inStr := false
+	exprStart = 0
+
+	for i := matchStart - 1; i >= 0; i-- {
+		c := line[i]
+		if !inStr && c == '\'' {
+			if next := skipRustCharLitBackward(line, i); next != i {
+				i = next
+				continue
+			}
+		}
+		if c == '"' && (i == 0 || line[i-1] != '\\') {
+			inStr = !inStr
+			continue
+		}
+		if inStr {
+			continue
+		}
+		switch c {
+		case ')':
+			parenDepth++
+		case '(':
+			if parenDepth > 0 {
+				parenDepth--
+			} else {
+				exprStart = i + 1
+				goto done
+			}
+		case ']':
+			bracketDepth++
+		case '[':
+			if bracketDepth > 0 {
+				bracketDepth--
+			} else {
+				exprStart = i + 1
+				goto done
+			}
+		case '}':
+			braceDepth++
+		case '{':
+			if braceDepth > 0 {
+				braceDepth--
+			} else {
+				exprStart = i + 1
+				goto done
+			}
+		case ';', ',':
+			if parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 {
+				exprStart = i + 1
+				goto done
+			}
+		}
+	}
+
+done:
+	if exprStart > 0 {
+		// Bounded by an explicit same-line delimiter (';', ',', or enclosing '('/'['/'{').
+		return exprStart, 0, 0, 0, false
+	}
+	trimmed := strings.TrimSpace(line[:matchStart])
+	if parenDepth > 0 || bracketDepth > 0 || braceDepth > 0 || trimmed == "" || strings.HasPrefix(trimmed, ".") {
+		return 0, parenDepth, bracketDepth, braceDepth, true
+	}
+	return 0, 0, 0, 0, false
+}
+
+// collectRustContinuationPrefix gathers only the preceding lines that syntactically belong
+// to the current multi-line receiver expression (up to 8 non-empty lines), stopping at balanced
+// statement/field boundaries (';', '{', '}', ',') and trimming anything before an earlier
+// top-level delimiter on the head line.
+// Returns both the raw prefix (for provably-safe conversion matching) and a version with safe
+// sub-expressions masked out (for fallible I/O token matching).
+func collectRustContinuationPrefix(cleanLines []string, startLine, ln, initParens, initBrackets, initBraces int, intConsts map[string]int64) (string, string) {
+	parenDepth := initParens
+	bracketDepth := initBrackets
+	braceDepth := initBraces
+	var rawParts []string
+	var maskedParts []string
+
+	for back := ln - 1; back >= startLine && len(rawParts) < 8; back-- {
+		t := strings.TrimSpace(cleanLines[back-1])
+		if t == "" {
+			continue
+		}
+		last := t[len(t)-1]
+		if parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 {
+			if last == ';' || last == '{' || last == '}' || last == ',' {
+				break
+			}
+		}
+
+		// Scan backward across this line to update unmatched delimiter depths and stop
+		// at any top-level statement/field/enclosing delimiter on the expression's head line.
+		cutIdx := 0
+		hitBoundary := false
+		inStr := false
+		for i := len(t) - 1; i >= 0; i-- {
+			c := t[i]
+			if !inStr && c == '\'' {
+				if next := skipRustCharLitBackward(t, i); next != i {
+					i = next
+					continue
+				}
+			}
+			if c == '"' && (i == 0 || t[i-1] != '\\') {
+				inStr = !inStr
+				continue
+			}
+			if inStr {
+				continue
+			}
+			switch c {
+			case ')':
+				parenDepth++
+			case '(':
+				if parenDepth > 0 {
+					parenDepth--
+				} else {
+					cutIdx = i + 1
+					hitBoundary = true
+				}
+			case ']':
+				bracketDepth++
+			case '[':
+				if bracketDepth > 0 {
+					bracketDepth--
+				} else {
+					cutIdx = i + 1
+					hitBoundary = true
+				}
+			case '}':
+				braceDepth++
+			case '{':
+				if braceDepth > 0 {
+					braceDepth--
+				} else {
+					cutIdx = i + 1
+					hitBoundary = true
+				}
+			case ';', ',':
+				if parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 {
+					cutIdx = i + 1
+					hitBoundary = true
+				}
+			}
+			if hitBoundary {
+				break
+			}
+		}
+
+		seg := strings.TrimSpace(t[cutIdx:])
+		if seg != "" {
+			rawParts = append([]string{seg}, rawParts...)
+			maskedParts = append([]string{maskSafeSpansOnRustLine(seg, intConsts)}, maskedParts...)
+		}
+
+		if hitBoundary || (parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 && !strings.HasPrefix(seg, ".")) {
+			break
+		}
+	}
+	return strings.Join(rawParts, " "), strings.Join(maskedParts, " ")
+}
+
+func maskSafeSpansOnRustLine(line string, intConsts map[string]int64) string {
+	matches := reRustUnwrapExpect.FindAllStringIndex(line, -1)
+	if len(matches) == 0 {
+		return line
+	}
+	masked := []byte(line)
+	for _, m := range matches {
+		if isProvablySafeRustUnwrapPrefix(line[:m[0]], intConsts) {
+			maskSafeRustUnwrapSpan(line, masked, m[0], m[1])
+		}
+	}
+	return string(masked)
+}
+
+// maskSafeRustUnwrapSpan overwrites only the provably safe unwrap/expect sub-expression
+// (and an immediate enclosing from_{be,le,ne}_bytes(...) wrapper if present) with spaces
+// in maskedLine so nested outer calls like fs::read_to_string(format!(..., safe)).unwrap()
+// keep their outer I/O tokens intact while safe conversions never taint sibling unwraps.
+func maskSafeRustUnwrapSpan(line string, maskedLine []byte, matchStart, matchEnd int) {
+	safeEnd := matchEnd
+	if safeEnd > 0 && safeEnd <= len(line) && line[safeEnd-1] == '(' {
+		if closeIdx := findMatchingParenForward(line, safeEnd-1); closeIdx >= 0 {
+			safeEnd = closeIdx + 1
+		}
+	}
+
+	safeStart := matchStart
+	pre := strings.TrimRight(line[:matchStart], " \t\r\n")
+	if strings.HasSuffix(pre, ")") {
+		if openP := findMatchingParenBackward(pre, len(pre)-1); openP >= 0 {
+			beforeP := strings.TrimRight(pre[:openP], " \t\r\n")
+			// Strip optional turbofish ::<...> before '('.
+			if strings.HasSuffix(beforeP, ">") {
+				if lt := findMatchingAngleBackward(beforeP, len(beforeP)-1); lt >= 2 {
+					preA := strings.TrimRight(beforeP[:lt], " \t\r\n")
+					if strings.HasSuffix(preA, "::") {
+						beforeP = strings.TrimRight(preA[:len(preA)-2], " \t\r\n")
+					}
+				}
+			}
+			switch {
+			case strings.HasSuffix(beforeP, "try_into"):
+				nameStart := len(beforeP) - len("try_into")
+				beforeName := strings.TrimRight(beforeP[:nameStart], " \t\r\n")
+				if strings.HasSuffix(beforeName, ".") {
+					targetEnd := len(strings.TrimRight(beforeName[:len(beforeName)-1], " \t\r\n"))
+					safeStart = walkBackRustSliceExprStart(line, targetEnd)
+				} else if strings.HasSuffix(beforeName, "::") {
+					pathEnd := len(strings.TrimRight(beforeName[:len(beforeName)-2], " \t\r\n"))
+					p := extractRustLeadingPath(line[:pathEnd])
+					safeStart = pathEnd - len(p)
+				}
+			case strings.HasSuffix(beforeP, "new_from_slice"):
+				nameStart := len(beforeP) - len("new_from_slice")
+				beforeName := strings.TrimRight(beforeP[:nameStart], " \t\r\n")
+				safeStart = nameStart
+				if strings.HasSuffix(beforeName, "::") {
+					pathEnd := len(strings.TrimRight(beforeName[:len(beforeName)-2], " \t\r\n"))
+					p := extractRustLeadingPath(line[:pathEnd])
+					safeStart = pathEnd - len(p)
+				}
+			}
+		}
+	}
+
+	// If immediately wrapped as the sole argument of <T>::from_{be,le,ne}_bytes(...), mask that wrapper too.
+	beforeSafe := strings.TrimRight(line[:safeStart], " \t\r\n")
+	afterSafe := strings.TrimLeft(line[safeEnd:], " \t\r\n")
+	if strings.HasSuffix(beforeSafe, "(") && strings.HasPrefix(afterSafe, ")") {
+		fnHead := strings.TrimRight(beforeSafe[:len(beforeSafe)-1], " \t\r\n")
+		for _, fnName := range []string{"from_be_bytes", "from_le_bytes", "from_ne_bytes"} {
+			if strings.HasSuffix(fnHead, fnName) {
+				p := extractRustLeadingPath(fnHead)
+				safeStart = len(fnHead) - len(p)
+				closePos := strings.IndexByte(line[safeEnd:], ')')
+				if closePos >= 0 {
+					safeEnd = safeEnd + closePos + 1
+				}
+				break
+			}
+		}
+	}
+
+	if safeStart < 0 {
+		safeStart = 0
+	}
+	if safeEnd > len(maskedLine) {
+		safeEnd = len(maskedLine)
+	}
+	for i := safeStart; i < safeEnd; i++ {
+		maskedLine[i] = ' '
+	}
+}
+
+func walkBackRustSliceExprStart(line string, end int) int {
+	pos := end
+	for pos > 0 && (line[pos-1] == ' ' || line[pos-1] == '\t') {
+		pos--
+	}
+	// Handle parenthesized target like `(&buf[0..4])`.
+	if pos > 0 && line[pos-1] == ')' {
+		if openP := findMatchingParenBackward(line[:pos], pos-1); openP >= 0 {
+			before := strings.TrimRight(line[:openP], " \t")
+			if before == "" || (!isIdentChar(before[len(before)-1]) && before[len(before)-1] != '>') {
+				return openP
+			}
+		}
+	}
+	if pos > 0 && line[pos-1] == ']' {
+		if openB := findMatchingBracketBackward(line[:pos], pos-1); openB > 0 {
+			i := openB
+			for i > 0 {
+				for i > 0 && (line[i-1] == ' ' || line[i-1] == '\t') {
+					i--
+				}
+				if i == 0 {
+					break
+				}
+				switch line[i-1] {
+				case ')':
+					openP := findMatchingParenBackward(line[:i], i-1)
+					if openP < 0 {
+						goto doneWalk
+					}
+					i = openP
+				case ']':
+					openSub := findMatchingBracketBackward(line[:i], i-1)
+					if openSub < 0 {
+						goto doneWalk
+					}
+					i = openSub
+				default:
+					if isIdentChar(line[i-1]) || line[i-1] == '.' || line[i-1] == ':' {
+						i--
+					} else {
+						goto doneWalk
+					}
+				}
+			}
+		doneWalk:
+			if i > 0 && line[i-1] == '&' {
+				i--
+			}
+			return i
+		}
+	}
+	return end
+}
+
+func findMatchingParenForward(s string, openIdx int) int {
+	if openIdx < 0 || openIdx >= len(s) || s[openIdx] != '(' {
+		return -1
+	}
+	depth := 0
+	inStr := false
+	for i := openIdx; i < len(s); i++ {
+		c := s[i]
+		if c == '"' && (i == 0 || s[i-1] != '\\') {
+			inStr = !inStr
+			continue
+		}
+		if inStr {
+			continue
+		}
+		if c == '(' {
+			depth++
+		} else if c == ')' {
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// isSafeRustFixedSliceTryInto returns true when prefix ends with a `.try_into()` (or `TryInto::try_into(...)`)
+// conversion applied to a byte slice indexed by a provably constant-length range, such as:
+//   - buf[0..4].try_into()
+//   - bytes[pos..pos + 8].try_into()
+//   - slice[..16].try_into()
+//   - bytes[end - 4..end].try_into()
+//
+// Dynamic-length slices (buf[0..n], buf[start..end], buf[4..], buf[..], slice.try_into()) return false.
+func isSafeRustFixedSliceTryInto(prefix string, intConsts map[string]int64) bool {
+	target, ok := extractRustTryIntoTarget(prefix)
+	if !ok {
+		return false
+	}
+	target = unwrapTrailingRustGroupParens(target)
+	if !strings.HasSuffix(target, "]") {
+		return false
+	}
+	openIdx := findMatchingBracketBackward(target, len(target)-1)
+	if openIdx <= 0 {
+		return false
+	}
+	// Require an indexable expression immediately before '[' (e.g. buf[0..4], fn()[0..4], a[i][0..4]),
+	// not a standalone array literal like [0..4].
+	beforeBracket := strings.TrimRight(target[:openIdx], " \t\r\n")
+	if beforeBracket == "" {
+		return false
+	}
+	prevCh := beforeBracket[len(beforeBracket)-1]
+	if !isIdentChar(prevCh) && prevCh != ')' && prevCh != ']' {
+		return false
+	}
+	rangeExpr := strings.TrimSpace(target[openIdx+1 : len(target)-1])
+	return isProvablyFixedRustSliceRange(rangeExpr, intConsts)
+}
+
+func unwrapTrailingRustGroupParens(s string) string {
+	for {
+		s = strings.TrimSpace(s)
+		if !strings.HasSuffix(s, ")") {
+			return s
+		}
+		openIdx := findMatchingParenBackward(s, len(s)-1)
+		if openIdx < 0 {
+			return s
+		}
+		// Only unwrap grouping parentheses (e.g. `(&buf[0..4])`), never function call parens (`foo(...)`).
+		before := strings.TrimRight(s[:openIdx], " \t\r\n")
+		if before != "" {
+			ch := before[len(before)-1]
+			if isIdentChar(ch) || ch == '>' || ch == ')' || ch == ']' {
+				return s
+			}
+		}
+		s = strings.TrimSpace(s[openIdx+1 : len(s)-1])
+	}
+}
+
+func extractRustTryIntoTarget(prefix string) (string, bool) {
+	s := strings.TrimRight(prefix, " \t\r\n")
+	if !strings.HasSuffix(s, ")") {
+		return "", false
+	}
+	openParen := findMatchingParenBackward(s, len(s)-1)
+	if openParen < 0 {
+		return "", false
+	}
+	args := strings.TrimSpace(s[openParen+1 : len(s)-1])
+	beforeParen := strings.TrimRight(s[:openParen], " \t\r\n")
+
+	// Strip optional turbofish ::<...> before '('.
+	if strings.HasSuffix(beforeParen, ">") {
+		if ltIdx := findMatchingAngleBackward(beforeParen, len(beforeParen)-1); ltIdx >= 2 {
+			preAngle := strings.TrimRight(beforeParen[:ltIdx], " \t\r\n")
+			if strings.HasSuffix(preAngle, "::") {
+				beforeParen = strings.TrimRight(preAngle[:len(preAngle)-2], " \t\r\n")
+			}
+		}
+	}
+
+	if !strings.HasSuffix(beforeParen, "try_into") {
+		return "", false
+	}
+	nameStart := len(beforeParen) - len("try_into")
+	if nameStart > 0 && isIdentChar(beforeParen[nameStart-1]) {
+		return "", false
+	}
+	beforeName := strings.TrimRight(beforeParen[:nameStart], " \t\r\n")
+
+	// Method call syntax: `<expr>.try_into()` (must have empty args).
+	if strings.HasSuffix(beforeName, ".") && args == "" {
+		return strings.TrimRight(beforeName[:len(beforeName)-1], " \t\r\n"), true
+	}
+	// UFCS syntax: `TryInto::try_into(&buf[0..4])` (single arg is the slice expression).
+	if strings.HasSuffix(beforeName, "::") && args != "" {
+		return args, true
+	}
+	return "", false
+}
+
+func isProvablyFixedRustSliceRange(rangeExpr string, intConsts map[string]int64) bool {
+	if rangeExpr == "" {
+		return false
+	}
+	// Locate top-level '..=' or '..' outside parentheses/brackets.
+	depthParen := 0
+	depthBracket := 0
+	dotIdx := -1
+	inclusive := false
+	for i := 0; i < len(rangeExpr)-1; i++ {
+		switch rangeExpr[i] {
+		case '(':
+			depthParen++
+		case ')':
+			if depthParen > 0 {
+				depthParen--
+			}
+		case '[':
+			depthBracket++
+		case ']':
+			if depthBracket > 0 {
+				depthBracket--
+			}
+		case '.':
+			if depthParen == 0 && depthBracket == 0 && rangeExpr[i+1] == '.' {
+				if dotIdx >= 0 {
+					return false
+				}
+				dotIdx = i
+				if i+2 < len(rangeExpr) && rangeExpr[i+2] == '=' {
+					inclusive = true
+					i += 2
+				} else {
+					i++
+				}
+			}
+		}
+	}
+	if dotIdx < 0 {
+		return false
+	}
+	loStr := strings.TrimSpace(rangeExpr[:dotIdx])
+	hiStart := dotIdx + 2
+	if inclusive {
+		hiStart = dotIdx + 3
+	}
+	hiStr := strings.TrimSpace(rangeExpr[hiStart:])
+	if hiStr == "" {
+		// Open-ended slice (buf[a..] or buf[..]) has runtime-dependent length.
+		return false
+	}
+
+	var loBase string
+	var loOff int64
+	if loStr != "" {
+		var ok bool
+		loBase, loOff, ok = parseRustLinearRangeBound(loStr, intConsts)
+		if !ok {
+			return false
+		}
+	}
+	hiBase, hiOff, ok := parseRustLinearRangeBound(hiStr, intConsts)
+	if !ok {
+		return false
+	}
+	if loBase != hiBase {
+		return false
+	}
+	length := hiOff - loOff
+	if inclusive {
+		length++
+	}
+	return length > 0
+}
+
+// parseRustLinearRangeBound parses an additive range bound expression into (symbolicBase, constOffset),
+// accepting integer literals, file-level integer constants, and at most one positive symbolic base
+// (e.g. "0", "16", "pos", "pos + 8", "self.pos + 4 + 8", "end - 4", "8 + pos").
+// Expressions with multiple symbolic terms (e.g. "pos + len") or non-linear ops return ok=false.
+func parseRustLinearRangeBound(expr string, intConsts map[string]int64) (string, int64, bool) {
+	s := stripOuterParens(strings.TrimSpace(expr))
+	if s == "" {
+		return "", 0, false
+	}
+	// Split on top-level '+' and '-' outside parens/brackets.
+	type term struct {
+		sign int64
+		text string
+	}
+	var terms []term
+	sign := int64(1)
+	start := 0
+	depthParen := 0
+	depthBracket := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depthParen++
+		case ')':
+			if depthParen > 0 {
+				depthParen--
+			}
+		case '[':
+			depthBracket++
+		case ']':
+			if depthBracket > 0 {
+				depthBracket--
+			}
+		case '+', '-':
+			if depthParen == 0 && depthBracket == 0 {
+				part := strings.TrimSpace(s[start:i])
+				if part != "" {
+					terms = append(terms, term{sign: sign, text: part})
+				} else if len(terms) > 0 {
+					return "", 0, false
+				}
+				if s[i] == '-' {
+					sign = -1
+				} else {
+					sign = 1
+				}
+				start = i + 1
+			}
+		}
+	}
+	lastPart := strings.TrimSpace(s[start:])
+	if lastPart == "" {
+		return "", 0, false
+	}
+	terms = append(terms, term{sign: sign, text: lastPart})
+
+	var base string
+	var offset int64
+	for _, t := range terms {
+		part := stripOuterParens(strings.TrimSpace(t.text))
+		part = stripRustUsizeCast(part)
+		if v, ok := parseRustIntLiteral(part); ok {
+			offset += t.sign * v
+			continue
+		}
+		if intConsts != nil {
+			if v, ok := intConsts[part]; ok {
+				offset += t.sign * v
+				continue
+			}
+		}
+		// Must be a clean symbolic base (identifier or dotted field access like self.pos)
+		// with positive sign, and at most one symbolic base per bound.
+		if t.sign < 0 || !isSimpleRustSymbolExpr(part) {
+			return "", 0, false
+		}
+		if base != "" {
+			return "", 0, false
+		}
+		base = part
+	}
+	return base, offset, true
+}
+
+func stripOuterParens(s string) string {
+	for strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") {
+		if findMatchingParenBackward(s, len(s)-1) == 0 {
+			s = strings.TrimSpace(s[1 : len(s)-1])
+			continue
+		}
+		break
+	}
+	return s
+}
+
+func stripRustUsizeCast(s string) string {
+	if idx := strings.LastIndex(s, " as "); idx > 0 {
+		rhs := strings.TrimSpace(s[idx+4:])
+		if rhs == "usize" || rhs == "isize" {
+			return stripOuterParens(strings.TrimSpace(s[:idx]))
+		}
+	}
+	return s
+}
+
+func parseRustIntLiteral(s string) (int64, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, false
+	}
+	// Strip optional Rust integer type suffix (e.g. 4usize, 8_usize, 16u32).
+	for _, suf := range []string{"usize", "isize", "u128", "u64", "u32", "u16", "u8", "i128", "i64", "i32", "i16", "i8"} {
+		if strings.HasSuffix(s, suf) && len(s) > len(suf) {
+			s = strings.TrimSuffix(s, suf)
+			break
+		}
+	}
+	s = strings.ReplaceAll(s, "_", "")
+	if s == "" {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(s, 0, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+func isSimpleRustSymbolExpr(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, seg := range strings.Split(s, ".") {
+		if seg == "" {
+			return false
+		}
+		for i := 0; i < len(seg); i++ {
+			c := seg[i]
+			if i == 0 && !(c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+				return false
+			}
+			if !isIdentChar(c) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// isSafeRustHMACNewFromSlice returns true when prefix ends with an infallible HMAC constructor call
+// such as Hmac::<Sha256>::new_from_slice(key), HmacSha256::new_from_slice(key),
+// Mac::new_from_slice(key), or new_from_slice(key) (HMAC accepts keys of any length).
+// Fixed-key AEAD/block ciphers (e.g. Aes256Gcm::new_from_slice, ChaCha20Poly1305::new_from_slice)
+// remain fallible and return false.
+func isSafeRustHMACNewFromSlice(prefix string) bool {
+	s := strings.TrimRight(prefix, " \t\r\n")
+	if !strings.HasSuffix(s, ")") {
+		return false
+	}
+	openParen := findMatchingParenBackward(s, len(s)-1)
+	if openParen < 0 {
+		return false
+	}
+	beforeParen := strings.TrimRight(s[:openParen], " \t\r\n")
+	if !strings.HasSuffix(beforeParen, "new_from_slice") {
+		return false
+	}
+	nameStart := len(beforeParen) - len("new_from_slice")
+	if nameStart > 0 && isIdentChar(beforeParen[nameStart-1]) {
+		return false
+	}
+	beforeName := strings.TrimRight(beforeParen[:nameStart], " \t\r\n")
+	if strings.HasSuffix(beforeName, "::") {
+		typePath := extractRustLeadingPath(strings.TrimRight(beforeName[:len(beforeName)-2], " \t\r\n"))
+		tl := strings.ToLower(typePath)
+		if !strings.Contains(tl, "hmac") {
+			for _, cipherKw := range []string{
+				"aes", "chacha", "salsa", "poly1305", "gcm", "ccm", "eax", "siv",
+				"cbc", "ctr", "blowfish", "camellia", "twofish", "serpent", "cipher",
+			} {
+				if strings.Contains(tl, cipherKw) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func extractRustLeadingPath(s string) string {
+	end := len(s)
+	i := end - 1
+	angleDepth := 0
+	for i >= 0 {
+		c := s[i]
+		if c == '>' {
+			angleDepth++
+			i--
+			continue
+		}
+		if c == '<' {
+			if angleDepth == 0 {
+				break
+			}
+			angleDepth--
+			i--
+			continue
+		}
+		if angleDepth > 0 {
+			i--
+			continue
+		}
+		if isIdentChar(c) || c == ':' {
+			i--
+			continue
+		}
+		break
+	}
+	return s[i+1 : end]
+}
+
+func findMatchingParenBackward(s string, closeIdx int) int {
+	if closeIdx < 0 || closeIdx >= len(s) || s[closeIdx] != ')' {
+		return -1
+	}
+	depth := 0
+	inStr := false
+	for i := closeIdx; i >= 0; i-- {
+		c := s[i]
+		if c == '"' && (i == 0 || s[i-1] != '\\') {
+			inStr = !inStr
+			continue
+		}
+		if inStr {
+			continue
+		}
+		if c == ')' {
+			depth++
+		} else if c == '(' {
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func findMatchingBracketBackward(s string, closeIdx int) int {
+	if closeIdx < 0 || closeIdx >= len(s) || s[closeIdx] != ']' {
+		return -1
+	}
+	depth := 0
+	inStr := false
+	for i := closeIdx; i >= 0; i-- {
+		c := s[i]
+		if c == '"' && (i == 0 || s[i-1] != '\\') {
+			inStr = !inStr
+			continue
+		}
+		if inStr {
+			continue
+		}
+		if c == ']' {
+			depth++
+		} else if c == '[' {
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func findMatchingAngleBackward(s string, closeIdx int) int {
+	if closeIdx < 0 || closeIdx >= len(s) || s[closeIdx] != '>' {
+		return -1
+	}
+	depth := 0
+	for i := closeIdx; i >= 0; i-- {
+		c := s[i]
+		if c == '>' {
+			depth++
+		} else if c == '<' {
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 func findRustSideEffectBeforePersist(cleanLines []string, sc rustFuncScope, fnLower string) (int, int, bool) {
