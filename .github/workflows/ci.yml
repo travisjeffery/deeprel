@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -race -count=1 ./...
+
+      - name: Cross-build release targets
+        run: |
+          set -euo pipefail
+          out_dir="$(mktemp -d)"
+          trap 'rm -rf "$out_dir"' EXIT
+          for goos in linux darwin; do
+            for goarch in amd64 arm64; do
+              CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+                go build -trimpath -ldflags "-s -w -X main.version=0.1.0-ci" \
+                -o "$out_dir/deeprel_${goos}_${goarch}" ./cmd/deeprel
+            done
+          done
+          got="$("$out_dir/deeprel_linux_amd64" version)"
+          test "$got" = "deeprel 0.1.0-ci"
+
+      - name: Validate GoReleaser config
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: check
+
+      - name: Verify GoReleaser snapshot build
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: release --snapshot --clean
+
+      - name: Verify snapshot archives and checksums
+        run: |
+          set -euo pipefail
+          test -f dist/checksums.txt
+          (cd dist && sha256sum -c checksums.txt)
+          ! compgen -G "dist/*windows*" >/dev/null
+          for target in linux_amd64 linux_arm64 darwin_amd64 darwin_arm64; do
+            matches=(dist/deeprel_*_"${target}".tar.gz)
+            test "${#matches[@]}" -eq 1
+            test -f "${matches[0]}"
+            entries="$(tar -tzf "${matches[0]}")"
+            printf '%s\n' "$entries" | grep -qx 'deeprel'
+            printf '%s\n' "$entries" | grep -qx 'README.md'
+            printf '%s\n' "$entries" | grep -qx 'LICENSE'
+          done
+          tmp_extract="$(mktemp -d)"
+          trap 'rm -rf "$tmp_extract"' EXIT
+          tar -xzf dist/deeprel_*_linux_amd64.tar.gz -C "$tmp_extract" deeprel
+          "$tmp_extract/deeprel" version | grep -Eq '^deeprel .+-next$'

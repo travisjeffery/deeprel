@@ -17,19 +17,47 @@ See [docs/architecture.md](docs/architecture.md) for the full design specificati
 
 ## Requirements
 
-- Go 1.24+ (standard library only — zero external dependencies, 100% offline buildable)
-- Linux / POSIX subprocess environment
+- Linux or macOS (`amd64` / `arm64`, POSIX subprocess environment)
+- Go 1.24+ (standard library only — zero external dependencies, 100% offline buildable) for `go install`, building from source, or running Go targets/tests
 
-## Quickstart
+## Install
 
-Build the CLI and run the full offline race-enabled test suite:
+### Prebuilt Binaries (Linux & macOS)
+
+Download the `.tar.gz` archive for your OS and architecture (`linux` or `darwin`, `amd64` or `arm64`) along with `checksums.txt` from [GitHub Releases](https://github.com/travisjeffery/deeprel/releases/latest):
 
 ```bash
+# Replace VERSION, OS (linux|darwin), and ARCH (amd64|arm64) as needed
+VERSION=0.1.0 OS=linux ARCH=amd64
+ARCHIVE="deeprel_${VERSION}_${OS}_${ARCH}.tar.gz"
+curl -fsSLO "https://github.com/travisjeffery/deeprel/releases/download/v${VERSION}/${ARCHIVE}"
+curl -fsSLO "https://github.com/travisjeffery/deeprel/releases/download/v${VERSION}/checksums.txt"
+grep " ${ARCHIVE}\$" checksums.txt | sha256sum -c -   # macOS: shasum -a 256 -c -
+tar -xzf "${ARCHIVE}" deeprel
+./deeprel version
+```
+
+Move `deeprel` onto your `PATH` (for example `/usr/local/bin/deeprel`) if you want to invoke it globally.
+
+### Go Install
+
+```bash
+go install github.com/travisjeffery/deeprel/cmd/deeprel@latest
+deeprel version
+```
+
+### Build from Source
+
+```bash
+git clone https://github.com/travisjeffery/deeprel.git
+cd deeprel
 go build -o deeprel ./cmd/deeprel
 go test -race -count=1 ./...
 ```
 
-Run an end-to-end offline workflow against the bundled `fixtures/outbox-crash` target:
+## Quickstart
+
+From a checkout of this repository (building `./deeprel` as above, or using a `deeprel` binary on your `PATH`), run an end-to-end offline workflow against the bundled `fixtures/outbox-crash` target:
 
 ```bash
 # 1. Stage 1: discover reliability candidates (supports --include path/glob filters and polyglot targets)
