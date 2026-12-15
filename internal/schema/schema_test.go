@@ -764,3 +764,101 @@ func TestClusterManifestAndServiceFaultSchemaValidation(t *testing.T) {
 		t.Fatalf("expected cluster.nodes[0].args ${BIN} error without build.cmd, got %v", err)
 	}
 }
+
+func TestManifestCGOInboundProxyClientPortAndOracleRoundTrip(t *testing.T) {
+	// 1. TargetManifest cgo, cluster.inbound_proxy, and per-node client_port overrides round-trip losslessly.
+	falseVal := false
+	trueVal := true
+	m := &TargetManifest{
+		Schema:  SchemaVersion1,
+		Kind:    "deeprel-target",
+		Name:    "cluster-ergonomics",
+		Adapter: TargetAdapterCluster,
+		WorkDir: ".",
+		CGO:     true,
+		Command: []string{"/bin/true"},
+		Cluster: &TargetClusterSpec{
+			ClientPorts:  true,
+			InboundProxy: true,
+			Nodes: []TargetClusterNodeSpec{
+				{ID: "app", ClientPort: &trueVal},
+				{ID: "mock", ClientPort: &falseVal},
+				{ID: "defaulted"},
+			},
+		},
+	}
+	rawM, err := MarshalTargetManifest(m)
+	if err != nil {
+		t.Fatalf("MarshalTargetManifest: %v", err)
+	}
+	parsedM, err := ParseTargetManifest(rawM)
+	if err != nil {
+		t.Fatalf("ParseTargetManifest: %v", err)
+	}
+	if !parsedM.CGO {
+		t.Fatal("expected parsed CGO == true")
+	}
+	if parsedM.Cluster == nil || !parsedM.Cluster.InboundProxy {
+		t.Fatalf("expected parsed Cluster.InboundProxy == true, got %+v", parsedM.Cluster)
+	}
+	if len(parsedM.Cluster.Nodes) != 3 {
+		t.Fatalf("expected 3 nodes, got %d", len(parsedM.Cluster.Nodes))
+	}
+	if parsedM.Cluster.Nodes[0].ClientPort == nil || !*parsedM.Cluster.Nodes[0].ClientPort {
+		t.Fatalf("expected node[0].ClientPort == true, got %v", parsedM.Cluster.Nodes[0].ClientPort)
+	}
+	if parsedM.Cluster.Nodes[1].ClientPort == nil || *parsedM.Cluster.Nodes[1].ClientPort {
+		t.Fatalf("expected node[1].ClientPort == false, got %v", parsedM.Cluster.Nodes[1].ClientPort)
+	}
+	if parsedM.Cluster.Nodes[2].ClientPort != nil {
+		t.Fatalf("expected node[2].ClientPort == nil (inherit cluster default), got %v", *parsedM.Cluster.Nodes[2].ClientPort)
+	}
+
+	// Non-bool cgo, inbound_proxy, or client_port must fail closed.
+	for _, bad := range []string{
+		`{"schema":1,"kind":"deeprel-target","name":"c","adapter":"cli","cgo":"yes","command":["/bin/true"]}`,
+		`{"schema":1,"kind":"deeprel-target","name":"c","adapter":"cluster","command":["/bin/true"],"cluster":{"node_count":2,"inbound_proxy":"yes"}}`,
+		`{"schema":1,"kind":"deeprel-target","name":"c","adapter":"cluster","command":["/bin/true"],"cluster":{"nodes":[{"id":"n1","client_port":"no"}]}}`,
+	} {
+		if _, err := ParseTargetManifest([]byte(bad)); err == nil {
+			t.Fatalf("expected parse rejection for %s", bad)
+		}
+	}
+
+	// 2. OracleSpec preserves explicit require_fault_triggered:false and explicit assertions:[] across round-trip.
+	rawExplicit := `{"schema":1,"oracle":{"invariant":"target_contract","require_fault_triggered":false,"assertions":[]},"steps":[{"op":"run"}]}`
+	casExplicit, err := ParseCassette([]byte(rawExplicit))
+	if err != nil {
+		t.Fatalf("ParseCassette explicit oracle overrides: %v", err)
+	}
+	if casExplicit.Oracle == nil || casExplicit.Oracle.RequireFaultTriggered || !casExplicit.Oracle.RequireFaultTriggeredSet {
+		t.Fatalf("expected RequireFaultTriggered=false with RequireFaultTriggeredSet=true, got %+v", casExplicit.Oracle)
+	}
+	if casExplicit.Oracle.Assertions == nil || len(casExplicit.Oracle.Assertions) != 0 {
+		t.Fatalf("expected non-nil empty Assertions slice, got %#v", casExplicit.Oracle.Assertions)
+	}
+	marshaled, err := MarshalCassette(casExplicit)
+	if err != nil {
+		t.Fatalf("MarshalCassette explicit oracle overrides: %v", err)
+	}
+	reparsed, err := ParseCassette(marshaled)
+	if err != nil {
+		t.Fatalf("re-parse marshaled explicit oracle overrides: %v\n%s", err, string(marshaled))
+	}
+	if !reparsed.Oracle.RequireFaultTriggeredSet || reparsed.Oracle.RequireFaultTriggered {
+		t.Fatalf("expected require_fault_triggered:false to survive round-trip, got %+v\njson=%s", reparsed.Oracle, string(marshaled))
+	}
+	if reparsed.Oracle.Assertions == nil || len(reparsed.Oracle.Assertions) != 0 {
+		t.Fatalf("expected assertions:[] to survive round-trip, got %#v\njson=%s", reparsed.Oracle.Assertions, string(marshaled))
+	}
+
+	// Omitted oracle fields stay unset (RequireFaultTriggeredSet=false, Assertions=nil).
+	rawPartial := `{"schema":1,"oracle":{"invariant":"target_contract"},"steps":[{"op":"run"}]}`
+	casPartial, err := ParseCassette([]byte(rawPartial))
+	if err != nil {
+		t.Fatalf("ParseCassette partial oracle: %v", err)
+	}
+	if casPartial.Oracle == nil || casPartial.Oracle.RequireFaultTriggeredSet || casPartial.Oracle.Assertions != nil {
+		t.Fatalf("expected omitted oracle fields unset, got %+v", casPartial.Oracle)
+	}
+}

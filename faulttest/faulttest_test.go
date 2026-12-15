@@ -2,6 +2,7 @@ package faulttest
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
@@ -565,4 +566,261 @@ func TestContextFaultRecordingOrderingAndContract(t *testing.T) {
 		}()
 		wg.Wait()
 	})
+}
+
+func TestHTTPServerMethodMatching(t *testing.T) {
+	t.Run("http_redirect_method_filter_preserves_budget_and_matches_case_insensitively", func(t *testing.T) {
+		ctrl := NewController(ArmedSpec{
+			Kind:  KindHTTPRedirect,
+			At:    "/grants/123",
+			Count: 1,
+			Args:  map[string]string{"method": "  delete  "},
+		})
+		var fallbackMethods []string
+		srv := NewHTTPServer(ctrl, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fallbackMethods = append(fallbackMethods, r.Method)
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"handled":true}`+"\n")
+		}))
+		defer srv.Close()
+
+		client := &http.Client{
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+
+		// Non-matching PUT and GET must pass through to fallback without consuming Count=1.
+		for _, m := range []string{http.MethodPut, http.MethodGet} {
+			req, _ := http.NewRequest(m, srv.URL()+"/grants/123", nil)
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("%s request failed: %v", m, err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("%s expected 200 fallback, got %d", m, resp.StatusCode)
+			}
+		}
+		if ctrl.TriggeredCount() != 0 {
+			t.Fatalf("non-matching methods should not trigger fault, got %d", ctrl.TriggeredCount())
+		}
+
+		// Matching DELETE triggers 302 redirect and consumes Count=1.
+		delReq, _ := http.NewRequest(http.MethodDelete, srv.URL()+"/grants/123", nil)
+		resp, err := client.Do(delReq)
+		if err != nil {
+			t.Fatalf("DELETE request failed: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusFound {
+			t.Fatalf("DELETE expected 302 redirect, got %d", resp.StatusCode)
+		}
+		if ctrl.TriggeredCount() != 1 {
+			t.Fatalf("expected 1 triggered redirect fault, got %d", ctrl.TriggeredCount())
+		}
+
+		// Second DELETE passes through because Count=1 was consumed.
+		delReq2, _ := http.NewRequest(http.MethodDelete, srv.URL()+"/grants/123", nil)
+		resp2, err := client.Do(delReq2)
+		if err != nil {
+			t.Fatalf("second DELETE failed: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp2.Body)
+		_ = resp2.Body.Close()
+		if resp2.StatusCode != http.StatusOK {
+			t.Fatalf("second DELETE expected 200 after Count exhausted, got %d", resp2.StatusCode)
+		}
+		if len(fallbackMethods) != 3 {
+			t.Fatalf("expected 3 fallback calls (PUT, GET, 2nd DELETE), got %v", fallbackMethods)
+		}
+	})
+
+	t.Run("http_body_drop_and_http_timeout_method_filter", func(t *testing.T) {
+		ctrl := NewController(
+			ArmedSpec{Kind: KindHTTPBodyDrop, At: "/items", Bytes: 12, Args: map[string]string{"method": "pAtCh"}},
+			ArmedSpec{Kind: KindHTTPTimeout, At: "/items", TimeoutMS: 2000, Args: map[string]string{"method": "DELETE"}},
+		)
+		srv := NewHTTPServer(ctrl, nil)
+		defer srv.Close()
+
+		// GET /items hits neither PATCH nor DELETE -> 200 OK.
+		resp, err := http.Get(srv.URL() + "/items")
+		if err != nil {
+			t.Fatalf("GET /items failed: %v", err)
+		}
+		body, rErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if rErr != nil || resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"ok"`) {
+			t.Fatalf("GET /items expected clean 200 ok, got status=%d err=%v body=%q", resp.StatusCode, rErr, string(body))
+		}
+
+		// PATCH /items hits http_body_drop.
+		patchReq, _ := http.NewRequest(http.MethodPatch, srv.URL()+"/items", nil)
+		patchResp, err := http.DefaultClient.Do(patchReq)
+		if err != nil {
+			t.Fatalf("PATCH headers failed: %v", err)
+		}
+		_, patchReadErr := io.ReadAll(patchResp.Body)
+		_ = patchResp.Body.Close()
+		if patchReadErr == nil {
+			t.Fatal("expected mid-body read error on PATCH /items")
+		}
+
+		// DELETE /items hits http_timeout.
+		timeoutClient := &http.Client{Timeout: 75 * time.Millisecond}
+		delReq, _ := http.NewRequest(http.MethodDelete, srv.URL()+"/items", nil)
+		if _, err := timeoutClient.Do(delReq); err == nil {
+			t.Fatal("expected timeout error on DELETE /items")
+		}
+		if ctrl.TriggeredCount() != 2 {
+			t.Fatalf("expected 2 triggered faults (body_drop + timeout), got %d", ctrl.TriggeredCount())
+		}
+	})
+
+	t.Run("omitted_method_matches_all_methods_and_wrap_transport", func(t *testing.T) {
+		ctrl := NewController(ArmedSpec{Kind: KindHTTPBodyDrop, At: "/any", Bytes: 8})
+		srv := NewHTTPServer(ctrl, nil)
+		defer srv.Close()
+
+		for _, m := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
+			req, _ := http.NewRequest(m, srv.URL()+"/any", nil)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("%s headers failed: %v", m, err)
+			}
+			_, rErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if rErr == nil {
+				t.Fatalf("%s expected body drop with omitted method", m)
+			}
+		}
+
+		// WrapTransport respects args.method too.
+		trCtrl := NewController(ArmedSpec{Kind: KindHTTPBodyDrop, At: "/res", Bytes: 6, Args: map[string]string{"method": "delete"}})
+		trClient := &http.Client{Transport: WrapTransport(http.DefaultTransport, trCtrl)}
+		delReq, _ := http.NewRequest(http.MethodDelete, "http://127.0.0.1:1/res", nil)
+		resp, err := trClient.Do(delReq)
+		if err != nil {
+			t.Fatalf("WrapTransport DELETE failed: %v", err)
+		}
+		_, rErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if !errors.Is(rErr, io.ErrUnexpectedEOF) {
+			t.Fatalf("WrapTransport DELETE expected io.ErrUnexpectedEOF, got %v", rErr)
+		}
+	})
+}
+
+func TestNewTLSHTTPServerDowngradeRedirectAndPinnedCA(t *testing.T) {
+	ctrl := NewController(ArmedSpec{
+		Kind: KindHTTPRedirect,
+		At:   "/api/v1/tokens",
+		Args: map[string]string{"method": "DELETE"},
+	})
+	srv := NewTLSHTTPServer(ctrl, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"method":"`+r.Method+`"}`+"\n")
+	}))
+	defer srv.Close()
+
+	if !strings.HasPrefix(srv.URL(), "https://") {
+		t.Fatalf("expected https:// URL from NewTLSHTTPServer, got %q", srv.URL())
+	}
+	if !strings.HasPrefix(srv.RedirectURL(), "http://") {
+		t.Fatalf("expected http:// downgrade RedirectURL, got %q", srv.RedirectURL())
+	}
+	if srv.Certificate() == nil || srv.CertPool() == nil {
+		t.Fatal("expected non-nil Certificate and CertPool on TLS server")
+	}
+
+	// 1. Pinned-CA TLS client built from srv.CertPool() succeeds on non-matching PUT over HTTPS.
+	pinnedClient := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: srv.CertPool()},
+		},
+	}
+	defer pinnedClient.CloseIdleConnections()
+	putReq, _ := http.NewRequest(http.MethodPut, srv.URL()+"/api/v1/tokens", nil)
+	putResp, err := pinnedClient.Do(putReq)
+	if err != nil {
+		t.Fatalf("pinned-CA HTTPS PUT failed: %v", err)
+	}
+	putBody, _ := io.ReadAll(putResp.Body)
+	_ = putResp.Body.Close()
+	if putResp.StatusCode != http.StatusOK || !strings.Contains(string(putBody), `"PUT"`) {
+		t.Fatalf("unexpected HTTPS PUT response: status=%d body=%q", putResp.StatusCode, string(putBody))
+	}
+
+	// 2. Buggy TLS client via srv.Client() follows HTTPS->HTTP downgrade and leaks Authorization into RedirectSink.
+	buggyClient := srv.Client()
+	buggyClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		req.Header.Set("Authorization", via[0].Header.Get("Authorization"))
+		return nil
+	}
+	delReq, _ := http.NewRequest(http.MethodDelete, srv.URL()+"/api/v1/tokens", nil)
+	delReq.Header.Set("Authorization", "Bearer top-secret")
+	delResp, err := buggyClient.Do(delReq)
+	if err != nil {
+		t.Fatalf("buggy TLS client request failed: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, delResp.Body)
+	_ = delResp.Body.Close()
+
+	if !srv.RedirectSink().HeaderLeaked("Authorization") {
+		t.Fatal("expected RedirectSink to detect Authorization leaked across HTTPS->HTTP downgrade")
+	}
+	if srv.RedirectSink().RequestCount() != 1 {
+		t.Fatalf("expected 1 redirect sink request, got %d", srv.RedirectSink().RequestCount())
+	}
+	if ctrl.TriggeredCount() != 1 {
+		t.Fatalf("expected 1 triggered redirect fault, got %d", ctrl.TriggeredCount())
+	}
+
+	// 3. Fixed TLS client via a separate srv.Client() call refuses HTTPS->HTTP downgrade cleanly.
+	srv.RedirectSink().Reset()
+	fixedClient := srv.Client()
+	fixedClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) > 0 && (req.URL.Scheme != "https" || req.URL.Host != via[0].URL.Host) {
+			return errors.New("refused HTTPS->HTTP downgrade redirect")
+		}
+		return nil
+	}
+	delReq2, _ := http.NewRequest(http.MethodDelete, srv.URL()+"/api/v1/tokens", nil)
+	delReq2.Header.Set("Authorization", "Bearer top-secret")
+	if _, err := fixedClient.Do(delReq2); err == nil {
+		t.Fatal("expected fixed TLS client to refuse HTTPS->HTTP downgrade")
+	}
+	if srv.RedirectSink().RequestCount() != 0 {
+		t.Fatalf("expected 0 sink requests for fixed TLS client, got %d", srv.RedirectSink().RequestCount())
+	}
+
+	// 4. Verify http_body_drop and http_timeout also work cleanly over TLS.
+	tlsDropCtrl := NewController(
+		ArmedSpec{Kind: KindHTTPBodyDrop, At: "/stream", Bytes: 12},
+		ArmedSpec{Kind: KindHTTPTimeout, At: "/slow", TimeoutMS: 2000},
+	)
+	tlsSrv := NewTLSHTTPServer(tlsDropCtrl, nil)
+	defer tlsSrv.Close()
+
+	dropResp, err := tlsSrv.Client().Get(tlsSrv.URL() + "/stream")
+	if err != nil {
+		t.Fatalf("TLS body-drop GET headers failed: %v", err)
+	}
+	_, dropReadErr := io.ReadAll(dropResp.Body)
+	_ = dropResp.Body.Close()
+	if dropReadErr == nil {
+		t.Fatal("expected TLS mid-body read error")
+	}
+
+	toClient := tlsSrv.Client()
+	toClient.Timeout = 75 * time.Millisecond
+	if _, err := toClient.Get(tlsSrv.URL() + "/slow"); err == nil {
+		t.Fatal("expected TLS timeout error")
+	}
+	if tlsDropCtrl.TriggeredCount() != 2 {
+		t.Fatalf("expected 2 TLS fault triggers, got %d", tlsDropCtrl.TriggeredCount())
+	}
 }

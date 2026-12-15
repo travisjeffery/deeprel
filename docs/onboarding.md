@@ -21,7 +21,7 @@ deeprel init-target \
 
 This scaffolds:
 
-- `.deeprel/deeprel-target.json` — declarative Target Manifest (`schema: 1`, `kind: "deeprel-target"`)
+- `.deeprel/deeprel-target.json` — declarative Target Manifest (`schema: 1`, `kind: "deeprel-target"`). When `--name` is omitted, `init-target` derives the target name from the root `Cargo.toml` `[package].name` (Cargo targets) or `go.mod` module basename (Go targets, stripping major-version suffixes such as `/v2`), falling back to the repository directory name.
 - `.deeprel/cassettes/*.json` — ready-to-run starter Cassette v1 schedules tailored to the adapter and declared state/lock/socket artifacts
 - `.deeprel/README.md` — copy-paste `verify`, `shrink`, and `replay --emit-test` commands
 
@@ -108,12 +108,14 @@ deeprel init-target \
   --state-files store.json:json
 ```
 
-Exit classification is strict and fail-closed:
+Exit classification uses structured `go test -json` / `-test.v=test2json` output and is strict and fail-closed:
 
 - Clean `--- PASS:` with valid state -> `refuted` (exit `0`)
-- Clean `--- FAIL:` assertion, corrupted state, or post-fault recovery panic -> `confirmed` (exit `1`)
-- Pre-fault `panic:`, `fatal error:`, `SIGSEGV`, bad flags, or compile errors -> `error` (exit `2`)
+- Clean `--- FAIL:` assertion (including tests that `recover()` a panic and report it via `t.Fatalf`/`t.Errorf`), corrupted state, or post-fault unrecovered crash -> `confirmed` (exit `1`), with bounded failing assertion and `--- FAIL:` lines captured in `observation.facts.failed_test_output`
+- Pre-fault unrecovered `panic:` / `fatal error:` / `SIGSEGV`, bad flags, or compile errors -> `error` (exit `2`)
 - `testing: warning: no tests to run` or all tests skipped -> `inconclusive` (exit `3`)
+
+By default, Go builds run offline with `CGO_ENABLED=0`. Set top-level `"cgo": true` in `deeprel-target.json` to opt in to `CGO_ENABLED=1` (for example to compile and run `go test -race -c` or CGO-backed packages).
 
 ### Rust / Cargo Binary & Test Adapter (`--kind cli` / `--kind rust-test`)
 
@@ -204,11 +206,22 @@ Cluster lifecycle and L4 TCP chaos steps (accepted both as top-level `op` and as
 
 Cluster placeholders and environment variables:
 
-- `${NODE_ID}` / `DEEPREL_NODE_ID`, `${NODE_INDEX}` / `DEEPREL_NODE_INDEX`, `${NODE_STATE_DIR}` / `DEEPREL_NODE_STATE_DIR`
+- `${NODE_ID}` / `DEEPREL_NODE_ID` (defaults to 1-based `node1`, `node2`, ... unless custom `cluster.nodes[].id` entries are configured), `${NODE_INDEX}` / `DEEPREL_NODE_INDEX` (always 0-based: `0`, `1`, `2`, ...), `${NODE_STATE_DIR}` / `DEEPREL_NODE_STATE_DIR`
 - `${NODE_PORT}` / `${NODE_ADDR}` / `DEEPREL_NODE_PORT` / `DEEPREL_NODE_ADDR` (real peer listen address)
-- `${CLIENT_PORT}` / `${CLIENT_ADDR}` / `DEEPREL_CLIENT_PORT` / `DEEPREL_CLIENT_ADDR` (distinct port when `client_ports: true`)
-- `${PEERS}` / `DEEPREL_PEERS` (`peer=127.0.0.1:proxyPort,...`) and `${PEER_ADDR_<ID>}` / `DEEPREL_PEER_ADDR_<ID>` (routed through L4 chaos proxy)
-- `${ALL_NODES}` / `DEEPREL_ALL_NODES`, `${ALL_CLIENT_NODES}` / `DEEPREL_ALL_CLIENT_NODES`, `${NODE_ADDR_<ID>}`, `${CLIENT_ADDR_<ID>}`, `${CLUSTER_TOPOLOGY_FILE}` / `DEEPREL_CLUSTER_TOPOLOGY_FILE`
+- `${CLIENT_PORT}` / `${CLIENT_ADDR}` / `DEEPREL_CLIENT_PORT` / `DEEPREL_CLIENT_ADDR` (distinct port when `client_ports: true`; individual entries in `cluster.nodes[]` may set `"client_port": false` to opt out for auxiliary/mock nodes that do not expose a client listener)
+- `${PEERS}` / `DEEPREL_PEERS` (`peer=127.0.0.1:proxyPort,...`) and `${PEER_ADDR_<UPPER_ID>}` / `DEEPREL_PEER_ADDR_<UPPER_ID>` (routed through the per-pair L4 chaos proxy; `<UPPER_ID>` is the uppercased node ID with non-alphanumeric characters normalized to `_`, e.g., `node1` -> `DEEPREL_PEER_ADDR_NODE1`, `broker-a` -> `DEEPREL_PEER_ADDR_BROKER_A`)
+- `${INBOUND_PROXY_ADDR}` / `DEEPREL_INBOUND_PROXY_ADDR`, `${INBOUND_PROXY_PORT}` / `DEEPREL_INBOUND_PROXY_PORT`, `${INBOUND_PROXY_ADDR_<UPPER_ID>}` / `DEEPREL_INBOUND_PROXY_ADDR_<UPPER_ID>`, and `${ALL_INBOUND_PROXIES}` / `DEEPREL_ALL_INBOUND_PROXIES` (when `cluster.inbound_proxy: true`; also written as `inbound_proxy_addr` in `cluster-topology.json`)
+- `${ALL_NODES}` / `DEEPREL_ALL_NODES`, `${ALL_CLIENT_NODES}` / `DEEPREL_ALL_CLIENT_NODES`, `${NODE_ADDR_<UPPER_ID>}`, `${CLIENT_ADDR_<UPPER_ID>}`, `${CLUSTER_TOPOLOGY_FILE}` / `DEEPREL_CLUSTER_TOPOLOGY_FILE`
+
+Readiness timeouts explicitly report whether `peer_addr` or `client_addr` failed to become ready (along with the last connection error or HTTP status code for `ready_mode: "http"`).
+
+#### Single-Advertised-Address Protocols (`cluster.inbound_proxy: true`)
+
+Some broker and consensus protocols advertise a single peer address to the whole cluster instead of taking a separate per-source peer map. Set `"inbound_proxy": true` under `"cluster"` to open one shared loopback inbound proxy listener per node:
+
+- Each node binds its real socket on `${NODE_ADDR}` and advertises `${INBOUND_PROXY_ADDR}` (and peers/clients dial `${INBOUND_PROXY_ADDR_<UPPER_ID>}` or `inbound_proxy_addr` from `DEEPREL_CLUSTER_TOPOLOGY_FILE`).
+- `isolate_node`, `drop_next_conn` (targeted by destination node or wildcard), `delay` (targeted by destination node or wildcard), and `heal_all` intercept and sever traffic on inbound proxies automatically.
+- Per-pair `block_pair` (`from -> to`) requires source identity and continues to operate on the per-pair `DEEPREL_PEER_ADDR_<UPPER_ID>` listeners.
 
 #### External & Cluster Fault Accounting (`observation.facts.faults_triggered`)
 
@@ -269,6 +282,19 @@ func TestUpstreamClientFaults(t *testing.T) {
 ```
 
 Use `faulttest.WrapTransport(baseRT, ctrl)` when injecting HTTP timeout, cross-host redirect, or mid-body `io.ErrUnexpectedEOF` faults directly at the `http.RoundTripper` layer without binding sockets.
+
+To restrict an HTTP fault (`http_redirect`, `http_body_drop`, or `http_timeout`) to a specific HTTP verb in either `HTTPServer` or `WrapTransport`, pass an optional case-insensitive `args.method` filter (for example `{"op":"fault","kind":"http_redirect","at":"/items","args":{"method":"DELETE"}}`). Requests with other methods pass through cleanly without decrementing the fault's `count` budget.
+
+For HTTPS targets (for example testing HTTPS-to-HTTP downgrade redirects, pinned CA handling, or mid-body TLS resets), use `faulttest.NewTLSHTTPServer(ctrl, fallback, opts...)`:
+
+```go
+srv := faulttest.NewTLSHTTPServer(ctrl, handler)
+defer srv.Close()
+
+client := srv.Client() // cloned http.Client + Transport trusting srv.CertPool()
+// srv.Certificate() and srv.CertPool() are also available for custom TLS configs.
+// srv.RedirectSink() captures cross-host/downgrade redirects just like NewHTTPServer.
+```
 
 ### SQL & Lock Error Injection (`database/sql/driver` Wrapper + `MemoryDB`)
 
@@ -409,13 +435,17 @@ When evaluating `invariant: "target_contract"`, the deterministic binary oracle 
 - Strict teardown -> `leaked_processes == 0`, `proxy_leaked_conns == 0`
 - Any additional explicit `oracle.assertions` (e.g., `epipe_silent_zero_exits == 0`)
 
+Manifest and cassette `oracle` blocks merge at the field level: a cassette that sets only `oracle.invariant` or `oracle.require_fault_triggered` inherits unset fields (including `oracle.assertions` and `oracle.require_fault_triggered`) from `deeprel-target.json`. To explicitly override manifest defaults in a cassette, set `"require_fault_triggered": false` or `"assertions": []` directly in the cassette's `oracle` block.
+
 On-disk faults (`truncate`, `partial_write`, `overwrite`, `bitflip`, `stale_socket`, `stale_lock`) and un-severed cluster network faults require at least one subsequent execution step before marking a run exercised, and `require_fault_triggered: true` is enforced strictly before `confirmed`; otherwise the oracle reports `inconclusive` (exit `3`).
 
 ---
 
-## 6. Shrinker Precondition Guard Pattern
+## 6. Shrinker Soundness & Precondition Guard Pattern
 
-Delta shrinking (`deeprel shrink`) repeatedly deletes setup and fault steps to find a 1-minimal failing schedule. Even with `require_fault_triggered: true`, if a post-fault assertion or probe **assumes** earlier setup steps ran (for example asserting a new leader took over without checking that a different leader was actually elected, or failing trivially when a Go test runs with no fault armed), shrinking can retain unrelated steps or trip an unintended failure mode.
+Delta shrinking (`deeprel shrink`) repeatedly deletes setup and fault steps to find a 1-minimal failing schedule. By default (`--pin-rules=true`), `deeprel shrink` pins the initial baseline's failing violation rule set (`Violations[].Rule`) and only accepts candidate subsets that reproduce every baseline rule. This prevents delta debugging from deleting a setup step and trading the real target violation for an unrelated downstream error (pass `--pin-rules=false` to opt out).
+
+Even with rule pinning and `require_fault_triggered: true`, if a post-fault assertion or probe **assumes** earlier setup steps ran (for example asserting a new leader took over without checking that a different leader was actually elected, or failing trivially when a Go test runs with no fault armed), shrinking can retain unrelated steps or trip an unintended failure mode.
 
 Follow two rules when writing custom probes, cluster checks, and `faulttest` Go tests:
 

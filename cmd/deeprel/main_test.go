@@ -1649,3 +1649,156 @@ func TestCLIVersionAndLdflagsInjection(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIShrinkPinRulesAndInitTargetAutoName(t *testing.T) {
+	bin := buildDeeprelBinary(t)
+	work := t.TempDir()
+
+	// 1. CLI shrink --pin-rules (default true vs explicit false) + manifest/cassette oracle merge.
+	targetDir := filepath.Join(work, "pin-target")
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stepScript := filepath.Join(targetDir, "step.sh")
+	stepBody := `#!/bin/sh
+set -eu
+op="${1:-${DEEPREL_STEP_OP:-}}"
+case "$op" in
+  setup)
+    echo "ok" > "$DEEPREL_STATE_DIR/setup.done"
+    ;;
+  noop)
+    ;;
+  trigger)
+    echo "ran" > "$DEEPREL_STATE_DIR/triggered"
+    if [ -f "$DEEPREL_STATE_DIR/setup.done" ]; then
+      echo "real" > "$DEEPREL_STATE_DIR/bug.kind"
+    else
+      echo "missing_setup" > "$DEEPREL_STATE_DIR/bug.kind"
+    fi
+    ;;
+  observe)
+    real=0
+    missing=0
+    if [ -f "$DEEPREL_STATE_DIR/bug.kind" ]; then
+      kind=$(cat "$DEEPREL_STATE_DIR/bug.kind")
+      if [ "$kind" = "real" ]; then real=1; fi
+      if [ "$kind" = "missing_setup" ]; then missing=1; fi
+    fi
+    cat > "$DEEPREL_OBSERVATION_FILE" <<EOF
+{"schema":1,"kind":"deeprel-observation","exercised":true,"metrics":{"real_bug":$real,"missing_setup":$missing,"leaked_processes":0},"facts":{"faults_triggered":1}}
+EOF
+    ;;
+esac
+`
+	if err := os.WriteFile(stepScript, []byte(stepBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := filepath.Join(targetDir, "deeprel-target.json")
+	manifestJSON := `{
+  "schema": 1,
+  "kind": "deeprel-target",
+  "name": "pin-rules-cli-demo",
+  "adapter": "cli",
+  "workdir": ".",
+  "command": ["./step.sh", "${OP}"],
+  "step_templates": { "*": { "args": [] } },
+  "observe_cmd": ["./step.sh", "observe"],
+  "oracle": {
+    "invariant": "target_contract",
+    "require_fault_triggered": true,
+    "assertions": [
+      { "name": "no_real_bug", "metric": "real_bug", "op": "eq", "value": 0 },
+      { "name": "no_missing_setup", "metric": "missing_setup", "op": "eq", "value": 0 }
+    ]
+  }
+}
+`
+	if err := os.WriteFile(manifestPath, []byte(manifestJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Cassette deliberately sets only oracle.invariant to also verify manifest assertions + require_fault_triggered merge.
+	cassettePath := filepath.Join(work, "bloated.json")
+	cassetteJSON := `{
+  "schema": 1,
+  "id": "cli-pin-rules",
+  "oracle": { "invariant": "target_contract" },
+  "steps": [
+    { "op": "setup" },
+    { "op": "noop" },
+    { "op": "trigger" }
+  ]
+}
+`
+	if err := os.WriteFile(cassettePath, []byte(cassetteJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pinnedOut := filepath.Join(work, "shrunk-pinned.json")
+	stdout, stderr, code := runBin(t, bin, "shrink", "--target", manifestPath, "--cassette", cassettePath, "--out", pinnedOut, "--json")
+	if code != schema.ExitConfirmed {
+		t.Fatalf("shrink (default --pin-rules=true) expected exit 1, got %d: stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	rawPinned, err := os.ReadFile(pinnedOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	casPinned, err := schema.ParseCassette(rawPinned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(casPinned.Steps) != 2 || casPinned.Steps[0].Op != "setup" || casPinned.Steps[1].Op != "trigger" {
+		t.Fatalf("default --pin-rules=true must retain [setup, trigger], got %+v", casPinned.Steps)
+	}
+
+	unpinnedOut := filepath.Join(work, "shrunk-unpinned.json")
+	stdout, stderr, code = runBin(t, bin, "shrink", "--pin-rules=false", "--target", manifestPath, "--cassette", cassettePath, "--out", unpinnedOut, "--json")
+	if code != schema.ExitConfirmed {
+		t.Fatalf("shrink (--pin-rules=false) expected exit 1, got %d: stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	rawUnpinned, err := os.ReadFile(unpinnedOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	casUnpinned, err := schema.ParseCassette(rawUnpinned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(casUnpinned.Steps) != 1 || casUnpinned.Steps[0].Op != "trigger" {
+		t.Fatalf("--pin-rules=false expected [trigger] via unrelated failure, got %+v", casUnpinned.Steps)
+	}
+
+	// 2. CLI init-target auto-naming derives target name from go.mod instead of generic checkout dir.
+	repoDir := filepath.Join(work, "generic-checkout")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "go.mod"), []byte("module example.com/org/checkout-service/v3\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	initOut := filepath.Join(work, "scaffold")
+	stdout, stderr, code = runBin(t, bin, "init-target", "--repo", repoDir, "--out", initOut, "--json")
+	if code != schema.ExitPass {
+		t.Fatalf("init-target expected exit 0, got %d: stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	var initRep struct {
+		ManifestPath string `json:"manifest_path"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &initRep); err != nil {
+		t.Fatalf("parse init-target stdout: %v\n%s", err, stdout)
+	}
+	rawMan, err := os.ReadFile(initRep.ManifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	man, err := schema.ParseTargetManifest(rawMan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if man.Name != "checkout-service" {
+		t.Fatalf("expected init-target auto-name 'checkout-service' from go.mod, got %q", man.Name)
+	}
+}

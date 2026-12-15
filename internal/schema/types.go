@@ -1,5 +1,7 @@
 package schema
 
+import "encoding/json"
+
 // Schema versions and hard parser limits.
 const (
 	SchemaVersion1   = 1
@@ -134,9 +136,34 @@ type Assertion struct {
 
 // OracleSpec configures deterministic invariant evaluation for a cassette.
 type OracleSpec struct {
-	Invariant             string      `json:"invariant"`
-	RequireFaultTriggered bool        `json:"require_fault_triggered,omitempty"`
-	Assertions            []Assertion `json:"assertions,omitempty"`
+	Invariant                string      `json:"invariant,omitempty"`
+	RequireFaultTriggered    bool        `json:"require_fault_triggered,omitempty"`
+	RequireFaultTriggeredSet bool        `json:"-"`
+	Assertions               []Assertion `json:"assertions,omitempty"`
+}
+
+// MarshalJSON preserves explicit require_fault_triggered:false (when RequireFaultTriggeredSet
+// is true) and explicit empty assertions:[] slices (when Assertions != nil) so partial cassette
+// oracle overrides round-trip losslessly across shrink and replay.
+func (o OracleSpec) MarshalJSON() ([]byte, error) {
+	type wire struct {
+		Invariant             string       `json:"invariant,omitempty"`
+		RequireFaultTriggered *bool        `json:"require_fault_triggered,omitempty"`
+		Assertions            *[]Assertion `json:"assertions,omitempty"`
+	}
+	w := wire{
+		Invariant: o.Invariant,
+	}
+	if o.RequireFaultTriggered || o.RequireFaultTriggeredSet {
+		v := o.RequireFaultTriggered
+		w.RequireFaultTriggered = &v
+	}
+	if o.Assertions != nil {
+		cp := make([]Assertion, len(o.Assertions))
+		copy(cp, o.Assertions)
+		w.Assertions = &cp
+	}
+	return json.Marshal(w)
 }
 
 // ShrinkStats records deterministic delta-shrinking telemetry.

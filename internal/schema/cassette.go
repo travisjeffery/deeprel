@@ -781,14 +781,17 @@ func parseOracleSpec(obj map[string]any) (*OracleSpec, error) {
 	if o.Invariant, _, err = optionalString(obj, "invariant"); err != nil {
 		return nil, err
 	}
-	if o.RequireFaultTriggered, _, err = optionalBool(obj, "require_fault_triggered"); err != nil {
+	var reqSet bool
+	if o.RequireFaultTriggered, reqSet, err = optionalBool(obj, "require_fault_triggered"); err != nil {
 		return nil, err
 	}
+	o.RequireFaultTriggeredSet = reqSet
 	if rawA, ok := obj["assertions"]; ok && rawA != nil {
 		arr, ok := rawA.([]any)
 		if !ok {
 			return nil, fmt.Errorf("oracle.assertions must be an array, got %T", rawA)
 		}
+		o.Assertions = make([]Assertion, 0, len(arr))
 		for i, elem := range arr {
 			aObj, ok := elem.(map[string]any)
 			if !ok {

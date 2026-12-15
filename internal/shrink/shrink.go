@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
+	"strings"
 
 	"github.com/travisjeffery/deeprel/internal/schema"
 )
@@ -19,6 +21,10 @@ type EvalFunc func(ctx context.Context, steps []schema.Step) schema.Verdict
 // Options bounds deterministic delta shrinking.
 type Options struct {
 	MaxEvaluations int
+	// DisableRulePinning disables default pinning of the baseline failing Violations[].Rule
+	// set during shrinking. When false (default), candidate schedules only count as reproducing
+	// the failure if they stay StatusConfirmed and preserve every baseline violation rule.
+	DisableRulePinning bool
 }
 
 // Result contains the shrunk cassette, shrink telemetry, and confirming verdict.
@@ -83,6 +89,11 @@ func Minimize(ctx context.Context, orig *schema.Cassette, eval EvalFunc, opts Op
 
 	cur := cloneSteps(origSteps)
 	reductions := 0
+	pinRules := !opts.DisableRulePinning
+	pinnedRules := extractViolationRules(bestVerdict)
+	matches := func(v schema.Verdict) bool {
+		return reproducesBaseline(v, pinnedRules, pinRules)
+	}
 
 	// Phase 1: Zeller & Hildebrandt ddmin partition reduction.
 	n := 2
@@ -101,7 +112,7 @@ func Minimize(ctx context.Context, orig *schema.Cassette, eval EvalFunc, opts Op
 			}
 			cand := cloneSteps(cur[start:end])
 			v, ran := run(cand)
-			if ran && v.Status == schema.StatusConfirmed {
+			if ran && matches(v) {
 				cur = cand
 				bestVerdict = v
 				reductions++
@@ -125,7 +136,7 @@ func Minimize(ctx context.Context, orig *schema.Cassette, eval EvalFunc, opts Op
 			cand = append(cand, cur[:start]...)
 			cand = append(cand, cur[end:]...)
 			v, ran := run(cand)
-			if ran && v.Status == schema.StatusConfirmed {
+			if ran && matches(v) {
 				cur = cand
 				bestVerdict = v
 				reductions++
@@ -167,7 +178,7 @@ func Minimize(ctx context.Context, orig *schema.Cassette, eval EvalFunc, opts Op
 				allChecked = false
 				break
 			}
-			if v.Status == schema.StatusConfirmed {
+			if matches(v) {
 				cur = cand
 				bestVerdict = v
 				reductions++
@@ -186,7 +197,7 @@ func Minimize(ctx context.Context, orig *schema.Cassette, eval EvalFunc, opts Op
 		if cur[i].Count > 1 {
 			cand := cloneSteps(cur)
 			cand[i].Count = 1
-			if v, ran := run(cand); ran && v.Status == schema.StatusConfirmed {
+			if v, ran := run(cand); ran && matches(v) {
 				cur = cand
 				bestVerdict = v
 				reductions++
@@ -195,7 +206,7 @@ func Minimize(ctx context.Context, orig *schema.Cassette, eval EvalFunc, opts Op
 		if len(cur[i].Args) > 0 {
 			cand := cloneSteps(cur)
 			cand[i].Args = nil
-			if v, ran := run(cand); ran && v.Status == schema.StatusConfirmed {
+			if v, ran := run(cand); ran && matches(v) {
 				cur = cand
 				bestVerdict = v
 				reductions++
@@ -254,7 +265,8 @@ func cloneCassette(orig *schema.Cassette, steps []schema.Step, stats *schema.Shr
 	if orig.Oracle != nil {
 		o := *orig.Oracle
 		if orig.Oracle.Assertions != nil {
-			o.Assertions = append([]schema.Assertion(nil), orig.Oracle.Assertions...)
+			o.Assertions = make([]schema.Assertion, len(orig.Oracle.Assertions))
+			copy(o.Assertions, orig.Oracle.Assertions)
 		}
 		cp.Oracle = &o
 	}
@@ -269,4 +281,49 @@ func cloneCassette(orig *schema.Cassette, steps []schema.Step, stats *schema.Shr
 		cp.Shrink = &st
 	}
 	return &cp
+}
+
+func extractViolationRules(v schema.Verdict) []string {
+	if len(v.Violations) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(v.Violations))
+	rules := make([]string, 0, len(v.Violations))
+	for _, viol := range v.Violations {
+		key := strings.TrimSpace(viol.Rule)
+		if key == "" {
+			key = strings.TrimSpace(viol.Invariant) + ":" + strings.TrimSpace(viol.Message)
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		rules = append(rules, key)
+	}
+	sort.Strings(rules)
+	return rules
+}
+
+func reproducesBaseline(v schema.Verdict, pinnedRules []string, pinRules bool) bool {
+	if v.Status != schema.StatusConfirmed {
+		return false
+	}
+	if !pinRules || len(pinnedRules) == 0 {
+		return true
+	}
+	candRules := extractViolationRules(v)
+	if len(candRules) < len(pinnedRules) {
+		return false
+	}
+	j := 0
+	for _, want := range pinnedRules {
+		for j < len(candRules) && candRules[j] < want {
+			j++
+		}
+		if j >= len(candRules) || candRules[j] != want {
+			return false
+		}
+		j++
+	}
+	return true
 }

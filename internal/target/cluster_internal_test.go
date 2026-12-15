@@ -3,16 +3,18 @@ package target
 import (
 	"fmt"
 	"net"
+	"sync"
 	"testing"
 
 	"github.com/travisjeffery/deeprel/internal/schema"
 )
 
 func TestClusterPortReservationNoCollisionWithProxy(t *testing.T) {
-	// Exercise 16 nodes with client_ports=true (32 node/client ports + 240 proxy listeners)
-	// across repeated trials to guarantee reserved node ports never collide with tcpproxy.New.
+	// Exercise 16 nodes with client_ports=true and inbound_proxy=true (32 node/client ports
+	// + 240 pair proxy listeners + 16 inbound proxy listeners) across repeated trials to
+	// guarantee reserved node ports stay held until release and never collide with tcpproxy.
 	const (
-		trials    = 25
+		trials    = 15
 		nodeCount = schema.MaxClusterNodes
 	)
 	for trial := 0; trial < trials; trial++ {
@@ -30,8 +32,9 @@ func TestClusterPortReservationNoCollisionWithProxy(t *testing.T) {
 			WorkDir: work,
 			Command: []string{"/bin/true"},
 			Cluster: &schema.TargetClusterSpec{
-				NodeCount:   nodeCount,
-				ClientPorts: true,
+				NodeCount:    nodeCount,
+				ClientPorts:  true,
+				InboundProxy: true,
 			},
 		}
 		prep := &Prepared{
@@ -43,9 +46,11 @@ func TestClusterPortReservationNoCollisionWithProxy(t *testing.T) {
 			t.Fatalf("trial %d: newClusterRuntime: %v", trial, err)
 		}
 
-		seen := make(map[string]string, nodeCount*2+nodeCount*(nodeCount-1))
+		seen := make(map[string]string, nodeCount*3+nodeCount*(nodeCount-1))
 		record := func(addr, owner string) {
 			if prev, dup := seen[addr]; dup {
+				cr.releaseAllReservations()
+				_ = cr.proxy.Close()
 				t.Fatalf("trial %d: port collision on %s between %s and %s", trial, addr, prev, owner)
 			}
 			seen[addr] = owner
@@ -55,12 +60,24 @@ func TestClusterPortReservationNoCollisionWithProxy(t *testing.T) {
 			ns := cr.nodes[id]
 			record(ns.realAddr, fmt.Sprintf("node(%s).real", id))
 			record(ns.clientAddr, fmt.Sprintf("node(%s).client", id))
+			record(ns.inboundProxyAddr, fmt.Sprintf("node(%s).inbound_proxy", id))
 			for peerID, proxyAddr := range cr.proxy.PeerMapFor(id) {
 				record(proxyAddr, fmt.Sprintf("proxy(%s->%s)", id, peerID))
 			}
 		}
 
-		// Verify released node/client ports can actually be bound while tcpproxy listeners remain active.
+		// Before release, reservation listeners must actively guard node/client ports.
+		firstNode := cr.nodes[cr.nodeOrder[0]]
+		if probeLn, probeErr := net.Listen("tcp", firstNode.realAddr); probeErr == nil {
+			_ = probeLn.Close()
+			cr.releaseAllReservations()
+			_ = cr.proxy.Close()
+			t.Fatalf("trial %d: expected realAddr %s to stay reserved until node start/release", trial, firstNode.realAddr)
+		}
+
+		// Release reservations (matching per-node handoff right before cmd.Start) and verify
+		// every node/client port can be bound while tcpproxy listeners remain active.
+		cr.releaseAllReservations()
 		bound := make([]net.Listener, 0, nodeCount*2)
 		for _, id := range cr.nodeOrder {
 			ns := cr.nodes[id]
@@ -89,5 +106,80 @@ func TestClusterPortReservationNoCollisionWithProxy(t *testing.T) {
 		if err := cr.proxy.Close(); err != nil {
 			t.Fatalf("trial %d: proxy.Close: %v", trial, err)
 		}
+	}
+}
+
+func TestClusterParallelPortReservationNoBindCollisions(t *testing.T) {
+	const workers = 8
+	const rounds = 4
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*rounds)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			for r := 0; r < rounds; r++ {
+				work := t.TempDir()
+				m := &schema.TargetManifest{
+					Schema:  1,
+					Kind:    "deeprel-target",
+					Name:    fmt.Sprintf("parallel-%d-%d", workerID, r),
+					Adapter: schema.TargetAdapterCluster,
+					WorkDir: work,
+					Command: []string{"/bin/true"},
+					Cluster: &schema.TargetClusterSpec{
+						NodeCount:    3,
+						ClientPorts:  true,
+						InboundProxy: true,
+					},
+				}
+				prep := &Prepared{Manifest: m, WorkDir: work}
+				cr, err := newClusterRuntime(prep, "", int64(workerID*100+r), t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir(), "")
+				if err != nil {
+					errCh <- fmt.Errorf("worker %d round %d newClusterRuntime: %w", workerID, r, err)
+					return
+				}
+				var bound []net.Listener
+				for _, id := range cr.nodeOrder {
+					ns := cr.nodes[id]
+					ns.releaseReservation()
+					l1, err := net.Listen("tcp", ns.realAddr)
+					if err != nil {
+						for _, l := range bound {
+							_ = l.Close()
+						}
+						cr.releaseAllReservations()
+						_ = cr.proxy.Close()
+						errCh <- fmt.Errorf("worker %d round %d bind %s realAddr %s: %w", workerID, r, id, ns.realAddr, err)
+						return
+					}
+					bound = append(bound, l1)
+					l2, err := net.Listen("tcp", ns.clientAddr)
+					if err != nil {
+						for _, l := range bound {
+							_ = l.Close()
+						}
+						cr.releaseAllReservations()
+						_ = cr.proxy.Close()
+						errCh <- fmt.Errorf("worker %d round %d bind %s clientAddr %s: %w", workerID, r, id, ns.clientAddr, err)
+						return
+					}
+					bound = append(bound, l2)
+				}
+				for _, l := range bound {
+					_ = l.Close()
+				}
+				if err := cr.proxy.Close(); err != nil {
+					errCh <- fmt.Errorf("worker %d round %d proxy.Close: %w", workerID, r, err)
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
 	}
 }

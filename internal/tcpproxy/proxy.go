@@ -118,6 +118,14 @@ func (r *delayRule) matches(from, to string) bool {
 	return true
 }
 
+// Options configures optional L4 TCP chaos proxy behaviors.
+type Options struct {
+	// InboundProxy opens one shared loopback inbound TCP proxy listener per node
+	// (forwarding to targetAddrs[node]) for single-advertised-address protocols
+	// such as Kafka, Raft, or etcd that gossip one canonical address per member.
+	InboundProxy bool
+}
+
 // Proxy is a stdlib-only loopback L4 TCP chaos proxy mesh for multi-node clusters.
 // Each ordered node pair (from -> to) receives its own loopback TCP listener so peer
 // identity is known strictly at L4 with zero protocol parsing and zero root privileges.
@@ -125,11 +133,13 @@ type Proxy struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	nodeSet     map[string]struct{}
-	nodeIDs     []string
-	targetAddrs map[string]string
-	listeners   map[LinkPair]net.Listener
-	peerAddrs   map[LinkPair]string
+	nodeSet          map[string]struct{}
+	nodeIDs          []string
+	targetAddrs      map[string]string
+	listeners        map[LinkPair]net.Listener
+	peerAddrs        map[LinkPair]string
+	inboundListeners map[string]net.Listener
+	inboundAddrs     map[string]string
 
 	mu           sync.Mutex
 	closed       bool
@@ -158,6 +168,12 @@ type Proxy struct {
 // New starts a loopback L4 TCP chaos proxy mesh covering every ordered pair (from != to)
 // among nodeIDs, forwarding traffic for each destination node to targetAddrs[to].
 func New(nodeIDs []string, targetAddrs map[string]string) (*Proxy, error) {
+	return NewWithOptions(nodeIDs, targetAddrs, Options{})
+}
+
+// NewWithOptions starts a loopback L4 TCP chaos proxy mesh with optional shared per-node
+// inbound proxy listeners for single-advertised-address protocols.
+func NewWithOptions(nodeIDs []string, targetAddrs map[string]string, opts Options) (*Proxy, error) {
 	if len(nodeIDs) == 0 {
 		return nil, errors.New("tcpproxy requires at least one node")
 	}
@@ -187,24 +203,29 @@ func New(nodeIDs []string, targetAddrs map[string]string) (*Proxy, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &Proxy{
-		ctx:          ctx,
-		cancel:       cancel,
-		nodeSet:      nodeSet,
-		nodeIDs:      ordered,
-		targetAddrs:  targets,
-		listeners:    make(map[LinkPair]net.Listener, len(ordered)*(len(ordered)-1)),
-		peerAddrs:    make(map[LinkPair]string, len(ordered)*(len(ordered)-1)),
-		closeCh:      make(chan struct{}),
-		policyCh:     make(chan struct{}),
-		healCh:       make(chan struct{}),
-		active:       make(map[uint64]*activeLinkConn),
-		isolated:     make(map[string]bool),
-		blockedPairs: make(map[LinkPair]bool),
-		ruleCounts:   make(map[uint64]*int64),
+		ctx:              ctx,
+		cancel:           cancel,
+		nodeSet:          nodeSet,
+		nodeIDs:          ordered,
+		targetAddrs:      targets,
+		listeners:        make(map[LinkPair]net.Listener, len(ordered)*(len(ordered)-1)),
+		peerAddrs:        make(map[LinkPair]string, len(ordered)*(len(ordered)-1)),
+		inboundListeners: make(map[string]net.Listener),
+		inboundAddrs:     make(map[string]string),
+		closeCh:          make(chan struct{}),
+		policyCh:         make(chan struct{}),
+		healCh:           make(chan struct{}),
+		active:           make(map[uint64]*activeLinkConn),
+		isolated:         make(map[string]bool),
+		blockedPairs:     make(map[LinkPair]bool),
+		ruleCounts:       make(map[uint64]*int64),
 	}
 
 	cleanupListeners := func() {
 		for _, ln := range p.listeners {
+			_ = ln.Close()
+		}
+		for _, ln := range p.inboundListeners {
 			_ = ln.Close()
 		}
 		cancel()
@@ -226,9 +247,25 @@ func New(nodeIDs []string, targetAddrs map[string]string) (*Proxy, error) {
 		}
 	}
 
+	if opts.InboundProxy {
+		for _, to := range ordered {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				cleanupListeners()
+				return nil, fmt.Errorf("tcpproxy inbound listen *->%s: %w", to, err)
+			}
+			p.inboundListeners[to] = ln
+			p.inboundAddrs[to] = ln.Addr().String()
+		}
+	}
+
 	for pair, ln := range p.listeners {
 		p.wg.Add(1)
 		go p.acceptLoop(pair.From, pair.To, ln)
+	}
+	for to, ln := range p.inboundListeners {
+		p.wg.Add(1)
+		go p.acceptLoop("", to, ln)
 	}
 
 	return p, nil
@@ -266,6 +303,24 @@ func (p *Proxy) PeerMapFor(from string) map[string]string {
 		}
 		if addr, ok := p.peerAddrs[LinkPair{From: from, To: to}]; ok {
 			out[to] = addr
+		}
+	}
+	return out
+}
+
+// InboundAddr returns the shared inbound proxy loopback address for `node` when InboundProxy
+// is enabled, or empty string otherwise.
+func (p *Proxy) InboundAddr(node string) string {
+	return p.inboundAddrs[node]
+}
+
+// InboundMap returns a copy of nodeID -> inboundProxyAddr for every node when InboundProxy
+// is enabled, or an empty map otherwise.
+func (p *Proxy) InboundMap() map[string]string {
+	out := make(map[string]string, len(p.inboundAddrs))
+	for _, id := range p.nodeIDs {
+		if addr, ok := p.inboundAddrs[id]; ok {
+			out[id] = addr
 		}
 	}
 	return out
@@ -476,8 +531,11 @@ func (p *Proxy) Close() error {
 		toSever = append(toSever, c)
 		delete(p.active, id)
 	}
-	listeners := make([]net.Listener, 0, len(p.listeners))
+	listeners := make([]net.Listener, 0, len(p.listeners)+len(p.inboundListeners))
 	for _, ln := range p.listeners {
+		listeners = append(listeners, ln)
+	}
+	for _, ln := range p.inboundListeners {
 		listeners = append(listeners, ln)
 	}
 	p.mu.Unlock()
