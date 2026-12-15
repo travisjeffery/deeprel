@@ -1616,3 +1616,36 @@ func TestServiceHTTPFaults(t *testing.T) {
 		t.Fatalf("replay Schema 1 on fixed mode expected exit 0, got %d (stdout=%s stderr=%s)", code, stdout, stderr)
 	}
 }
+
+func TestCLIVersionAndLdflagsInjection(t *testing.T) {
+	defaultBin := buildDeeprelBinary(t)
+	for _, arg := range []string{"version", "--version"} {
+		stdout, stderr, code := runBin(t, defaultBin, arg)
+		if code != schema.ExitPass || stderr != "" || stdout != "deeprel 0.1.0\n" {
+			t.Fatalf("deeprel %s expected exit 0 and %q, got exit=%d stdout=%q stderr=%q",
+				arg, "deeprel 0.1.0\n", code, stdout, stderr)
+		}
+	}
+
+	if _, stderr, code := runBin(t, defaultBin, "version", "extra"); code != schema.ExitError || !strings.Contains(stderr, "unexpected positional arguments") {
+		t.Fatalf("deeprel version extra expected exit 2 with positional arg diagnostic, got exit=%d stderr=%q", code, stderr)
+	}
+
+	const injected = "9.9.9-test"
+	injectedBin := filepath.Join(t.TempDir(), "deeprel")
+	cmd := exec.Command("go", "build", "-buildvcs=false", "-trimpath", "-ldflags", "-s -w -X main.version="+injected, "-o", injectedBin, ".")
+	cmd.Dir = filepath.Join(repoRoot(t), "cmd", "deeprel")
+	cmd.Env = append(os.Environ(), "GOPROXY=off", "GOSUMDB=off")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build deeprel CLI with ldflags: %v\n%s", err, string(out))
+	}
+
+	want := "deeprel " + injected + "\n"
+	for _, arg := range []string{"version", "--version"} {
+		stdout, stderr, code := runBin(t, injectedBin, arg)
+		if code != schema.ExitPass || stderr != "" || stdout != want {
+			t.Fatalf("ldflags-injected deeprel %s expected exit 0 and %q, got exit=%d stdout=%q stderr=%q",
+				arg, want, code, stdout, stderr)
+		}
+	}
+}

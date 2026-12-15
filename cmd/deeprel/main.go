@@ -23,7 +23,7 @@ import (
 	"github.com/travisjeffery/deeprel/internal/target"
 )
 
-const version = "0.1.0"
+var version = "0.1.0"
 
 func main() {
 	// Ignore SIGPIPE so closed-pipe stdout writes surface EPIPE and exit 2 deterministically.
