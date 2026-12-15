@@ -64,7 +64,10 @@ jobs:
           set -euo pipefail
           test -f dist/checksums.txt
           (cd dist && sha256sum -c checksums.txt)
-          ! compgen -G "dist/*windows*" >/dev/null
+          if compgen -G "dist/*windows*" >/dev/null; then
+            echo "unexpected windows artifact" >&2
+            exit 1
+          fi
           for target in linux_amd64 linux_arm64 darwin_amd64 darwin_arm64; do
             matches=(dist/deeprel_*_"${target}".tar.gz)
             test "${#matches[@]}" -eq 1
