@@ -1,22 +1,25 @@
 # Case Study: Auditing and Hardening `jocko` (Rust Distributed Kafka / Raft Broker)
 
-This case study documents an end-to-end `deeprel` reliability audit of [`travisjeffery/jocko`](https://github.com/travisjeffery/jocko), a distributed Kafka-protocol message broker written in Rust (6 Cargo workspace crates, 43 `.rs` source files) backed by custom segmented write-ahead log (WAL) storage and OpenRaft consensus.
+This case study documents a two-round `deeprel` reliability and chaos audit of [`travisjeffery/jocko`](https://github.com/travisjeffery/jocko), a distributed Kafka-protocol message broker written in Rust (6 Cargo workspace crates) backed by custom segmented write-ahead log (WAL) storage and OpenRaft consensus.
 
-Across two focused hardening campaigns starting from baseline commit `9187d7e60b3e` (audited with `deeprel` at `cc669842afbb`), deterministic Stage 2 fault injection uncovered and verified **21 confirmed reliability bugs** across storage, Raft persistence, leader fencing, replication, and group/transaction coordinators. Every bug was captured as a minimal replayable `deeprel` cassette (**32 shrunk cassettes total**), fixed in two merged public pull requests, and verified to flip from `confirmed` (exit `1`) to `refuted` (exit `0`) via `deeprel replay`:
+Across **Round 1** (starting from baseline `9187d7e60b3e`, audited with `deeprel` at `cc669842afbb`) and **Round 2 / Phase 4** (re-auditing post-fix `17ed9c817df3` with `deeprel` at `462d56be3935` after shipping native Rust/Cargo support, binary disk faults, and the multi-node `cluster` L4 TCP chaos proxy), deterministic Stage 2 fault injection uncovered **32 confirmed reliability bugs** backed by **44 shrunk `fault-cassette` Schema 1 artifacts**:
 
-| Campaign | Scope | Merged PR | Squash Commit | Confirmed Bugs Fixed | Shrunk Cassettes (`confirmed` -> `refuted`) | New Rust Regression Tests |
-|---|---|---|---:|---:|---:|---:|
-| **1. Storage & Durability** | WAL segments, `.index`/`.timeindex`, recovery checkpoints, `DeleteRecords`, truncation, compaction, group-commit idempotency (`crates/jocko-storage`) | [jocko#206](https://github.com/travisjeffery/jocko/pull/206) | `f11e62c9eb29` | 8 root causes | 19 | 13 |
-| **2. Consensus, Fencing & Coordinators** | Raft persistence, quorum leases, partition leader fencing, `acks=-1`, follower truncation, ISR convergence, 2PC transactions, classic & KIP-848 groups (`crates/jocko-raft`, `jocko-coordinator`, `jocko-broker`) | [jocko#207](https://github.com/travisjeffery/jocko/pull/207) | `17ed9c817df3` | 13 bugs (8 families) | 13 | 19 |
-| **Total** | Full storage + consensus + broker stack | 2 merged PRs | — | **21 confirmed bugs** | **32 shrunk cassettes** | **32 new tests (93/93 workspace pass)** |
+| Campaign | Baseline & Tooling | Scope | Status / PR | Confirmed Bugs | Shrunk Schema 1 Cassettes | Verification Outcome |
+|---|---|---|---|---:|---:|---|
+| **1. Storage & Durability** (Round 1) | `9187d7e60b3e` · `deeprel` `cc669842` | WAL segments, `.index`/`.timeindex`, checkpoints, `DeleteRecords`, truncation, compaction, group-commit idempotency (`crates/jocko-storage`) | Merged [jocko#206](https://github.com/travisjeffery/jocko/pull/206) (`f11e62c9eb29`) | 8 root causes | 19 | 19/19 `confirmed` -> `refuted` (13 new Rust tests, 74/74 workspace pass) |
+| **2. Consensus, Fencing & Coordinators** (Round 1) | `9187d7e60b3e` · `deeprel` `cc669842` | Raft persistence, quorum leases, leader fencing, `acks=-1`, follower truncation, ISR convergence, 2PC transactions, classic & KIP-848 groups (`jocko-raft`, `jocko-coordinator`, `jocko-broker`) | Merged [jocko#207](https://github.com/travisjeffery/jocko/pull/207) (`17ed9c817df3`) | 13 bugs (8 families) | 13 | 13/13 `confirmed` -> `refuted` (19 new Rust tests, 93/93 workspace pass) |
+| **3. Chaos & Disk-Fault Discovery** (Phase 4) | `17ed9c817df3` · `deeprel` `462d56be` | Post-`#206`/`#207` audit exercising PR #5 (`rust-test`, binary `bitflip`/`overwrite`, Rust `--emit-test`) and PR #6 (3-broker `cluster` + L4 TCP chaos proxy) | Discovery & deterministic proof | **11 new bugs** (5 P0, 6 P1) | **12** (1-minimal) | **36/36** consecutive `deeprel replay` runs `confirmed` (exit `1`) |
+| **Total** | Full storage + consensus + broker stack | Rounds 1 & 2 | 2 merged PRs + Phase 4 discovery | **32 confirmed bugs** (21 fixed + 11 new) | **44 shrunk cassettes** | 32/32 Round 1 refuted; 36/36 Phase 4 replays confirmed |
 
 ---
 
-## 1. Stage 1 Discovery: Catching a Real Rust Blind Spot in `deeprel`
+## 1. Stage 1 Discovery: Closing the Rust Blind Spot (Round 1 -> Phase 4)
 
-The audit began by running Stage 1 (`deeprel scan` and `deeprel init-target`) directly against `jocko` at `9187d7e60b3e`. That first step immediately exposed a major gap in `deeprel` itself:
+### Round 1 Baseline (`deeprel` at `cc669842afbb`)
 
-| Command | `files_scanned` | `go_files_parsed` | `config_files_scanned` | `candidates` |
+The audit began by running Stage 1 (`deeprel scan` and `deeprel init-target`) directly against `jocko` at `9187d7e60b3e`. That first step immediately exposed four gaps in `deeprel` itself:
+
+| Command (`cc669842afbb`) | `files_scanned` | `rust_files_scanned` | `config_files_scanned` | `candidates` |
 |---|---:|---:|---:|---:|
 | `deeprel scan --target . --provider static --json` (clean tree) | 24 | 0 | 24 | 0 |
 | `deeprel scan --target . --provider mock --json` | 24 | 0 | 24 | 0 |
@@ -29,12 +32,26 @@ The audit began by running Stage 1 (`deeprel scan` and `deeprel init-target`) di
 
 Inspecting `deeprel` explained all four Stage 1 blind spots:
 
-1. **Zero `.rs` file coverage — even for external CLI/HTTP scanners:** `classifyFile()` in `internal/scan/static.go` recognized `.go`, `.js`/`.mjs`, `.ts`, systemd units, and config files (`.toml`, `.yaml`, `.yml`, `.json`, `.conf`, `.ini`), silently discarding all **43 `.rs` files** across `jocko-storage` (9), `jocko-raft` (5), `jocko-coordinator` (4), `jocko-broker` (18), `jocko-security` (5), and `jocko` (2). Because `scanStatic()` constructs `FileSummary` inputs only from classified files, capturing the request sent to `--provider cli` confirmed that external/LLM scanners also received only config files (6 `Cargo.toml` manifests + 18 root/chart/compose/example configs) and zero Rust code.
+1. **Zero `.rs` file coverage — even for external CLI/HTTP scanners:** `classifyFile()` in `internal/scan/static.go` recognized `.go`, `.js`/`.mjs`, `.ts`, systemd units, and config files (`.toml`, `.yaml`, `.yml`, `.json`, `.conf`, `.ini`), silently discarding all **43 `.rs` files** at `9187d7e60b3e` across `jocko-storage` (9), `jocko-raft` (5), `jocko-coordinator` (4), `jocko-broker` (18), `jocko-security` (5), and `jocko` (2). Because `scanStatic()` built `FileSummary` inputs only from classified files, external CLI/LLM scanners received only config files and zero Rust code.
 2. **`target/` build directory not skipped:** `shouldSkipDir()` excluded `.git`, `vendor`, `node_modules`, `dist`, and `build`, but not Cargo's `target/`. Running `cargo build` immediately polluted subsequent scans (`files_scanned` rose from 24 to 25 as `deeprel` ingested `target/.rustc_info.json`).
 3. **Narrow config heuristics:** `config.example.toml` was scanned (with settings such as `data_dir = "/tmp/jocko"`, `retention_bytes = -1`, `min_insync_replicas = 1`, and `flush_interval_ms = 0`) yet emitted zero findings because the static config analyzer matched only a small set of hardcoded keys.
 4. **No Cargo auto-detection in `init-target`:** `deeprel init-target --repo . --kind auto` exited `2` (`could not auto-detect runnable target`) because repository inspection checked only `go.mod`/`.go` layouts and executable scripts.
 
-Because Stage 1 could not inspect Rust code, Stage 2 hypotheses were derived directly from source-level reliability audits of the storage engine, Raft layer, replication loop, and coordinators, then verified, shrunk, and replayed through `deeprel` against compiled `jocko` binaries and isolated Rust drivers.
+In Round 1, Stage 2 hypotheses were therefore derived directly from source-level reliability audits of the storage engine, Raft layer, replication loop, and coordinators, then verified, shrunk, and replayed through `deeprel` against compiled `jocko` binaries and custom Rust drivers.
+
+### Phase 4 Follow-Up (`deeprel` at `462d56be3935`, after PR #5 & PR #6)
+
+Re-running Stage 1 on `jocko` at `17ed9c817df3` after landing PR #5 (`402d7db`) directly validated the Rust/Cargo improvements:
+
+| Command (`462d56be3935`) | `files_scanned` | `rust_files_scanned` | `config_files_scanned` | `candidates` |
+|---|---:|---:|---:|---:|
+| `deeprel scan --target . --provider none --json` | **63** (zero truncation, `max_files=4096`) | **39** (5 `tests/*.rs` skipped, `target/` skipped) | 24 | **10** |
+
+- **`init-target` & `rust-test` worked out of the box:** `deeprel init-target --kind auto` natively detected the Cargo workspace and binary target (`cargo-bin`), `adapter: "rust-test"` compiled/cached `cargo test --offline --no-run --message-format=json` and replayed individual Rust test reproducers in `~26–65ms`, and `--emit-test --test-lang rust` / `rust-tokio` emitted standalone Rust regression tests cleanly.
+- **Stage 1 candidate triage (10 static candidates, all `partial-write-io-timeout`):**
+  - **4 false positives on length-checked fixed byte-slice conversions:** `parse_batch_v2_header_only`, `patch_batch_v2`, and `build_control_batch` in `crates/jocko-storage/src/batch.rs`, plus `Segment::locate_read_slice` in `crates/jocko-storage/src/segment.rs` (`buf[..].try_into().unwrap()` after explicit length guards).
+  - **2 false positives on infallible HMAC initialization:** `hmac_sha256` and `hmac_sha512` in `crates/jocko-security/src/sasl.rs` (`Hmac::new_from_slice(key).expect(...)`, infallible for any key length).
+  - **4 low-risk `set_len()` sync observations:** `OffsetIndex::rewrite` and `TimeIndex::rewrite` in `crates/jocko-storage/src/index.rs` (normal callers flush afterward and indexes rebuild from `.log` on restart) and error-rollback paths in `Segment::append` / `Segment::append_vectored`.
 
 ---
 
@@ -97,7 +114,7 @@ The remaining **19 campaigns** returned `confirmed` (exit `1`) on baseline `9187
 
 ### Multi-Broker Fault Proxy & Harness Architecture
 
-Distributed consensus and replication failures require simultaneous control over multiple real broker processes and network links. Campaign 2 ran compiled 3-broker `jocko` clusters behind a Rust L4 TCP fault proxy supporting symmetric node isolation, asymmetric inter-broker Kafka/Raft packet drops, immediate active-socket severing, and `SIGKILL`/restart, bridged into `deeprel`'s `http` adapter (`/step` control plane) + `observe_cmd` + `custom_assertions`.
+Distributed consensus and replication failures require simultaneous control over multiple real broker processes and network links. Campaign 2 ran compiled 3-broker `jocko` clusters behind a custom Rust L4 TCP fault proxy supporting symmetric node isolation, asymmetric inter-broker Kafka/Raft packet drops, immediate active-socket severing, and `SIGKILL`/restart, bridged into `deeprel`'s `http` adapter (`/step` control plane) + `observe_cmd` + `custom_assertions`.
 
 Across **8 multi-broker campaigns** on baseline `9187d7e6`:
 
@@ -129,11 +146,50 @@ Final exact-head verification on `jocko#207`:
 
 ---
 
-## 4. Shrunk Cassette Patterns
+## 4. Campaign 3 (Phase 4): Multi-Node L4 TCP Chaos & Binary Disk-Fault Audit (Post-`#206`/`#207`)
+
+After shipping PR #5 (`402d7db` — Rust/Cargo analyzer, `rust-test` adapter, binary `bitflip`/`overwrite` faults, Rust `--emit-test`) and PR #6 (`462d56be3935` — built-in multi-node `cluster` adapter + loopback L4 TCP chaos proxy), we re-audited `jocko` on top of merged PRs `#206` and `#207` (`17ed9c817df30004f43e6b7db1da4726dcd3432b`).
+
+Without custom HTTP proxy bridge glue, `deeprel`'s built-in 3-broker `cluster` adapter (`block_pair`, `isolate_node`, `drop_next_conn`, `delay`, `sigkill_node`, `start_node`, `heal_all`), `rust-test` adapter, and binary disk faults (`bitflip`, `overwrite`) exposed **11 brand-new P0/P1 bugs** beyond `#206`/`#207` (**5 P0**, **6 P1**). All 11 bugs were delta-shrunk into **12 verified 1-minimal Schema 1 cassettes** (`one_minimal: true`, including both `bitflip` and `overwrite` variants for `S7`) and confirmed across **3/3 consecutive `deeprel replay` runs** (**36/36 total replays `confirmed`**, exit `1`, with `leaked_processes: 0` and `proxy_leaked_conns: 0`).
+
+### Ranked Confirmed New Bugs (11 Bugs Beyond `#206`/`#207`)
+
+| Rank | ID | Sev | Subsystem | Confirmed Failure Mode | Adapter & Faults | 1-Minimal Shrink | 3x Replay |
+|---:|---|---|---|---|---|---:|---|
+| 1 | **B1** | **P0** | Storage / Replication | `PartitionLog::open` (`commit_log.rs:239`) initializes `high_watermark = leo` unconditionally on restart, exposing failed `acks=-1` unreplicated tail records | `cluster` + `block_pair`, `sigkill_node`, `start_node` | `7 -> 7` | 3/3 (`exit 1`) |
+| 2 | **B2a** | **P0** | Transactions / Replication | `execute_end_txn_plan` (`broker.rs:939, 956-1127`) marks `CompleteCommit`/`CompleteAbort` before control markers replicate to ISR; leader `SIGKILL` permanently freezes LSO and deadlocks `read_committed` | `cluster` + `block_pair`, `sigkill_node` | `7 -> 6` | 3/3 (`exit 1`) |
+| 3 | **T3** | **P0** | Transaction Coordinator | `collect_expired_transactions` (`transaction.rs:616-639`) aborts timed-out transactions without bumping `producer_epoch`, leaving timed-out zombie producers unfenced | `cluster` + `delay` (20ms) | `3 -> 3` | 3/3 (`exit 1`) |
+| 4 | **S4a** | **P0** | Storage / Transactions | `PartitionLog::truncate_to` + `ProducerStateStore::truncate_to` (`producer_state.rs:427-443`, `commit_log.rs:1587-1622`) drop txn marker state and persist stale `producer-state.json`, leaking uncommitted & aborted data to `read_committed` across restarts | `rust-test` | `2 -> 1` | 3/3 (`exit 1`) |
+| 5 | **S3a** | **P0** | Storage / Compaction | `run_log_compaction` (`cleaner.rs:175-295`, `commit_log.rs:25-51`) ignores aborted/uncommitted transaction state and silently deletes committed keys superseded by ABORTED transactional batches | `rust-test` | `2 -> 1` | 3/3 (`exit 1`) |
+| 6 | **B2c** | **P1** | Replication / Admin | `replication.rs:521-526` only handles `fetch_offset > hw` on `OFFSET_OUT_OF_RANGE`, permanently livelocking partitioned followers after leader `DeleteRecords`/retention advances `log_start_offset` past follower LEO | `cluster` + `isolate_node`, `heal_all` | `6 -> 6` | 3/3 (`exit 1`) |
+| 7 | **A1** | **P1** | Controller / Admin | Unclean `ElectLeaders` (`election_type=1`, `handlers/admin.rs:1042, 1076-1114`) elects an out-of-ISR replica without updating `isr` (or checking `unclean.leader.election.enable`), leaving `leader ∉ isr` | `cluster` + `block_pair`, `sigkill_node` | `7 -> 6` | 3/3 (`exit 1`) |
+| 8 | **C2** | **P1** | KIP-848 Consumer Group | `reconcile_for_member` (`kip848.rs:209-248`) removes revoked partitions from `current_assignment` before the member acknowledges revocation, assigning them immediately to a second member (dual ownership) | `cluster` + `drop_next_conn` | `3 -> 3` | 3/3 (`exit 1`) |
+| 9 | **S7** | **P1** | Storage / Disk Recovery | Binary `bitflip` or `overwrite` on a closed `.log` segment causes `Segment::open` (`segment.rs:306-419, 464-566`) to silently truncate committed data (creating an offset hole) while `PartitionLog::open` (`commit_log.rs:166-193`) trusts stale `producer-state.json` and returns a false idempotent ACK on retry | `cli` + `bitflip` & `overwrite` | `4 -> 3` (×2) | 3/3 + 3/3 (`exit 1`) |
+| 10 | **S4b** | **P1** | Storage / Producer State | `ProducerStateStore::truncate_to` (`producer_state.rs:427-443`) leaves `producer_epoch` stuck high (false `InvalidProducerEpoch`) and empties `recent_batches` when >= 5 trailing batches are truncated (bypassing dedup and appending duplicates) | `rust-test` | `2 -> 1` | 3/3 (`exit 1`) |
+| 11 | **S3c** | **P1** | Storage / Retention | `run_delete_retention` / `ProducerStateStore::prune_below` (`producer_state.rs:446-449`, `cleaner.rs:107-168`) fail to clear open transactions below `log_start_offset`, leaving `last_stable_offset < log_start_offset` and permanently deadlocking `read_committed` reads | `rust-test` | `2 -> 1` | 3/3 (`exit 1`) |
+
+### Detailed Highlights (5 P0 Bugs)
+
+1. **`B1` — Restart resets `high_watermark = leo`, exposing failed `acks=-1` records:** `PartitionLog::open` (`crates/jocko-storage/src/commit_log.rs:239`) initializes `high_watermark: leo` unconditionally without consulting a persisted replication offset checkpoint, and `broker.rs:301, 404-410` never caps `high_watermark` when `isr.len() > 1`. On a real 3-broker cluster (`RF=3`, `min.insync.replicas=2`), severing replication sockets via `block_pair node2->node1` caused `Produce(acks=-1)` to fail with `error_code=7` (`RequestTimedOut`, `hw_before_restart=1`); after `sigkill_node("node1")` + `start_node("node1")`, `hw_after_restart` jumped to `2` and `Fetch` returned the failed unreplicated record at offset `1`.
+2. **`B2a` — Unreplicated transaction markers permanently freeze LSO on failover:** `append_txn_marker_local` (`crates/jocko-broker/src/broker.rs:939`) and `handle_write_txn_markers` (`crates/jocko-broker/src/handlers/transactions.rs:515`) append COMMIT/ABORT control batches locally and return `Ok(0)` without waiting for `wait_for_acks_all` ISR replication, after which `execute_end_txn_plan` (`broker.rs:956-1127`) persists `CompleteCommit`/`CompleteAbort`. After `block_pair node2->node1` + `EndTxn(committed=true)` (`error_code=0`) + `sigkill_node("node1")`, the newly elected leader accepted new non-transactional committed writes (`rc_hw=2`), yet `Fetch(READ_COMMITTED)` remained permanently stuck at `rc_lso=0` returning `0` records while `DescribeTransactions` reported `CompleteCommit`.
+3. **`T3` — Timed-out transaction abort never bumps `producer_epoch`:** `collect_expired_transactions` (`crates/jocko-coordinator/src/transaction.rs:616-639`) transitions expired `Ongoing` transactions to `PrepareAbort` using the existing `txn.producer_epoch` (and `fenced_abort_plan` in `transaction.rs:296-318` / `handlers/transactions.rs:105-145` similarly writes ABORT markers at the old epoch before bumping). Under a 20ms L4 TCP `delay` on `node2->node1`, after expiration completed (`CompleteAbort`, `producer_epoch=0`), the timed-out zombie producer issued `Produce(epoch=0, seq=1)`, `AddPartitionsToTxn(epoch=0)`, and `EndTxn(epoch=0, committed=true)` — all three succeeded with `error_code=0`.
+4. **`S4a` — Truncating a control marker corrupts persisted `producer-state.json`:** `ProducerStateStore::truncate_to` (`crates/jocko-storage/src/producer_state.rs:427-443`) drops `aborted_transactions` at `>= target_offset` without restoring `current_txn_start_offset` for surviving data batches, and `PartitionLog::truncate_to` (`commit_log.rs:1587-1622`) immediately writes `snapshot_offset = new_leo` to `producer-state.json` so restarts skip log replay. Truncating offset `1` jumped `last_stable_offset()` to `1` (leaking uncommitted data), and appending the real ABORT marker afterward recorded `0` aborted transactions — permanently leaking the aborted record to `read_committed` even across reopen.
+5. **`S3a` — Log compaction deletes committed keys superseded by ABORTED transactions:** `run_log_compaction` (`crates/jocko-storage/src/cleaner.rs:175-295`) receives only `segments: &mut [Segment]` with no `ProducerStateStore` / `aborted_transactions` / `last_stable_offset` context. Scanning an ABORTED transactional batch for key `acct-1` at offset `2` superseded and permanently deleted the committed record at offset `0` during `run_maintenance()`, leaving `read_committed` consumers seeing the key as completely vanished.
+
+### Investigated, Ruled-Out & Unconfirmed Candidates (Kept Strictly Separate)
+
+- **`R1` (`MetadataStateMachine::current_snapshot` in-memory only, `crates/jocko-raft/src/storage.rs:210, 394-410`) — Empirically refuted (`exit 0`):** Isolating `node3`, pushing 531 Raft metadata writes past `SnapshotPolicy::LogsSinceLast(500)` (purging `node1/data/raft/log.json` to 444 entries), `sigkill_node` + restarting both `node1` and `node2`, and running `heal_all` still converged (`node3_caught_up = true`) because OpenRaft 0.10 invokes `state_machine.build_snapshot()` on demand when `get_current_snapshot()` returns `Ok(None)`.
+- **`R4` (Concurrent `JoinCluster` read-modify-write, `crates/jocko-raft/src/network.rs:180-216`) — Not reproduced (`0/8` trials):** OpenRaft's overlapping-membership guard rejected concurrent `change_membership` calls and `join_peers` retried to 3/3 voters every time; excluded from confirmed bugs.
+- **`M1` (`try_handle_produce_group_mut` `maximal_isr_len`, `crates/jocko-broker/src/handlers/messaging.rs:1770, 1875`) — Code observation only:** Narrow sub-millisecond KIP-497 expansion window with no external reproduction; excluded from confirmed bugs.
+- **Prior `#206`/`#207` fixes verified intact:** Raft atomic fsync persistence / fail-closed JSON decode, broker write-lease fencing, and multi-epoch follower truncation remained unbroken on `17ed9c817df3`.
+
+---
+
+## 5. Shrunk Cassette Patterns (Round 1 & Phase 4)
 
 Delta shrinking (`deeprel shrink --export-schema1`) consistently reduced multi-step exploratory fault scenarios to compact, deterministic **fault-cassette Schema 1** artifacts (`{"schema": 1, "steps": [...]}`).
 
-### Storage: Torn Closed-Segment `.timeindex` (`9 -> 5` steps, native `fault:truncate`)
+### Round 1 — Storage: Torn Closed-Segment `.timeindex` (`9 -> 5` steps, native `fault:truncate`)
 
 ```json
 {
@@ -148,21 +204,7 @@ Delta shrinking (`deeprel shrink --export-schema1`) consistently reduced multi-s
 }
 ```
 
-### Storage: Zero-Byte `.log` with Stale `.index` (`5 -> 4` steps, native `fault:truncate`)
-
-```json
-{
-  "schema": 1,
-  "steps": [
-    { "op": "append", "key": "old", "value": "count=5;pad=100;flush=1;track=0" },
-    { "op": "fault", "kind": "truncate", "path": "part/00000000000000000000.log" },
-    { "op": "append_exact_sizes_after_zero" },
-    { "op": "reopen_verify", "value": "each_offset=1" }
-  ]
-}
-```
-
-### Consensus: Isolated Partition Leader Split-Brain Write (`7 -> 4` steps, 1-minimal)
+### Round 1 — Consensus: Isolated Partition Leader Split-Brain Write (`7 -> 4` steps, 1-minimal)
 
 ```json
 {
@@ -176,35 +218,91 @@ Delta shrinking (`deeprel shrink --export-schema1`) consistently reduced multi-s
 }
 ```
 
-### Selected Shrink Ratios Across Both Campaigns
+### Phase 4 — Cluster L4 TCP Chaos: `B1` Restart Exposes Uncommitted `acks=-1` Write (`7 -> 7`, 1-minimal)
 
-| Cassette | Area | Steps (Before -> After) | Baseline (`9187d7e6`) | Post-Fix |
+```json
+{
+  "schema": 1,
+  "steps": [
+    { "op": "start_cluster" },
+    { "op": "b1_setup" },
+    { "op": "block_pair", "key": "node2", "value": "node1" },
+    { "op": "b1_produce_uncommitted" },
+    { "op": "sigkill_node", "key": "node1" },
+    { "op": "start_node", "key": "node1" },
+    { "op": "b1_verify_after_restart" }
+  ]
+}
+```
+
+### Phase 4 — Binary Disk Faults: `S7` Closed-Segment `bitflip` & `overwrite` (`4 -> 3`, 1-minimal)
+
+```json
+{
+  "schema": 1,
+  "steps": [
+    { "op": "seed" },
+    { "op": "fault", "kind": "bitflip", "path": "s7-0/00000000000000000001.log", "offset": 90, "mask": "0x01" },
+    { "op": "reopen" }
+  ]
+}
+```
+
+```json
+{
+  "schema": 1,
+  "steps": [
+    { "op": "seed" },
+    { "op": "fault", "kind": "overwrite", "path": "s7-0/00000000000000000001.log", "offset": 80, "hex": "deadbeef" },
+    { "op": "reopen" }
+  ]
+}
+```
+
+### Selected Shrink Ratios Across Round 1 & Phase 4
+
+| Cassette | Round / Area | Steps (Before -> After) | Baseline | Verification |
 |---|---|---:|---|---|
-| `02c-corrupt-index-closed-no-checkpoint` | Storage | `7 -> 4` | `confirmed` (exit `1`) | `refuted` (exit `0`) |
-| `03-zero-byte-log-stale-index` | Storage | `5 -> 4` | `confirmed` (exit `1`) | `refuted` (exit `0`) |
-| `10-closed-segment-base-offset-overlap-successor` | Storage | `7 -> 3` | `confirmed` (exit `1`) | `refuted` (exit `0`) |
-| `12d-torn-index-and-timeindex-closed` | Storage | `9 -> 5` | `confirmed` (exit `1`) | `refuted` (exit `0`) |
-| `14c-broker-delete-records-restart-resurrection` | Live broker | `2 -> 2` | `confirmed` (exit `1`) | `refuted` (exit `0`) |
-| `01-torn-raft-log` | Consensus | `6 -> 3` (1-min) | `confirmed` (exit `1`) | `refuted` (exit `0`) |
-| `01b-torn-raft-state-machine` | Consensus | `6 -> 2` (1-min) | `confirmed` (exit `1`) | `refuted` (exit `0`) |
-| `03-stale-partition-leader-produce` | Consensus | `7 -> 4` (1-min) | `confirmed` (exit `1`) | `refuted` (exit `0`) |
-| `04-acks-all-deposed-false-ack` | Consensus | `8 -> 5` | `confirmed` (exit `1`) | `refuted` (exit `0`) |
-| `05-divergent-follower-truncation` | Consensus | `10 -> 7` | `confirmed` (exit `1`) | `refuted` (exit `0`) |
-| `07-txn-unreachable-markers-complete` | Consensus | `6 -> 3` (1-min) | `confirmed` (exit `1`) | `refuted` (exit `0`) |
-| `10-classic-empty-sync-failover` | Consensus | `6 -> 2` (1-min) | `confirmed` (exit `1`) | `refuted` (exit `0`) |
-| `11-kip848-fenced-offset-commit` | Consensus | `6 -> 2` (1-min) | `confirmed` (exit `1`) | `refuted` (exit `0`) |
+| `02c-corrupt-index-closed-no-checkpoint` | Round 1 / Storage | `7 -> 4` | `confirmed` (exit `1`) | `refuted` (exit `0`, `#206`) |
+| `03-zero-byte-log-stale-index` | Round 1 / Storage | `5 -> 4` | `confirmed` (exit `1`) | `refuted` (exit `0`, `#206`) |
+| `10-closed-segment-base-offset-overlap-successor` | Round 1 / Storage | `7 -> 3` | `confirmed` (exit `1`) | `refuted` (exit `0`, `#206`) |
+| `12d-torn-index-and-timeindex-closed` | Round 1 / Storage | `9 -> 5` | `confirmed` (exit `1`) | `refuted` (exit `0`, `#206`) |
+| `01-torn-raft-log` | Round 1 / Consensus | `6 -> 3` (1-min) | `confirmed` (exit `1`) | `refuted` (exit `0`, `#207`) |
+| `03-stale-partition-leader-produce` | Round 1 / Consensus | `7 -> 4` (1-min) | `confirmed` (exit `1`) | `refuted` (exit `0`, `#207`) |
+| `05-divergent-follower-truncation` | Round 1 / Consensus | `10 -> 7` | `confirmed` (exit `1`) | `refuted` (exit `0`, `#207`) |
+| `07-txn-unreachable-markers-complete` | Round 1 / Consensus | `6 -> 3` (1-min) | `confirmed` (exit `1`) | `refuted` (exit `0`, `#207`) |
+| `b1-restart-hw-exposes-uncommitted` | Phase 4 / Cluster L4 (`B1`) | `7 -> 7` (1-min) | `confirmed` (exit `1`) | `3/3` consecutive replays |
+| `b2a-end-txn-unreplicated-marker-lso-deadlock` | Phase 4 / Cluster L4 (`B2a`) | `7 -> 6` (1-min) | `confirmed` (exit `1`) | `3/3` consecutive replays |
+| `t3-txn-timeout-unfenced-zombie` | Phase 4 / Cluster L4 (`T3`) | `3 -> 3` (1-min) | `confirmed` (exit `1`) | `3/3` consecutive replays |
+| `b2c-delete-records-follower-livelock` | Phase 4 / Cluster L4 (`B2c`) | `6 -> 6` (1-min) | `confirmed` (exit `1`) | `3/3` consecutive replays |
+| `a1-unclean-elect-leaders-outside-isr` | Phase 4 / Cluster L4 (`A1`) | `7 -> 6` (1-min) | `confirmed` (exit `1`) | `3/3` consecutive replays |
+| `c2-kip848-rebalance-dual-ownership` | Phase 4 / Cluster L4 (`C2`) | `3 -> 3` (1-min) | `confirmed` (exit `1`) | `3/3` consecutive replays |
+| `s7-closed-segment-bitflip` / `-overwrite` | Phase 4 / Binary Disk (`S7`) | `4 -> 3` (1-min, ×2) | `confirmed` (exit `1`) | `3/3` + `3/3` consecutive replays |
+| `s4a` / `s4b` / `s3a` / `s3c` (`rust-test`) | Phase 4 / Storage (`rust-test`) | `2 -> 1` (1-min, ×4) | `confirmed` (exit `1`) | `3/3` each (`12/12` replays) |
 
 ---
 
-## 5. Lessons Learned & Concrete `deeprel` Improvements Surfaced
+## 6. Lessons Learned & Concrete `deeprel` Improvements Surfaced
 
-Running `deeprel` against a real Rust distributed system directly revealed eight actionable gaps in `deeprel` itself:
+### Round 1 Gaps (Seven Actionable Gaps and One Core Takeaway)
 
-1. **Oracle `RequireFaultTriggered` precedence during `shrink` (High):** In `internal/oracle/oracle.go`, `len(violations) > 0` returned `StatusConfirmed` *before* checking `c.Oracle.RequireFaultTriggered`. On 6 storage/broker cassettes, `deeprel shrink` deleted both setup and `fault` steps, reducing the cassette to a vacuous 1-step check that failed trivially on an empty directory with zero faults triggered. Enforcing `RequireFaultTriggered` before `StatusConfirmed` — and writing step probes that verify preconditions (such as confirming a new leader was elected before probing the deposed leader) — is essential for truthful delta shrinking.
-2. **Polyglot Stage 1 blindness to Rust (`.rs`) and `target/` (High):** Adding `.rs` file classification (for both static detectors and CLI/HTTP scanner summaries), skipping Cargo `target/` directories, and auto-detecting `Cargo.toml` in `init-target` (with `CARGO_HOME`/`RUSTUP_HOME`/`CARGO_TARGET_DIR` preserved in `scrubbedBuildEnv`) eliminates the onboarding cliff for Rust repositories.
-3. **Cross-language crash/usage classification vs. post-fault recovery panics (High):** `detectCrashSignature` checked `"panic:"` (Go) but missed Rust's `"panicked at"`, allowing harness panics after a fault to be misclassified as `confirmed` (exit `1`). Conversely, when a real *target* broker panicked *after* a `truncate` fault (OpenRaft's `vote <= last_log_id` panic), treating all crash signatures identically as `error` (exit `2`) blocked `deeprel shrink` from minimizing a real crash-on-recovery bug. Distinguishing pre-fault/harness crashes (`error`, exit `2`) from post-fault target recovery panics (`confirmed`, exit `1`) — and recognizing `clap`/POSIX usage errors alongside Go `flag` errors — resolves both directions.
-4. **Binary fault-injection primitives & validators (Medium):** `fault:partial_write` only supported UTF-8 string appends or truncation, and `state_files` validated only `json`, `jsonl`, `non_empty`, and `exists`. Binary storage engines (Kafka WALs, Raft logs, LSM/SQLite files) benefit from native `fault:overwrite` (`path`, `offset`, `hex`/`base64`) and `fault:bitflip` primitives so binary corruption tests can keep `require_fault_triggered: true` natively.
-5. **Multi-node cluster & L4 TCP fault primitives (Medium):** Testing consensus fencing, asymmetric partitions, and follower truncation required an external multi-node harness and L4 TCP fault proxy bridged over HTTP. Supporting a generic TCP/daemon or cluster adapter (plus reporting proxy-injected faults into `observation.facts.faults_triggered`) removes custom bridge boilerplate.
-6. **Separate filesystem vs. HTTP URL path validation (Low-Medium):** `schema.ValidateCassette` applied filesystem `ValidateRelativePath` to `step.Path` even on HTTP steps, rejecting leading `/` URL paths like `"/healthz"`. Separating `url_path` from filesystem `path` avoids awkward workarounds.
-7. **Non-Go regression test emission (Low-Medium):** `--emit-test` currently emits only Go `_test.go` files; pluggable emitters (starting with Rust `#[test]`/`#[tokio::test]`) would close the loop for non-Go targets.
-8. **Deterministic replay turns flaky distributed failures into permanent invariants:** Even with manual Rust harness glue where `deeprel` had gaps, freezing all 32 failing fault schedules into Schema 1 cassettes and requiring every cassette to flip `confirmed` -> `refuted` alongside 32 native Rust regression tests gave exact, repeatable proof for every fix across both PRs.
+Running Round 1 against a real Rust distributed system directly revealed seven actionable gaps in `deeprel` itself (and one enduring methodological takeaway):
+
+1. **Oracle `RequireFaultTriggered` precedence during `shrink` (High — fixed in PR #5):** In `internal/oracle/oracle.go`, `len(violations) > 0` returned `StatusConfirmed` *before* checking `c.Oracle.RequireFaultTriggered`, allowing `deeprel shrink` to drop fault steps into vacuous 1-step failures on 6 Round-1 cassettes. PR #5 moved `RequireFaultTriggered` enforcement strictly before `StatusConfirmed`.
+2. **Polyglot Stage 1 blindness to Rust (`.rs`) and `target/` (High — fixed in PR #5):** Adding `.rs` scanning, skipping Cargo `target/`, and auto-detecting Cargo workspaces/binaries (`rust-test` + `cli`) eliminated the onboarding cliff in Phase 4 (`0 -> 39` `.rs` files scanned).
+3. **Cross-language crash/usage classification vs. post-fault recovery panics (High — fixed in PR #5):** In Round 1, `detectCrashSignature` checked Go's `"panic:"` but missed Rust's `"panicked at"` on `cli` drivers, while on the `http` cluster adapter a post-fault OpenRaft recovery panic (`vote <= last_log_id`) tripped the crash detector as `error` (exit `2`), blocking `shrink`. PR #5 separated pre-fault/harness crashes and CLI usage errors (`error`, exit `2`) from post-fault target recovery panics (`confirmed`, exit `1`).
+4. **Binary fault-injection primitives (Medium — fixed in PR #5):** Native `fault:overwrite` (`offset`, `hex`/`base64`) and `fault:bitflip` (`offset`, `mask`) directly proved `S7` in Phase 4 with `require_fault_triggered: true`.
+5. **Multi-node cluster & L4 TCP fault primitives (Medium — fixed in PR #6):** Built-in `adapter: "cluster"` + loopback L4 `tcpproxy` (`block_pair`, `isolate_node`, `drop_next_conn`, `delay`, `sigkill_node`, `heal_all`) and `observation.facts.faults_triggered` eliminated Round 1's custom HTTP bridge boilerplate and drove 6 live 3-broker chaos proofs in Phase 4.
+6. **Separate filesystem vs. HTTP URL path validation (Low-Medium — fixed in PR #5):** HTTP steps now accept leading-`/` paths via `step.path`/`step.url_path` while filesystem fault paths stay strictly relative inside `DEEPREL_STATE_DIR`.
+7. **Non-Go regression test emission (Low-Medium — fixed in PR #5):** `--emit-test --test-lang rust|rust-tokio` now emits standalone Rust regression tests cleanly.
+8. **Core takeaway — deterministic replay turns flaky distributed failures into permanent invariants:** Freezing every failing schedule into Schema 1 cassettes and requiring Round-1 fixes to flip all 32 cassettes `confirmed` -> `refuted` gave repeatable proof for every fix across `#206` and `#207`, and Phase 4's 12 new 1-minimal cassettes now form the exact same deterministic regression target for the next hardening wave.
+
+### Phase 4 Field Feedback (5 Remaining Harness Improvements)
+
+Exercising PR #5 and PR #6 against live 3-broker `jocko` clusters surfaced five sharper next-wave improvements for `deeprel`:
+
+1. **Single-advertised-address protocols vs. per-pair `tcpproxy` ports:** Distributed systems like Kafka/Jocko, OpenRaft, and etcd gossip a single canonical `advertised_addr` per node rather than a distinct peer address per caller. Supporting an optional per-node `inbound_proxy` mode (or documenting the shared-pair mapping pattern) avoids collapsing caller identity when a third peer connects through the advertised proxy port.
+2. **Pinning the original violation rule during `deeprel shrink`:** Under `target_contract`, dropping an earlier setup step in a multi-step `cluster.step_cmd` workflow can flip a semantic violation (`state_corrupted == false`) into a generic post-fault exit failure (`recovery_failed == false`) — still exit `1`, allowing over-shrinking unless the manifest switches to `custom_assertions` pinning the semantic metric. Pinning the initial `Violations[].Rule` set by default would close this cleanly.
+3. **Ephemeral port TOCTOU under parallel cluster runs:** `reserveDistinctLoopbackPorts` binds, records ports, and closes listeners before spawning child daemons, which occasionally collided when launching 3 concurrent `deeprel replay` cluster processes on the same host (sequential replays ran 36/36 cleanly).
+4. **`init-target` Cargo naming & `rust_analyze.go` static precision:** `init-target --kind auto` derives manifest `name` from `filepath.Base(repoDir)` rather than `[package].name` in `Cargo.toml`, and `rust_analyze.go`'s unchecked `unwrap`/`expect` disk-I/O rule should filter length-checked fixed-size `try_into().unwrap()` slice conversions and infallible HMAC `new_from_slice(...).expect(...)` helpers.
+5. **1-based `DEEPREL_NODE_ID` vs. 0-based `DEEPREL_NODE_INDEX`:** Documenting this explicitly in `docs/onboarding.md` prevents off-by-one broker/Raft ID collisions when launching cluster nodes.
