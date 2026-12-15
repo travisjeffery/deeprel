@@ -1815,4 +1815,271 @@ pub fn decode_multiline_hmac(key: &[u8], buf: &[u8], mu: &Mutex<u32>) -> u32 {
 			}
 		}
 	})
+
+	// 7. Rust multi-line struct/tuple/call literals must not leak prior ?-propagated IO or safe conversions
+	// into sibling fields/arguments, and call-chain slices like hdr.as_slice()[0..4] must mask cleanly.
+	t.Run("rust_multiline_struct_isolation_and_call_chain_slice_masking", func(t *testing.T) {
+		rep := scanTempFiles(t, map[string]string{
+			"Cargo.toml": `[package]
+name = "multiline-isolation"
+version = "0.1.0"
+edition = "2021"
+`,
+			"src/clean.rs": `use std::fs;
+use std::io;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub struct State {
+    pub data: Vec<u8>,
+    pub id: u32,
+    pub version: u32,
+    pub flags: u32,
+    pub seq: u32,
+    pub ts: u64,
+}
+
+pub fn load_state_with_question_mark_io(path: &Path, buf: &[u8], key: &[u8], mu: &Mutex<u32>) -> io::Result<State> {
+    let _mac = Hmac::<Sha256>::new_from_slice(key)
+        .expect("HMAC accepts any key length");
+    Ok(State {
+        data: fs::read(path)?,
+        id: u32::from_be_bytes(buf[0..4].try_into().unwrap()),
+        version: 1,
+        flags: 0,
+        seq: *mu.lock().unwrap(),
+        ts: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
+    })
+}
+
+pub fn recover_multiline_exempt_and_sibling_safe(path: &Path, hdr: &Vec<u8>, key: &[u8], mu: &Mutex<u32>) -> io::Result<(u32, u32)> {
+    let _tuple_hmac = (
+        Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length"),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    );
+    let _same_line_head = State { data: fs::read(path)?, id: 0, version: 1, flags: 0, ts: 0, seq: *mu
+        .lock()
+        .unwrap() };
+    let pair = (u32::from_be_bytes(hdr.as_slice()[0..4].try_into().unwrap()), mu.lock().unwrap());
+    Ok((pair.0, *pair.1))
+}
+`,
+			"src/bad.rs": `use std::fs::{self, File};
+use std::io;
+use std::path::Path;
+
+pub fn recover_multiline_file_metadata(path: &Path) -> io::Result<u64> {
+    let len = File::open(path)?
+        .metadata()
+        .unwrap()
+        .len();
+    Ok(len)
+}
+
+pub fn recover_multiline_same_line_head_io(path: &Path) -> io::Result<(Vec<u8>, String)> {
+    Ok((fs::read(path)?, fs::read_to_string(
+        path,
+    )
+    .unwrap()))
+}
+`,
+		})
+		for _, c := range rep.Candidates {
+			for _, loc := range c.Locations {
+				if strings.HasSuffix(loc.File, "clean.rs") {
+					t.Errorf("unexpected false positive in clean.rs: %+v", c)
+				}
+			}
+		}
+		for _, sym := range []string{"recover_multiline_file_metadata", "recover_multiline_same_line_head_io"} {
+			if _, ok := findCandidate(rep, schema.ClassPartialWriteIOTimeout, sym); !ok {
+				t.Errorf("expected fallible IO finding on %s, got %+v", sym, rep.Candidates)
+			}
+		}
+	})
+
+	// 8. Go Rule 2 must not treat zero-import sibling files or local aliases of non-HTTP struct fields as HTTP clients.
+	t.Run("rule2_zero_import_sibling_and_non_http_local_alias", func(t *testing.T) {
+		rep := scanTempFiles(t, map[string]string{
+			"http_client.go": `package svc
+
+import (
+	"context"
+	"net/http"
+	"time"
+)
+
+type Cache interface {
+	Get(key string) (string, bool)
+}
+
+type Service struct {
+	httpClient *http.Client
+	cache      Cache
+}
+
+func NewService(cache Cache) *Service {
+	return &Service{
+		httpClient: &http.Client{
+			Timeout: 0,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		cache: cache,
+	}
+}
+
+func (s *Service) Fetch(ctx context.Context, url string) (*http.Response, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	return s.httpClient.Do(req)
+}
+
+func (s *Service) LookupInHTTPFile(k string) (string, bool) {
+	_ = http.StatusOK
+	client := s.cache
+	return client.Get(k)
+}
+`,
+			"cache_zero_imports.go": `package svc
+
+func (s *Service) LookupNoImports(k string) (string, bool) {
+	client := s.cache
+	return client.Get(k)
+}
+`,
+		})
+		if c, ok := findCandidate(rep, schema.ClassPartialWriteIOTimeout, "NewService"); ok {
+			t.Errorf("unexpected Rule 2 false positive on bounded NewService with zero-import cache sibling: %+v", c)
+		}
+
+		// Positive control: a zero-import sibling file that actually calls .Get via the *http.Client field still flags.
+		repBad := scanTempFiles(t, map[string]string{
+			"http_client.go": `package svc
+
+import "net/http"
+
+type Service struct {
+	httpClient *http.Client
+}
+
+func NewBadService() *Service {
+	return &Service{
+		httpClient: &http.Client{
+			Timeout: 0,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+	}
+}
+`,
+			"caller_zero_imports.go": `package svc
+
+func (s *Service) UnboundedGet(url string) error {
+	client := s.httpClient
+	resp, err := client.Get(url)
+	if err != nil {
+		return err
+	}
+	return resp.Body.Close()
+}
+`,
+		})
+		if c, ok := findCandidate(repBad, schema.ClassPartialWriteIOTimeout, "NewBadService"); !ok || !hasEvidenceContaining(c, "without caller context deadline") {
+			t.Errorf("expected Rule 2 finding on NewBadService via zero-import sibling *http.Client alias, got %+v", repBad.Candidates)
+		}
+	})
+
+	// 9. Go Rule 5 must not let a guarded list passed as an argument inside `if err := Delete*(...); err != nil`
+	// mask an unguarded range loop.
+	t.Run("rule5_if_init_destructive_call_arg_does_not_mask_unguarded_range", func(t *testing.T) {
+		rep := scanTempFiles(t, map[string]string{
+			"reconcile.go": `package reconcile
+
+import "context"
+
+type API interface {
+	ListUsers(ctx context.Context) ([]string, error)
+	ListGroups(ctx context.Context) ([]string, error)
+	DeleteGroup(ctx context.Context, group string, users []string) error
+}
+
+func badDeleteGroupWithGuardedUsersArg(ctx context.Context, api API) error {
+	users, err := api.ListUsers(ctx)
+	if err != nil {
+		return err
+	}
+	if len(users) == 0 {
+		return nil
+	}
+	groups, err := api.ListGroups(ctx)
+	if err != nil {
+		return err
+	}
+	for _, g := range groups {
+		if err := api.DeleteGroup(ctx, g, users); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+`,
+		})
+		if c, ok := findCandidate(rep, schema.ClassStaleRestoreReopen, "badDeleteGroupWithGuardedUsersArg"); !ok || !hasEvidenceContaining(c, "empty-list guard") {
+			t.Errorf("expected Rule 5 finding on badDeleteGroupWithGuardedUsersArg, got %+v", rep.Candidates)
+		}
+	})
+
+	// 10. Go Rule 6 must recognize struct fields typed *sql.Tx/*sqlx.Tx/*pgx.Tx (directly and via local alias)
+	// while still flagging non-Tx struct fields like r.db.
+	t.Run("rule6_struct_tx_field_recognized", func(t *testing.T) {
+		rep := scanTempFiles(t, map[string]string{
+			"migrator.go": `package migrator
+
+import (
+	"context"
+	"database/sql"
+)
+
+type TxRunner struct {
+	tx *sql.Tx
+	db *sql.DB
+}
+
+func (r *TxRunner) CleanDirectStructTx(ctx context.Context, version int64) error {
+	_, err := r.tx.ExecContext(ctx, "INSERT INTO schema_migrations (version) VALUES ($1) ON CONFLICT DO NOTHING", version)
+	return err
+}
+
+func (r *TxRunner) CleanAliasedStructTx(ctx context.Context, version int64) error {
+	tx := r.tx
+	_, err := tx.ExecContext(ctx, "INSERT INTO schema_migrations (version) VALUES ($1) ON CONFLICT DO NOTHING", version)
+	return err
+}
+
+func (r *TxRunner) BadStructDBWithoutTx(ctx context.Context, version int64) error {
+	_, err := r.db.ExecContext(ctx, "INSERT INTO schema_migrations (version) VALUES ($1) ON CONFLICT DO NOTHING", version)
+	return err
+}
+`,
+		})
+		for _, cleanSym := range []string{"TxRunner.CleanDirectStructTx", "TxRunner.CleanAliasedStructTx"} {
+			if c, ok := findCandidate(rep, schema.ClassStateMachineRace, cleanSym); ok {
+				t.Errorf("unexpected Rule 6 false positive on %s: %+v", cleanSym, c)
+			}
+		}
+		if c, ok := findCandidate(rep, schema.ClassStateMachineRace, "TxRunner.BadStructDBWithoutTx"); !ok || !hasEvidenceContaining(c, "outside a transaction") {
+			t.Errorf("expected Rule 6 finding on TxRunner.BadStructDBWithoutTx, got %+v", rep.Candidates)
+		}
+	})
 }
