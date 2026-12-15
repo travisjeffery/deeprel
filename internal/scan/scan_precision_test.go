@@ -1304,3 +1304,515 @@ pub fn init_fixed_key_cipher(key: &[u8]) {
 		}
 	}
 }
+
+func TestScanPrecisionReviewRegressions(t *testing.T) {
+	// 1. Logging mentioning pg_advisory_unlock in a properly poisoned unlock handler must not false-positive.
+	t.Run("pg_advisory_unlock_logging_not_sql_call", func(t *testing.T) {
+		rep := scanTempFiles(t, map[string]string{
+			"locks.go": `package locks
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"log"
+	"log/slog"
+)
+
+func unlockLoggedAndPoisoned(ctx context.Context, db *sql.DB, key int64) error {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, "SELECT pg_advisory_lock($1)", key); err != nil {
+		_ = conn.Close()
+		return err
+	}
+	_, unlockErr := conn.ExecContext(ctx, "SELECT pg_advisory_unlock($1)", key)
+	if unlockErr != nil {
+		slog.Error("pg_advisory_unlock failed", "err", unlockErr)
+		log.Printf("pg_advisory_unlock error: %v", unlockErr)
+		_ = conn.Raw(func(_ any) error { return driver.ErrBadConn })
+		_ = conn.Close()
+		return unlockErr
+	}
+	return conn.Close()
+}
+`,
+		})
+		if len(rep.Candidates) != 0 {
+			t.Fatalf("expected 0 false positives on poisoned unlock with logging, got %+v", rep.Candidates)
+		}
+	})
+
+	// 2. Transactional schema_migrations INSERT built via fmt.Sprintf (inline or local var) or logged must not false-positive,
+	// while non-transactional fmt.Sprintf inserts still fire.
+	t.Run("schema_migrations_fmt_sprintf_and_logging", func(t *testing.T) {
+		rep := scanTempFiles(t, map[string]string{
+			"migrations.go": `package mig
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"log/slog"
+)
+
+func cleanInlineSprintfTx(ctx context.Context, db *sql.DB, v int) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	slog.Info("running INSERT INTO schema_migrations", "version", v)
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf("INSERT INTO schema_migrations (version) VALUES (%d) ON CONFLICT DO NOTHING", v)); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+func cleanLocalVarSprintfTx(ctx context.Context, db *sql.DB, v int) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	q := fmt.Sprintf("INSERT INTO schema_migrations (version) VALUES (%d) ON CONFLICT DO NOTHING", v)
+	if _, err := tx.ExecContext(ctx, q); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+func badLocalVarSprintfOutsideTx(ctx context.Context, db *sql.DB, v int) error {
+	q := fmt.Sprintf("INSERT INTO schema_migrations (version) VALUES (%d)", v)
+	_, err := db.ExecContext(ctx, q)
+	return err
+}
+`,
+		})
+		for _, cleanSym := range []string{"cleanInlineSprintfTx", "cleanLocalVarSprintfTx"} {
+			if c, ok := findCandidate(rep, schema.ClassStateMachineRace, cleanSym); ok {
+				t.Errorf("unexpected false positive on %s: %+v", cleanSym, c)
+			}
+		}
+		if c, ok := findCandidate(rep, schema.ClassStateMachineRace, "badLocalVarSprintfOutsideTx"); !ok || !hasEvidenceContaining(c, "schema_migrations") {
+			t.Errorf("expected schema_migrations finding on badLocalVarSprintfOutsideTx, got %+v", rep.Candidates)
+		}
+	})
+
+	// 3. Non-HTTP cacheClient.Get(key) in files not importing net/http (or importing net/http for status codes)
+	// must not trigger Rule 2 on a bounded Timeout: 0 http.Client; cross-file unbounded http.Client.Get still fires.
+	t.Run("non_http_cache_client_not_misclassified_as_http_get", func(t *testing.T) {
+		rep := scanTempFiles(t, map[string]string{
+			"client.go": `package mixed
+
+import (
+	"context"
+	"net/http"
+	"time"
+)
+
+type CacheClient interface {
+	Get(key string) (string, bool)
+}
+
+type BoundedSvc struct {
+	hc          *http.Client
+	cacheClient CacheClient
+}
+
+func NewBoundedSvc(cache CacheClient) *BoundedSvc {
+	return &BoundedSvc{
+		hc: &http.Client{
+			Timeout: 0,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		cacheClient: cache,
+	}
+}
+
+func (s *BoundedSvc) Fetch(ctx context.Context, url string) error {
+	tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(tctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := s.hc.Do(req)
+	if err != nil {
+		return err
+	}
+	return resp.Body.Close()
+}
+`,
+			"cache_no_http_import.go": `package mixed
+
+import "strings"
+
+func (s *BoundedSvc) LookupCached(key string) (string, bool) {
+	return s.cacheClient.Get(strings.TrimSpace(key))
+}
+`,
+			"cache_with_http_import.go": `package mixed
+
+import "net/http"
+
+func (s *BoundedSvc) StatusCached(key string) int {
+	if _, ok := s.cacheClient.Get(key); ok {
+		return http.StatusOK
+	}
+	return http.StatusNotFound
+}
+`,
+		})
+		if len(rep.Candidates) != 0 {
+			t.Fatalf("expected 0 false positives on bounded http.Client with sibling cacheClient.Get, got %+v", rep.Candidates)
+		}
+
+		// Positive control: cross-file call on actual *http.Client field without importing net/http still flags.
+		repBad := scanTempFiles(t, map[string]string{
+			"client.go": `package mixedbad
+
+import "net/http"
+
+type UnboundedSvc struct {
+	hc *http.Client
+}
+
+func NewUnboundedSvc() *UnboundedSvc {
+	return &UnboundedSvc{
+		hc: &http.Client{
+			Timeout: 0,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+	}
+}
+`,
+			"caller_no_http_import.go": `package mixedbad
+
+import "strings"
+
+func (s *UnboundedSvc) FetchNoImport(url string) error {
+	resp, err := s.hc.Get(strings.TrimSpace(url))
+	if err != nil {
+		return err
+	}
+	return resp.Body.Close()
+}
+`,
+		})
+		if c, ok := findCandidate(repBad, schema.ClassPartialWriteIOTimeout, "NewUnboundedSvc"); !ok || !hasEvidenceContaining(c, "Timeout") {
+			t.Fatalf("expected Timeout finding on NewUnboundedSvc for cross-file hc.Get, got %+v", repBad.Candidates)
+		}
+	})
+
+	// 4. Cache-miss !ok queries, sql.ErrNoRows upserts, and read-only HTTP GET -> DB cache writes must not trigger Rule 3,
+	// while mutating HTTP POST -> DB writes with raw ctx still fire.
+	t.Run("rule3_cache_miss_errnorows_and_readonly_http_get", func(t *testing.T) {
+		rep := scanTempFiles(t, map[string]string{
+			"cache_and_http.go": `package cachehttp
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"net/http"
+	"time"
+)
+
+func cleanCacheMissQuery(ctx context.Context, cache map[string]string, db *sql.DB, id string) (string, error) {
+	if v, ok := cache[id]; !ok {
+		var val string
+		if err := db.QueryRowContext(ctx, "SELECT val FROM items WHERE id = $1", id).Scan(&val); err != nil {
+			return "", err
+		}
+		return val, nil
+	} else {
+		return v, nil
+	}
+}
+
+func cleanErrNoRowsUpsert(ctx context.Context, db *sql.DB, id string) error {
+	var existing string
+	err := db.QueryRowContext(ctx, "SELECT id FROM items WHERE id = $1", id).Scan(&existing)
+	if errors.Is(err, sql.ErrNoRows) {
+		_, err = db.ExecContext(ctx, "INSERT INTO items (id) VALUES ($1)", id)
+		return err
+	}
+	return err
+}
+
+func cleanNestedErrNoRowsUpsert(ctx context.Context, db *sql.DB, id string) error {
+	var existing string
+	if err := db.QueryRowContext(ctx, "SELECT id FROM items WHERE id = $1", id).Scan(&existing); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			_, insErr := db.ExecContext(ctx, "INSERT INTO items (id) VALUES ($1)", id)
+			return insErr
+		}
+		return err
+	}
+	return nil
+}
+
+func cleanReadOnlyHTTPGetThenDBCache(ctx context.Context, db *sql.DB, url, id string) error {
+	c := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		return err
+	}
+	_ = resp.Body.Close()
+	_, err = db.ExecContext(ctx, "INSERT INTO cache_entries (id) VALUES ($1)", id)
+	return err
+}
+
+func badMutatingHTTPPostThenDBWrite(ctx context.Context, db *sql.DB, url, id string) error {
+	c := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		return err
+	}
+	_ = resp.Body.Close()
+	_, err = db.ExecContext(ctx, "INSERT INTO audit_entries (id) VALUES ($1)", id)
+	return err
+}
+`,
+		})
+		for _, cleanSym := range []string{
+			"cleanCacheMissQuery",
+			"cleanErrNoRowsUpsert",
+			"cleanNestedErrNoRowsUpsert",
+			"cleanReadOnlyHTTPGetThenDBCache",
+		} {
+			if c, ok := findCandidate(rep, schema.ClassCrashAfterSideEffect, cleanSym); ok {
+				t.Errorf("unexpected false positive on %s: %+v", cleanSym, c)
+			}
+		}
+		if c, ok := findCandidate(rep, schema.ClassCrashAfterSideEffect, "badMutatingHTTPPostThenDBWrite"); !ok || !hasEvidenceContaining(c, "raw caller ctx") {
+			t.Errorf("expected raw-caller-ctx finding on badMutatingHTTPPostThenDBWrite, got %+v", rep.Candidates)
+		}
+	})
+
+	// 5. Rule 5 boolean logic (&&/||) and selector-field collision (g.Users) / multi-diff guard checks.
+	t.Run("rule5_boolean_guards_and_selector_field_collision", func(t *testing.T) {
+		rep := scanTempFiles(t, map[string]string{
+			"guards.go": `package guards
+
+import "context"
+
+type Group struct {
+	ID    string
+	Users []string
+}
+
+type API interface {
+	ListUsers(ctx context.Context) ([]string, error)
+	ListGroups(ctx context.Context) ([]Group, error)
+	ListAllow(ctx context.Context) ([]string, error)
+	ListMembers(ctx context.Context) ([]string, error)
+	DeleteUser(ctx context.Context, id string) error
+	DeleteGroup(ctx context.Context, id string, members []string) error
+	RemoveMember(ctx context.Context, id string) error
+}
+
+func badEmptyAndDryRun(ctx context.Context, api API, dryRun bool) error {
+	users, err := api.ListUsers(ctx)
+	if err != nil {
+		return err
+	}
+	if len(users) == 0 && dryRun {
+		return nil
+	}
+	for _, u := range users {
+		if err := api.DeleteUser(ctx, u); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func badNonEmptyOrForce(ctx context.Context, api API, force bool) error {
+	users, err := api.ListUsers(ctx)
+	if err != nil {
+		return err
+	}
+	if len(users) > 0 || force {
+		for _, u := range users {
+			if err := api.DeleteUser(ctx, u); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func badSelectorFieldCollision(ctx context.Context, api API) error {
+	users, err := api.ListUsers(ctx)
+	if err != nil {
+		return err
+	}
+	if len(users) == 0 {
+		return nil
+	}
+	groups, err := api.ListGroups(ctx)
+	if err != nil {
+		return err
+	}
+	for _, g := range groups {
+		if err := api.DeleteGroup(ctx, g.ID, g.Users); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func badMultiDiffSecondUnguarded(ctx context.Context, api API) error {
+	users, err := api.ListUsers(ctx)
+	if err != nil {
+		return err
+	}
+	if len(users) == 0 {
+		return nil
+	}
+	userSet := map[string]bool{}
+	for _, u := range users {
+		userSet[u] = true
+	}
+	allow, err := api.ListAllow(ctx)
+	if err != nil {
+		return err
+	}
+	allowSet := map[string]bool{}
+	for _, a := range allow {
+		allowSet[a] = true
+	}
+	members, err := api.ListMembers(ctx)
+	if err != nil {
+		return err
+	}
+	for _, m := range members {
+		if !userSet[m] && !allowSet[m] {
+			if err := api.RemoveMember(ctx, m); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func cleanNonEmptyAndEnabled(ctx context.Context, api API, enabled bool) error {
+	users, err := api.ListUsers(ctx)
+	if err != nil {
+		return err
+	}
+	if len(users) > 0 && enabled {
+		for _, u := range users {
+			if err := api.DeleteUser(ctx, u); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func cleanErrOrEmptyExit(ctx context.Context, api API) error {
+	users, err := api.ListUsers(ctx)
+	if err != nil || len(users) == 0 {
+		return err
+	}
+	for _, u := range users {
+		if err := api.DeleteUser(ctx, u); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+`,
+		})
+		for _, sym := range []string{
+			"badEmptyAndDryRun",
+			"badNonEmptyOrForce",
+			"badSelectorFieldCollision",
+			"badMultiDiffSecondUnguarded",
+		} {
+			if c, ok := findCandidate(rep, schema.ClassStaleRestoreReopen, sym); !ok || !hasEvidenceContaining(c, "empty-list guard") {
+				t.Errorf("expected empty-list guard finding on %s, got %+v", sym, rep.Candidates)
+			}
+		}
+		for _, cleanSym := range []string{"cleanNonEmptyAndEnabled", "cleanErrOrEmptyExit"} {
+			if c, ok := findCandidate(rep, schema.ClassStaleRestoreReopen, cleanSym); ok {
+				t.Errorf("unexpected false positive on %s: %+v", cleanSym, c)
+			}
+		}
+	})
+
+	// 6 & 8. Rust nested safe fixed-slice unwrap inside fallible disk IO call must still flag the outer IO call,
+	// while 3+ line formatted Hmac::new_from_slice chains and same-line safe+lock pairs stay clean.
+	t.Run("rust_nested_safe_inside_fallible_io_and_multiline_hmac", func(t *testing.T) {
+		rep := scanTempFiles(t, map[string]string{
+			"Cargo.toml": `[package]
+name = "nested-sample"
+version = "0.1.0"
+edition = "2021"
+`,
+			"src/nested_bad.rs": `use std::fs;
+
+pub fn load_nested_io(buf: &[u8]) -> String {
+    fs::read_to_string(format!("{}.dat", u32::from_be_bytes(buf[0..4].try_into().unwrap()))).unwrap()
+}
+
+pub fn load_multiline_nested_io(buf: &[u8]) -> String {
+    fs::read_to_string(
+        format!("{}.dat", u32::from_be_bytes(buf[0..4].try_into().unwrap()))
+    ).unwrap()
+}
+`,
+			"src/nested_safe.rs": `use std::sync::Mutex;
+
+pub fn decode_multiline_hmac(key: &[u8], buf: &[u8], mu: &Mutex<u32>) -> u32 {
+    let _mac = Hmac::<Sha256>::new_from_slice(
+        key,
+    )
+        .expect("HMAC accepts any key length");
+    let a = u32::from_be_bytes(buf[0..4].try_into().unwrap()); let _g = mu.lock().unwrap();
+    let pair = (u32::from_be_bytes(buf[0..4].try_into().unwrap()), mu.lock().unwrap());
+    a ^ *pair.1
+}
+`,
+		})
+		for _, sym := range []string{"load_nested_io", "load_multiline_nested_io"} {
+			if _, ok := findCandidate(rep, schema.ClassPartialWriteIOTimeout, sym); !ok {
+				t.Errorf("expected fallible outer IO finding on %s, got %+v", sym, rep.Candidates)
+			}
+		}
+		for _, c := range rep.Candidates {
+			for _, loc := range c.Locations {
+				if strings.HasSuffix(loc.File, "nested_safe.rs") {
+					t.Errorf("unexpected false positive in nested_safe.rs: %+v", c)
+				}
+			}
+		}
+	})
+}

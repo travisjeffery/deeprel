@@ -45,17 +45,20 @@ type goFuncSummary struct {
 }
 
 type goPackageContext struct {
-	fset             *token.FileSet
-	files            []parsedGoFile
-	funcs            []*goFuncSummary
-	funcsByDecl      map[*ast.FuncDecl]*goFuncSummary
-	funcsByName      map[string][]*goFuncSummary
-	methodsByType    map[string][]*goFuncSummary
-	callersOf        map[string][]*goFuncSummary
-	pkgStringConsts  map[string]string
-	httpClientFields map[string]bool
-	pkgVarCheckRedir map[string]bool
-	pkgVarTimeoutSet map[string]bool
+	fset                   *token.FileSet
+	files                  []parsedGoFile
+	funcs                  []*goFuncSummary
+	funcsByDecl            map[*ast.FuncDecl]*goFuncSummary
+	funcsByName            map[string][]*goFuncSummary
+	methodsByType          map[string][]*goFuncSummary
+	callersOf              map[string][]*goFuncSummary
+	pkgStringConsts        map[string]string
+	httpClientFields       map[string]bool
+	nonHTTPFields          map[string]bool
+	httpClientFieldsByType map[string]map[string]bool
+	nonHTTPFieldsByType    map[string]map[string]bool
+	pkgVarCheckRedir       map[string]bool
+	pkgVarTimeoutSet       map[string]bool
 }
 
 var (
@@ -1559,35 +1562,27 @@ func scanBlockUnlockRelock(fset *token.FileSet, stmts []ast.Stmt) (int, string, 
 // ---------------------------------------------------------------------------
 
 func importAliasFor(file *ast.File, importPath, defaultAlias string) (string, bool) {
-	if file == nil {
+	if file == nil || len(file.Imports) == 0 {
 		return defaultAlias, true
 	}
-	aliasTaken := false
 	for _, imp := range file.Imports {
 		p, err := strconv.Unquote(imp.Path.Value)
 		if err != nil {
 			continue
 		}
-		name := ""
+		if p != importPath {
+			continue
+		}
+		name := path.Base(p)
 		if imp.Name != nil {
 			name = imp.Name.Name
-		} else {
-			name = path.Base(p)
 		}
-		if p == importPath {
-			if name == "_" || name == "." {
-				return "", false
-			}
-			return name, true
+		if name == "_" || name == "." {
+			return "", false
 		}
-		if name == defaultAlias {
-			aliasTaken = true
-		}
+		return name, true
 	}
-	if aliasTaken {
-		return "", false
-	}
-	return defaultAlias, true
+	return "", false
 }
 
 func httpImportAlias(file *ast.File) (string, bool) {
@@ -1749,19 +1744,22 @@ func collectLocalStrings(body *ast.BlockStmt, pkgStrings map[string]string) map[
 
 func buildGoPackageContext(fset *token.FileSet, files []parsedGoFile) *goPackageContext {
 	ctx := &goPackageContext{
-		fset:             fset,
-		files:            files,
-		funcsByDecl:      make(map[*ast.FuncDecl]*goFuncSummary),
-		funcsByName:      make(map[string][]*goFuncSummary),
-		methodsByType:    make(map[string][]*goFuncSummary),
-		callersOf:        make(map[string][]*goFuncSummary),
-		pkgStringConsts:  make(map[string]string),
-		httpClientFields: make(map[string]bool),
-		pkgVarCheckRedir: make(map[string]bool),
-		pkgVarTimeoutSet: make(map[string]bool),
+		fset:                   fset,
+		files:                  files,
+		funcsByDecl:            make(map[*ast.FuncDecl]*goFuncSummary),
+		funcsByName:            make(map[string][]*goFuncSummary),
+		methodsByType:          make(map[string][]*goFuncSummary),
+		callersOf:              make(map[string][]*goFuncSummary),
+		pkgStringConsts:        make(map[string]string),
+		httpClientFields:       make(map[string]bool),
+		nonHTTPFields:          make(map[string]bool),
+		httpClientFieldsByType: make(map[string]map[string]bool),
+		nonHTTPFieldsByType:    make(map[string]map[string]bool),
+		pkgVarCheckRedir:       make(map[string]bool),
+		pkgVarTimeoutSet:       make(map[string]bool),
 	}
 
-	// Pass 1: collect package-level string consts/vars and struct fields typed http.Client.
+	// Pass 1: collect package-level string consts/vars and struct field types (http.Client vs non-HTTP).
 	for _, gf := range files {
 		if gf.file == nil {
 			continue
@@ -1789,9 +1787,6 @@ func buildGoPackageContext(fset *token.FileSet, files []parsedGoFile) *goPackage
 					}
 				}
 			case token.TYPE:
-				if !hasHTTP {
-					continue
-				}
 				for _, spec := range gd.Specs {
 					ts, ok := spec.(*ast.TypeSpec)
 					if !ok {
@@ -1801,10 +1796,23 @@ func buildGoPackageContext(fset *token.FileSet, files []parsedGoFile) *goPackage
 					if !ok || st.Fields == nil {
 						continue
 					}
+					typeName := ts.Name.Name
 					for _, fld := range st.Fields.List {
-						if isHTTPClientTypeExpr(fld.Type, httpAlias) {
-							for _, nm := range fld.Names {
-								ctx.httpClientFields[strings.ToLower(nm.Name)] = true
+						isHTTPFld := hasHTTP && isHTTPClientTypeExpr(fld.Type, httpAlias)
+						for _, nm := range fld.Names {
+							fl := strings.ToLower(nm.Name)
+							if isHTTPFld {
+								ctx.httpClientFields[fl] = true
+								if ctx.httpClientFieldsByType[typeName] == nil {
+									ctx.httpClientFieldsByType[typeName] = make(map[string]bool)
+								}
+								ctx.httpClientFieldsByType[typeName][fl] = true
+							} else {
+								ctx.nonHTTPFields[fl] = true
+								if ctx.nonHTTPFieldsByType[typeName] == nil {
+									ctx.nonHTTPFieldsByType[typeName] = make(map[string]bool)
+								}
+								ctx.nonHTTPFieldsByType[typeName][fl] = true
 							}
 						}
 					}
@@ -1852,8 +1860,12 @@ func summarizeGoFunc(fset *token.FileSet, file *ast.File, relPath string, fn *as
 	localStrings := collectLocalStrings(fn.Body, pkgCtx.pkgStringConsts)
 
 	recvType := ""
+	recvVar := ""
 	if fn.Recv != nil && len(fn.Recv.List) > 0 {
 		recvType = recvTypeName(fn.Recv.List[0].Type)
+		if len(fn.Recv.List[0].Names) > 0 {
+			recvVar = fn.Recv.List[0].Names[0].Name
+		}
 	}
 
 	sum := &goFuncSummary{
@@ -1876,7 +1888,7 @@ func summarizeGoFunc(fset *token.FileSet, file *ast.File, relPath string, fn *as
 		}
 	}
 
-	httpClientVars := collectLocalHTTPClientVars(fn, httpAlias, hasHTTP)
+	httpClientVars, nonHTTPClientVars := collectLocalHTTPClientVars(fn, httpAlias, hasHTTP)
 	signalSet := make(map[string]struct{})
 
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
@@ -1979,7 +1991,7 @@ func summarizeGoFunc(fset *token.FileSet, file *ast.File, relPath string, fn *as
 
 			// HTTP client invocation tracking for Rule 2 (Do/Get/Post/PostForm/Head).
 			if sel, ok := node.Fun.(*ast.SelectorExpr); ok {
-				if looksLikeHTTPClientRecv(sel.X, httpAlias, httpClientVars, pkgCtx.httpClientFields, hasHTTP) {
+				if looksLikeHTTPClientRecv(sel.X, httpAlias, recvVar, recvType, httpClientVars, nonHTTPClientVars, pkgCtx, hasHTTP) {
 					switch meth {
 					case "Do":
 						if len(node.Args) == 1 {
@@ -2131,54 +2143,77 @@ func nonGETMethodSignal(expr ast.Expr, httpAlias string, localStrings, pkgString
 	return "", false
 }
 
-func collectLocalHTTPClientVars(fn *ast.FuncDecl, httpAlias string, hasHTTP bool) map[string]bool {
-	vars := make(map[string]bool)
-	if !hasHTTP || fn == nil {
-		return vars
+func collectLocalHTTPClientVars(fn *ast.FuncDecl, httpAlias string, hasHTTP bool) (httpVars, nonHTTPVars map[string]bool) {
+	httpVars = make(map[string]bool)
+	nonHTTPVars = make(map[string]bool)
+	if fn == nil {
+		return httpVars, nonHTTPVars
 	}
 	if fn.Type.Params != nil {
 		for _, fld := range fn.Type.Params.List {
-			if isHTTPClientTypeExpr(fld.Type, httpAlias) {
-				for _, nm := range fld.Names {
-					vars[nm.Name] = true
+			isHTTP := hasHTTP && isHTTPClientTypeExpr(fld.Type, httpAlias)
+			for _, nm := range fld.Names {
+				if nm.Name == "_" {
+					continue
+				}
+				if isHTTP {
+					httpVars[nm.Name] = true
+				} else {
+					nonHTTPVars[nm.Name] = true
 				}
 			}
 		}
 	}
 	if fn.Body == nil {
-		return vars
+		return httpVars, nonHTTPVars
 	}
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		switch node := n.(type) {
 		case *ast.ValueSpec:
-			if isHTTPClientTypeExpr(node.Type, httpAlias) {
+			if node.Type != nil {
+				isHTTP := hasHTTP && isHTTPClientTypeExpr(node.Type, httpAlias)
 				for _, nm := range node.Names {
-					vars[nm.Name] = true
+					if nm.Name == "_" {
+						continue
+					}
+					if isHTTP {
+						httpVars[nm.Name] = true
+					} else {
+						nonHTTPVars[nm.Name] = true
+					}
 				}
 			}
-			for i, nm := range node.Names {
-				if i < len(node.Values) && isHTTPClientValueExpr(node.Values[i], httpAlias) {
-					vars[nm.Name] = true
+			if hasHTTP {
+				for i, nm := range node.Names {
+					if i < len(node.Values) && isHTTPClientValueExpr(node.Values[i], httpAlias) {
+						httpVars[nm.Name] = true
+						delete(nonHTTPVars, nm.Name)
+					}
 				}
 			}
 		case *ast.AssignStmt:
+			if !hasHTTP {
+				return true
+			}
 			if len(node.Lhs) == len(node.Rhs) {
 				for i := range node.Rhs {
 					if isHTTPClientValueExpr(node.Rhs[i], httpAlias) {
 						if id, ok := node.Lhs[i].(*ast.Ident); ok && id.Name != "_" {
-							vars[id.Name] = true
+							httpVars[id.Name] = true
+							delete(nonHTTPVars, id.Name)
 						}
 					}
 				}
 			} else if len(node.Rhs) == 1 && len(node.Lhs) >= 1 && isHTTPClientValueExpr(node.Rhs[0], httpAlias) {
 				if id, ok := node.Lhs[0].(*ast.Ident); ok && id.Name != "_" {
-					vars[id.Name] = true
+					httpVars[id.Name] = true
+					delete(nonHTTPVars, id.Name)
 				}
 			}
 		}
 		return true
 	})
-	return vars
+	return httpVars, nonHTTPVars
 }
 
 func isHTTPClientValueExpr(expr ast.Expr, httpAlias string) bool {
@@ -2211,7 +2246,7 @@ func isHTTPClientValueExpr(expr ast.Expr, httpAlias string) bool {
 	return false
 }
 
-func looksLikeHTTPClientRecv(expr ast.Expr, httpAlias string, localVars map[string]bool, structFields map[string]bool, hasHTTP bool) bool {
+func looksLikeHTTPClientRecv(expr ast.Expr, httpAlias, recvVar, recvType string, localHTTPVars, localNonHTTPVars map[string]bool, pkgCtx *goPackageContext, hasHTTP bool) bool {
 	if expr == nil {
 		return false
 	}
@@ -2219,14 +2254,32 @@ func looksLikeHTTPClientRecv(expr ast.Expr, httpAlias string, localVars map[stri
 		if hasHTTP && id.Name == httpAlias {
 			return false
 		}
-		if localVars[id.Name] {
+		if localHTTPVars[id.Name] {
 			return true
+		}
+		if localNonHTTPVars[id.Name] {
+			return false
 		}
 	}
-	if sel, ok := expr.(*ast.SelectorExpr); ok {
-		if structFields[strings.ToLower(sel.Sel.Name)] {
+	if sel, ok := expr.(*ast.SelectorExpr); ok && pkgCtx != nil {
+		fl := strings.ToLower(sel.Sel.Name)
+		if id, isID := sel.X.(*ast.Ident); isID && recvVar != "" && id.Name == recvVar && recvType != "" {
+			if pkgCtx.httpClientFieldsByType[recvType][fl] {
+				return true
+			}
+			if pkgCtx.nonHTTPFieldsByType[recvType][fl] {
+				return false
+			}
+		}
+		if pkgCtx.httpClientFields[fl] && !pkgCtx.nonHTTPFields[fl] {
 			return true
 		}
+		if pkgCtx.nonHTTPFields[fl] && !pkgCtx.httpClientFields[fl] {
+			return false
+		}
+	}
+	if !hasHTTP {
+		return false
 	}
 	tl := exprTextLower(expr)
 	if tl == "" {
@@ -2236,20 +2289,20 @@ func looksLikeHTTPClientRecv(expr ast.Expr, httpAlias string, localVars map[stri
 	if idx := strings.LastIndexByte(tl, '.'); idx >= 0 {
 		lastSeg = tl[idx+1:]
 	}
-	switch lastSeg {
-	case "once", "sf", "group", "flight", "header", "headers", "hdr", "query", "url",
-		"values", "form", "trailer", "cookie", "cookies", "cache", "store", "db", "tx",
-		"sql", "redis", "pool", "cfg", "config", "env", "flag", "flags", "map", "set",
-		"list", "queue", "ring", "ctx", "context", "log", "logger", "wg", "mu", "lock":
-		return false
+	for _, nonHTTP := range []string{
+		"cache", "redis", "grpc", "rpc", "sql", "db", "tx", "store", "repo",
+		"s3", "aws", "gcp", "k8s", "kube", "etcd", "consul", "vault", "mem",
+		"kafka", "nats", "mq", "pubsub", "queue", "ring", "slack", "ldap",
+		"smtp", "mail", "ftp", "ssh", "dns", "pool", "log", "metric", "trace",
+		"otel", "flag", "cfg", "config", "env", "once", "sf", "flight", "group",
+		"header", "hdr", "query", "url", "values", "form", "cookie", "trailer",
+		"ctx", "context", "mu", "lock", "wg", "map", "set", "list",
+	} {
+		if lastSeg == nonHTTP || strings.Contains(lastSeg, nonHTTP) {
+			return false
+		}
 	}
-	if !hasHTTP {
-		return false
-	}
-	if lastSeg == "hc" || lastSeg == "cli" || strings.Contains(lastSeg, "client") || strings.Contains(lastSeg, "http") {
-		return true
-	}
-	return false
+	return lastSeg == "hc" || lastSeg == "cli" || lastSeg == "client" || lastSeg == "http" || strings.Contains(lastSeg, "http")
 }
 
 func collectHTTPClientFieldAssignments(body *ast.BlockStmt, checkRedirectTargets, nonZeroTimeoutTargets, zeroTimeoutLines map[string]bool) {
@@ -2645,10 +2698,14 @@ func findHTTPClientTimeoutHazardGo(fset *token.FileSet, file *ast.File, fn *ast.
 
 	// Also catch explicit client.Timeout = 0 on an HTTP client variable/field without a composite literal.
 	if offendingLine == 0 {
-		localClientVars := collectLocalHTTPClientVars(fn, httpAlias, hasHTTP)
-		var structFields map[string]bool
-		if pkgCtx != nil {
-			structFields = pkgCtx.httpClientFields
+		localClientVars, localNonHTTPVars := collectLocalHTTPClientVars(fn, httpAlias, hasHTTP)
+		recvType := ""
+		recvVar := ""
+		if fn.Recv != nil && len(fn.Recv.List) > 0 {
+			recvType = recvTypeName(fn.Recv.List[0].Type)
+			if len(fn.Recv.List[0].Names) > 0 {
+				recvVar = fn.Recv.List[0].Names[0].Name
+			}
 		}
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
 			if offendingLine > 0 {
@@ -2663,7 +2720,7 @@ func findHTTPClientTimeoutHazardGo(fset *token.FileSet, file *ast.File, fn *ast.
 				if !ok || sel.Sel.Name != "Timeout" {
 					continue
 				}
-				if isZeroDurationExpr(as.Rhs[i]) && looksLikeHTTPClientRecv(sel.X, httpAlias, localClientVars, structFields, hasHTTP) {
+				if isZeroDurationExpr(as.Rhs[i]) && looksLikeHTTPClientRecv(sel.X, httpAlias, recvVar, recvType, localClientVars, localNonHTTPVars, pkgCtx, hasHTTP) {
 					offendingLine = fset.Position(as.Pos()).Line
 					explicitZero = true
 					return false
@@ -2860,6 +2917,10 @@ func findRawCtxCleanupOrPostSideEffectGo(fset *token.FileSet, file *ast.File, fn
 		return 0, "", false
 	}
 	ctxAlias, _ := contextImportAlias(file)
+	httpAlias, hasHTTP := httpImportAlias(file)
+	localStrings := collectLocalStrings(fn.Body, nil)
+	httpClientVars, _ := collectLocalHTTPClientVars(fn, httpAlias, hasHTTP)
+	readOnlyHTTPReqs := make(map[string]bool)
 
 	rawCtxVars := make(map[string]bool)
 	httpReqVars := make(map[string]bool)
@@ -2903,7 +2964,7 @@ func findRawCtxCleanupOrPostSideEffectGo(fset *token.FileSet, file *ast.File, fn
 			return exprIsDetachedCtx(ex.X, raw)
 		case *ast.CallExpr:
 			recv, meth := callName(ex)
-			if recv == ctxAlias || recv == "context" {
+			if (ctxAlias != "" && recv == ctxAlias) || recv == "context" {
 				switch meth {
 				case "WithoutCancel", "Background", "TODO":
 					return true
@@ -2928,7 +2989,7 @@ func findRawCtxCleanupOrPostSideEffectGo(fset *token.FileSet, file *ast.File, fn
 			if meth == "Context" && len(ex.Args) == 0 && httpReqVars[recv] {
 				return true
 			}
-			if recv == ctxAlias || recv == "context" {
+			if (ctxAlias != "" && recv == ctxAlias) || recv == "context" {
 				switch meth {
 				case "WithoutCancel", "Background", "TODO":
 					return false
@@ -2988,6 +3049,28 @@ func findRawCtxCleanupOrPostSideEffectGo(fset *token.FileSet, file *ast.File, fn
 		if len(lhs) == 0 || len(rhs) == 0 {
 			return
 		}
+		// Track read-only HTTP request objects (GET/HEAD/OPTIONS) so client.Do(req)
+		// does not treat read-only fetches as mutating external side effects.
+		if hasHTTP {
+			if len(rhs) == 1 {
+				if id, ok := lhs[0].(*ast.Ident); ok && id.Name != "_" {
+					if isReadOnlyHTTPRequestExpr(rhs[0], httpAlias, localStrings) {
+						readOnlyHTTPReqs[id.Name] = true
+					} else if isHTTPRequestExpr(rhs[0], httpAlias) {
+						delete(readOnlyHTTPReqs, id.Name)
+					}
+				}
+				if sel, ok := lhs[0].(*ast.SelectorExpr); ok && sel.Sel.Name == "Method" {
+					if id, ok := sel.X.(*ast.Ident); ok {
+						if isReadOnlyHTTPMethodExpr(rhs[0], httpAlias, localStrings) {
+							readOnlyHTTPReqs[id.Name] = true
+						} else {
+							delete(readOnlyHTTPReqs, id.Name)
+						}
+					}
+				}
+			}
+		}
 		// Handle ctx, cancel := context.WithTimeout(...) (2 LHS, 1 RHS) and ctx = ... (1 LHS, 1 RHS).
 		if len(rhs) == 1 {
 			if id, ok := lhs[0].(*ast.Ident); ok && id.Name != "_" {
@@ -3029,7 +3112,7 @@ func findRawCtxCleanupOrPostSideEffectGo(fset *token.FileSet, file *ast.File, fn
 				return true
 			}
 			checkCall(call, raw, inDefer, inErrOrCleanup, afterExternal || sawExternal)
-			if isExternalSideEffectCallGo(call) {
+			if isExternalSideEffectCallGo(call, httpAlias, httpClientVars, readOnlyHTTPReqs, localStrings) {
 				sawExternal = true
 			}
 			return true
@@ -3089,10 +3172,17 @@ func findRawCtxCleanupOrPostSideEffectGo(fset *token.FileSet, file *ast.File, fn
 					initSawExt = walkStmts([]ast.Stmt{s.Init}, branchRaw, inDefer, inErrOrCleanup, afterExternal)
 				}
 				condSawExt := inspectExprForCalls(s.Cond, branchRaw, inDefer, inErrOrCleanup, afterExternal || initSawExt)
-				isErrBranch := isErrOrCleanupCond(s.Cond)
+				isNotFound := isNotFoundErrCond(s.Cond)
+				isErrBranch := !isNotFound && isErrOrCleanupCond(s.Cond, inDefer)
 				isSuccessBranch := isSuccessErrCond(s.Cond)
+				bodyErrOrCleanup := inErrOrCleanup || isErrBranch
+				if isNotFound && !inDefer {
+					// Narrowing to a not-found / cache-miss branch (e.g. errors.Is(err, sql.ErrNoRows))
+					// is normal read-miss/upsert flow, not failure rollback or cleanup.
+					bodyErrOrCleanup = false
+				}
 
-				bodyExt := walkStmts(s.Body.List, cloneMap(branchRaw), inDefer, inErrOrCleanup || isErrBranch, afterExternal || initSawExt || condSawExt)
+				bodyExt := walkStmts(s.Body.List, cloneMap(branchRaw), inDefer, bodyErrOrCleanup, afterExternal || initSawExt || condSawExt)
 				var elseExt bool
 				if s.Else != nil {
 					switch els := s.Else.(type) {
@@ -3145,10 +3235,52 @@ func findRawCtxCleanupOrPostSideEffectGo(fset *token.FileSet, file *ast.File, fn
 	return 0, "", false
 }
 
-func isErrOrCleanupCond(cond ast.Expr) bool {
+func isNotFoundErrCond(cond ast.Expr) bool {
+	if cond == nil {
+		return false
+	}
 	switch c := cond.(type) {
 	case *ast.ParenExpr:
-		return isErrOrCleanupCond(c.X)
+		return isNotFoundErrCond(c.X)
+	case *ast.CallExpr:
+		recv, meth := callName(c)
+		if recv == "os" && meth == "IsNotExist" {
+			return true
+		}
+		if recv == "errors" && meth == "Is" && len(c.Args) >= 2 {
+			return isNotFoundSentinelExpr(c.Args[1])
+		}
+	case *ast.BinaryExpr:
+		if c.Op == token.EQL {
+			return isNotFoundSentinelExpr(c.X) || isNotFoundSentinelExpr(c.Y)
+		}
+		if c.Op == token.LAND {
+			return isNotFoundErrCond(c.X) || isNotFoundErrCond(c.Y)
+		}
+	}
+	return false
+}
+
+func isNotFoundSentinelExpr(expr ast.Expr) bool {
+	tl := exprTextLower(expr)
+	for _, kw := range []string{
+		"errnorows", "errnotfound", "err_not_found", "errnotexist", "err_not_exist",
+		"errcachemiss", "errmiss", "errmissing", "errkeynotfound", "redis.nil", "errnil", "io.eof",
+	} {
+		if strings.Contains(tl, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isErrOrCleanupCond(cond ast.Expr, inDefer bool) bool {
+	if isNotFoundErrCond(cond) {
+		return false
+	}
+	switch c := cond.(type) {
+	case *ast.ParenExpr:
+		return isErrOrCleanupCond(c.X, inDefer)
 	case *ast.BinaryExpr:
 		if c.Op == token.NEQ {
 			xl := exprTextLower(c.X)
@@ -3157,22 +3289,51 @@ func isErrOrCleanupCond(cond ast.Expr) bool {
 				return true
 			}
 		}
-		if c.Op == token.LOR || c.Op == token.LAND {
-			return isErrOrCleanupCond(c.X) || isErrOrCleanupCond(c.Y)
+		if c.Op == token.LAND {
+			if isNotFoundErrCond(c.X) || isNotFoundErrCond(c.Y) {
+				return false
+			}
+			return isErrOrCleanupCond(c.X, inDefer) || isErrOrCleanupCond(c.Y, inDefer)
+		}
+		if c.Op == token.LOR {
+			return isErrOrCleanupCond(c.X, inDefer) || isErrOrCleanupCond(c.Y, inDefer)
 		}
 	case *ast.UnaryExpr:
 		if c.Op == token.NOT {
 			xl := exprTextLower(c.X)
-			for _, kw := range []string{"ok", "commit", "succeed", "success", "done", "applied", "saved", "valid"} {
-				if strings.Contains(xl, kw) {
-					return true
+			// Outside defer, routine `!ok` / `!valid` / `!done` / `!applied` / `!saved` checks
+			// are normal map lookups or validation branches; only explicit rollback/commit flags count.
+			if inDefer {
+				for _, kw := range []string{"ok", "commit", "succeed", "success", "done", "applied", "saved", "valid"} {
+					if strings.Contains(xl, kw) {
+						return true
+					}
+				}
+			} else {
+				for _, kw := range []string{"commit", "succeed", "success"} {
+					if strings.Contains(xl, kw) {
+						return true
+					}
 				}
 			}
 		}
 	case *ast.CallExpr:
 		recv, meth := callName(c)
 		if recv == "errors" && (meth == "Is" || meth == "As") {
-			return true
+			if len(c.Args) >= 2 && isNotFoundSentinelExpr(c.Args[1]) {
+				return false
+			}
+			// Treat errors.Is/errors.As outside defer as error-cleanup only when checking
+			// cancellation/deadline/conflict/transport failures rather than benign sentinels.
+			if len(c.Args) >= 2 {
+				target := exprTextLower(c.Args[1])
+				for _, kw := range []string{"cancel", "deadline", "timeout", "conflict", "abort", "fail", "rollback", "badconn", "closed", "reset"} {
+					if strings.Contains(target, kw) {
+						return true
+					}
+				}
+			}
+			return inDefer
 		}
 	case *ast.Ident:
 		nl := strings.ToLower(c.Name)
@@ -3297,7 +3458,81 @@ func isPostSideEffectPersistenceCall(recv, meth string) bool {
 	return false
 }
 
-func isExternalSideEffectCallGo(call *ast.CallExpr) bool {
+func isReadOnlyHTTPMethodExpr(expr ast.Expr, httpAlias string, localStrings map[string]string) bool {
+	if sel, ok := expr.(*ast.SelectorExpr); ok {
+		if id, ok := sel.X.(*ast.Ident); ok && id.Name == httpAlias {
+			switch sel.Sel.Name {
+			case "MethodGet", "MethodHead", "MethodOptions":
+				return true
+			}
+		}
+	}
+	if s, ok := evalStringExpr(expr, localStrings, nil); ok {
+		switch strings.ToUpper(strings.TrimSpace(s)) {
+		case "", "GET", "HEAD", "OPTIONS":
+			return true
+		}
+	}
+	return false
+}
+
+func isHTTPRequestExpr(expr ast.Expr, httpAlias string) bool {
+	if expr == nil || httpAlias == "" {
+		return false
+	}
+	if p, ok := expr.(*ast.ParenExpr); ok {
+		return isHTTPRequestExpr(p.X, httpAlias)
+	}
+	if u, ok := expr.(*ast.UnaryExpr); ok && u.Op == token.AND {
+		expr = u.X
+	}
+	switch e := expr.(type) {
+	case *ast.CompositeLit:
+		return isHTTPSelectorType(e.Type, httpAlias, "Request")
+	case *ast.CallExpr:
+		recv, meth := callName(e)
+		return recv == httpAlias && (meth == "NewRequest" || meth == "NewRequestWithContext")
+	}
+	return false
+}
+
+func isReadOnlyHTTPRequestExpr(expr ast.Expr, httpAlias string, localStrings map[string]string) bool {
+	if expr == nil || httpAlias == "" {
+		return false
+	}
+	if p, ok := expr.(*ast.ParenExpr); ok {
+		return isReadOnlyHTTPRequestExpr(p.X, httpAlias, localStrings)
+	}
+	if u, ok := expr.(*ast.UnaryExpr); ok && u.Op == token.AND {
+		expr = u.X
+	}
+	switch e := expr.(type) {
+	case *ast.CompositeLit:
+		if !isHTTPSelectorType(e.Type, httpAlias, "Request") {
+			return false
+		}
+		for _, elt := range e.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				if k, ok := kv.Key.(*ast.Ident); ok && k.Name == "Method" {
+					return isReadOnlyHTTPMethodExpr(kv.Value, httpAlias, localStrings)
+				}
+			}
+		}
+		// Omitted Method on http.Request defaults to GET.
+		return true
+	case *ast.CallExpr:
+		recv, meth := callName(e)
+		if recv == httpAlias && meth == "NewRequest" && len(e.Args) >= 1 {
+			return isReadOnlyHTTPMethodExpr(e.Args[0], httpAlias, localStrings)
+		}
+		if recv == httpAlias && meth == "NewRequestWithContext" && len(e.Args) >= 2 {
+			return isReadOnlyHTTPMethodExpr(e.Args[1], httpAlias, localStrings)
+		}
+	}
+	return false
+}
+
+func isExternalSideEffectCallGo(call *ast.CallExpr, httpAlias string, httpClientVars, readOnlyHTTPReqs map[string]bool, localStrings map[string]string) bool {
 	recv, meth := callName(call)
 	rl := strings.ToLower(recv)
 	if isDBOrStoreReceiver(recv) || isLoggingOrTelemetryCall(recv, meth) {
@@ -3310,8 +3545,16 @@ func isExternalSideEffectCallGo(call *ast.CallExpr) bool {
 		"flag", "flags", "now", "t", "set", "list", "map", "slice", "counter", "big":
 		return false
 	}
-	if (rl == "http" && (meth == "Post" || meth == "PostForm")) ||
-		(meth == "Do" && len(call.Args) == 1 && (strings.Contains(rl, "client") || strings.Contains(rl, "http") || rl == "hc")) {
+	if (rl == "http" || (httpAlias != "" && recv == httpAlias)) && (meth == "Post" || meth == "PostForm") {
+		return true
+	}
+	if meth == "Do" && len(call.Args) == 1 && (httpClientVars[recv] || strings.Contains(rl, "client") || strings.Contains(rl, "http") || rl == "hc") {
+		if id, ok := call.Args[0].(*ast.Ident); ok && readOnlyHTTPReqs[id.Name] {
+			return false
+		}
+		if isReadOnlyHTTPRequestExpr(call.Args[0], httpAlias, localStrings) {
+			return false
+		}
 		return true
 	}
 	// Always-external RPC/delivery verbs.
@@ -3346,6 +3589,19 @@ func isExternalSideEffectCallGo(call *ast.CallExpr) bool {
 				return true
 			}
 		}
+	}
+	return false
+}
+
+func isSQLExecOrQueryMethod(meth string) bool {
+	switch meth {
+	case "Exec", "ExecContext", "MustExec", "MustExecContext", "NamedExec", "NamedExecContext",
+		"Query", "QueryContext", "Queryx", "QueryxContext",
+		"QueryRow", "QueryRowContext", "QueryRowx", "QueryRowxContext",
+		"Get", "GetContext", "Select", "SelectContext",
+		"Prepare", "PrepareContext", "Preparex", "PreparexContext",
+		"PrepareNamed", "PrepareNamedContext":
+		return true
 	}
 	return false
 }
@@ -3401,6 +3657,10 @@ func findPGAdvisoryUnlockHazardGo(fset *token.FileSet, file *ast.File, fn *ast.F
 
 	callHasPGUnlock := func(call *ast.CallExpr) bool {
 		if call == nil {
+			return false
+		}
+		recv, meth := callName(call)
+		if !isSQLExecOrQueryMethod(meth) || isLoggingOrTelemetryCall(recv, meth) || recv == "fmt" || recv == "errors" || recv == "strings" {
 			return false
 		}
 		for _, arg := range call.Args {
@@ -3791,14 +4051,16 @@ func findUnguardedListDeleteLoopGo(fset *token.FileSet, fn *ast.FuncDecl) (int, 
 				delLine, delName := firstDestructiveCallInBlock(fset, s.Body)
 				if delLine > 0 {
 					// Case A: loop diffs against another List*-derived desired/allowed set (e.g., if !desired[m] { Remove(...) }).
-					diffRoot, diffMeth, hasDiffList := findDiffListVarInLoop(s.Body, rangeRoot, listVars, derived)
-					if hasDiffList {
-						if !isGuarded(diffRoot, nil, guarded, derived) {
-							foundLine = delLine
-							foundDetail = fmt.Sprintf("calls %s in range loop diffing against %s result %q without an empty-list guard", delName, diffMeth, displayName(diffRoot))
-							return
+					diffRoots := findDiffListVarsInLoop(s.Body, rangeRoot, listVars, derived)
+					if len(diffRoots) > 0 {
+						for _, diffRoot := range diffRoots {
+							if !isGuarded(diffRoot, nil, guarded, derived) {
+								foundLine = delLine
+								foundDetail = fmt.Sprintf("calls %s in range loop diffing against %s result %q without an empty-list guard", delName, listVars[diffRoot], displayName(diffRoot))
+								return
+							}
 						}
-						// Desired List* set IS guarded: empty current list executes 0 iterations, so safe.
+						// Every List*-derived diff set guarding deletion IS guarded: empty current list executes 0 iterations, so safe.
 					} else if rangeRoot != "" {
 						// Case B: loop directly iterates a List* result (or derived slice) to Delete*/Remove*/Purge*/Revoke*.
 						if !isGuarded(rangeRoot, s.X, guarded, derived) {
@@ -3879,34 +4141,56 @@ func firstDestructiveCallInBlock(fset *token.FileSet, body *ast.BlockStmt) (int,
 	return line, name
 }
 
-func findDiffListVarInLoop(body *ast.BlockStmt, rangeRoot string, listVars, derived map[string]string) (string, string, bool) {
+func findDiffListVarsInLoop(body *ast.BlockStmt, rangeRoot string, listVars, derived map[string]string) []string {
 	if body == nil {
-		return "", "", false
+		return nil
 	}
-	var diffRoot, diffMeth string
+	seen := make(map[string]bool)
+	var roots []string
+
+	// Only inspect conditional/diff expressions inside the loop body (e.g. `if !desired[m.Email]`,
+	// `if _, ok := desired[m]; !ok`) rather than arbitrary argument or field accesses like `g.Users`.
 	ast.Inspect(body, func(n ast.Node) bool {
-		if diffRoot != "" {
-			return false
-		}
-		id, ok := n.(*ast.Ident)
+		ifStmt, ok := n.(*ast.IfStmt)
 		if !ok {
 			return true
 		}
-		key := strings.ToLower(id.Name)
-		root := ""
-		if _, ok := listVars[key]; ok {
-			root = key
-		} else if r, ok := derived[key]; ok {
-			root = r
+		if ifStmt.Init != nil {
+			collectListVarIdents(ifStmt.Init, rangeRoot, listVars, derived, seen, &roots)
 		}
-		if root != "" && root != rangeRoot {
-			diffRoot = root
-			diffMeth = listVars[root]
+		collectListVarIdents(ifStmt.Cond, rangeRoot, listVars, derived, seen, &roots)
+		return true
+	})
+	return roots
+}
+
+func collectListVarIdents(expr ast.Node, rangeRoot string, listVars, derived map[string]string, seen map[string]bool, roots *[]string) {
+	if expr == nil {
+		return
+	}
+	ast.Inspect(expr, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.SelectorExpr:
+			collectListVarIdents(node.X, rangeRoot, listVars, derived, seen, roots)
 			return false
+		case *ast.KeyValueExpr:
+			collectListVarIdents(node.Value, rangeRoot, listVars, derived, seen, roots)
+			return false
+		case *ast.Ident:
+			key := strings.ToLower(node.Name)
+			root := ""
+			if _, ok := listVars[key]; ok {
+				root = key
+			} else if r, ok := derived[key]; ok {
+				root = r
+			}
+			if root != "" && root != rangeRoot && !seen[root] {
+				seen[root] = true
+				*roots = append(*roots, root)
+			}
 		}
 		return true
 	})
-	return diffRoot, diffMeth, diffRoot != ""
 }
 
 func baseIdentName(expr ast.Expr) string {
@@ -3962,10 +4246,20 @@ func extractLenGuardTargets(cond ast.Expr) (emptyTargets, nonEmptyTargets []stri
 	case *ast.ParenExpr:
 		return extractLenGuardTargets(c.X)
 	case *ast.BinaryExpr:
-		if c.Op == token.LOR || c.Op == token.LAND {
-			e1, n1 := extractLenGuardTargets(c.X)
-			e2, n2 := extractLenGuardTargets(c.Y)
-			return append(e1, e2...), append(n1, n2...)
+		if c.Op == token.LOR {
+			// Early-exit `if A || B { return }` guarantees !A && !B afterward, so either side's
+			// empty-list check protects subsequent statements; `if A || B { loop }` does NOT
+			// guarantee non-empty when the other disjunct is true.
+			e1, _ := extractLenGuardTargets(c.X)
+			e2, _ := extractLenGuardTargets(c.Y)
+			return append(e1, e2...), nil
+		}
+		if c.Op == token.LAND {
+			// Guarded-body `if A && B { loop }` guarantees both A and B inside the body;
+			// early-exit `if A && B { return }` does NOT guarantee !A when B is false.
+			_, n1 := extractLenGuardTargets(c.X)
+			_, n2 := extractLenGuardTargets(c.Y)
+			return nil, append(n1, n2...)
 		}
 		if t, ok := extractLenCallTarget(c.X); ok {
 			switch c.Op {
@@ -4104,6 +4398,10 @@ func findSchemaMigrationsInsertHazardGo(fset *token.FileSet, file *ast.File, fn 
 		if !ok {
 			return true
 		}
+		recv, meth := callName(call)
+		if !isSQLExecOrQueryMethod(meth) || isLoggingOrTelemetryCall(recv, meth) || recv == "fmt" || recv == "errors" || recv == "strings" {
+			return true
+		}
 		sqlStr := ""
 		for _, arg := range call.Args {
 			if s, ok := evalStringExpr(arg, localStrings, pkgStrings); ok && reSchemaMigrationsInsert.MatchString(s) {
@@ -4115,7 +4413,6 @@ func findSchemaMigrationsInsertHazardGo(fset *token.FileSet, file *ast.File, fn 
 			return true
 		}
 
-		recv, _ := callName(call)
 		inTx := txVars[recv] || connBeganTx[recv]
 		hasOnConflict := reSQLOnConflict.MatchString(sqlStr)
 
@@ -4134,7 +4431,8 @@ func findSchemaMigrationsInsertHazardGo(fset *token.FileSet, file *ast.File, fn 
 			foundDetail = "inserts into schema_migrations without ON CONFLICT or pg_advisory_lock/pg_advisory_xact_lock"
 			return false
 		}
-		return true
+		// Valid transactional insert with conflict/advisory-lock protection; do not descend into child args.
+		return false
 	})
 
 	if foundLine > 0 {
