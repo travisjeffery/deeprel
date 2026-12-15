@@ -3003,3 +3003,275 @@ func TestInitTargetAutoNamingFromCargoGoModAndFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestGoTestMultiPackagePanicsSameNameOutputAndStepRunOverride(t *testing.T) {
+	ctx := context.Background()
+
+	factLines := func(t *testing.T, v schema.Verdict) []string {
+		t.Helper()
+		raw, ok := v.Observation.Facts["failed_test_output"]
+		if !ok {
+			return nil
+		}
+		switch typed := raw.(type) {
+		case []string:
+			return typed
+		case []any:
+			out := make([]string, 0, len(typed))
+			for _, elem := range typed {
+				if s, ok := elem.(string); ok {
+					out = append(out, s)
+				}
+			}
+			return out
+		default:
+			t.Fatalf("unexpected failed_test_output type %T", raw)
+			return nil
+		}
+	}
+
+	writeFiles := func(t *testing.T, root string, files map[string]string) {
+		t.Helper()
+		for rel, content := range files {
+			full := filepath.Join(root, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	t.Run("multi_package_pass_plus_unrecovered_panic_is_error", func(t *testing.T) {
+		repo := t.TempDir()
+		writeFiles(t, repo, map[string]string{
+			"go.mod": "module example.com/multipkgpanic\n\ngo 1.24\n",
+			"pkga/a_test.go": `package pkga
+import "testing"
+func TestOK(t *testing.T) {}
+`,
+			"pkgb/b_test.go": `package pkgb
+import "testing"
+func TestCrash(t *testing.T) {
+	panic("pkgb unrecovered boom")
+}
+`,
+		})
+		m := &schema.TargetManifest{
+			Schema:  1,
+			Kind:    "deeprel-target",
+			Name:    "multipkg-panic",
+			Adapter: schema.TargetAdapterGoTest,
+			WorkDir: repo,
+			Command: []string{"go", "test", "./..."},
+		}
+		prep, err := target.Prepare(ctx, m, filepath.Join(repo, "deeprel-target.json"))
+		if err != nil {
+			t.Fatalf("Prepare: %v", err)
+		}
+		defer prep.Close()
+
+		cas := &schema.Cassette{
+			Schema: 1,
+			Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: false, RequireFaultTriggeredSet: true},
+			Steps:  []schema.Step{{Op: "test"}},
+		}
+		res := target.Execute(ctx, prep, cas, target.RunOptions{StepTimeout: 15 * time.Second})
+		v := oracle.Evaluate(target.EffectiveCassetteForOracle(cas, m), res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+		if v.Status != schema.StatusError || v.ExitCode != schema.ExitError {
+			t.Fatalf("pkga PASS + pkgb unrecovered panic expected error/2, got %s/%d: %s", v.Status, v.ExitCode, v.Summary)
+		}
+	})
+
+	t.Run("multi_package_same_test_name_preserves_both_failed_outputs", func(t *testing.T) {
+		repo := t.TempDir()
+		writeFiles(t, repo, map[string]string{
+			"go.mod": "module example.com/multipkgsamename\n\ngo 1.24\n",
+			"pkga/a_test.go": `package pkga
+import "testing"
+func TestSharedName(t *testing.T) {
+	t.Fatalf("pkga-unique-marker")
+}
+`,
+			"pkgb/b_test.go": `package pkgb
+import "testing"
+func TestSharedName(t *testing.T) {
+	t.Fatalf("pkgb-unique-marker")
+}
+`,
+			"pkgc/c_test.go": `package pkgc
+import "testing"
+func TestSharedName(t *testing.T) {}
+`,
+		})
+		m := &schema.TargetManifest{
+			Schema:  1,
+			Kind:    "deeprel-target",
+			Name:    "multipkg-samename",
+			Adapter: schema.TargetAdapterGoTest,
+			WorkDir: repo,
+			Command: []string{"go", "test", "./..."},
+		}
+		prep, err := target.Prepare(ctx, m, filepath.Join(repo, "deeprel-target.json"))
+		if err != nil {
+			t.Fatalf("Prepare: %v", err)
+		}
+		defer prep.Close()
+
+		cas := &schema.Cassette{
+			Schema: 1,
+			Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: false, RequireFaultTriggeredSet: true},
+			Steps:  []schema.Step{{Op: "test"}},
+		}
+		res := target.Execute(ctx, prep, cas, target.RunOptions{StepTimeout: 15 * time.Second})
+		v := oracle.Evaluate(target.EffectiveCassetteForOracle(cas, m), res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+		if v.Status != schema.StatusConfirmed || v.ExitCode != schema.ExitConfirmed {
+			t.Fatalf("same-named multi-pkg test failure expected confirmed/1, got %s/%d: %s", v.Status, v.ExitCode, v.Summary)
+		}
+		joined := strings.Join(factLines(t, v), "\n")
+		if !strings.Contains(joined, "pkga-unique-marker") || !strings.Contains(joined, "pkgb-unique-marker") {
+			t.Fatalf("expected both pkga and pkgb markers in failed_test_output, got:\n%s", joined)
+		}
+	})
+
+	t.Run("testmain_post_summary_panic_is_error_on_direct_and_compiled", func(t *testing.T) {
+		repo := t.TempDir()
+		writeFiles(t, repo, map[string]string{
+			"go.mod": "module example.com/testmaincrash\n\ngo 1.24\n",
+			"main_test.go": `package testmaincrash
+import (
+	"os"
+	"testing"
+)
+func TestMain(m *testing.M) {
+	code := m.Run()
+	panic("post-summary TestMain crash")
+	os.Exit(code)
+}
+func TestFailsBeforePanic(t *testing.T) {
+	t.Error("ordinary failure before TestMain panic")
+}
+func TestPassesBeforePanic(t *testing.T) {}
+`,
+		})
+
+		manifests := []struct {
+			label string
+			m     *schema.TargetManifest
+		}{
+			{
+				label: "direct_go_test",
+				m: &schema.TargetManifest{
+					Schema:  1,
+					Kind:    "deeprel-target",
+					Name:    "testmain-direct",
+					Adapter: schema.TargetAdapterGoTest,
+					WorkDir: repo,
+					Command: []string{"go", "test", "."},
+				},
+			},
+			{
+				label: "compiled_test_bin",
+				m: &schema.TargetManifest{
+					Schema:  1,
+					Kind:    "deeprel-target",
+					Name:    "testmain-compiled",
+					Adapter: schema.TargetAdapterGoTest,
+					WorkDir: repo,
+					GoTest:  &schema.TargetGoTestSpec{Package: ".", TestPattern: "^TestFailsBeforePanic$"},
+				},
+			},
+		}
+
+		for _, entry := range manifests {
+			t.Run(entry.label, func(t *testing.T) {
+				prep, err := target.Prepare(ctx, entry.m, filepath.Join(repo, entry.label+".json"))
+				if err != nil {
+					t.Fatalf("Prepare %s: %v", entry.label, err)
+				}
+				defer prep.Close()
+
+				for _, pat := range []string{"^TestFailsBeforePanic$", "^TestPassesBeforePanic$"} {
+					cas := &schema.Cassette{
+						Schema: 1,
+						Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: false, RequireFaultTriggeredSet: true},
+						Steps:  []schema.Step{{Op: "test", Key: pat}},
+					}
+					res := target.Execute(ctx, prep, cas, target.RunOptions{StepTimeout: 15 * time.Second})
+					v := oracle.Evaluate(target.EffectiveCassetteForOracle(cas, entry.m), res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+					if v.Status != schema.StatusError || v.ExitCode != schema.ExitError {
+						t.Fatalf("%s (%s): post-summary TestMain panic expected error/2, got %s/%d: %s", entry.label, pat, v.Status, v.ExitCode, v.Summary)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("explicit_step_run_overrides_manifest_command_run", func(t *testing.T) {
+		repo := t.TempDir()
+		writeFiles(t, repo, map[string]string{
+			"go.mod": "module example.com/runoverride\n\ngo 1.24\n",
+			"override_test.go": `package runoverride
+import "testing"
+func TestDefault(t *testing.T) {}
+func TestSpecific(t *testing.T) {
+	t.Fatalf("specific-bug-hit")
+}
+`,
+		})
+
+		for _, cmdSpec := range [][]string{
+			{"go", "test", "-run", "^TestDefault$", "."},
+			{"go", "test", "-run=^TestDefault$", "."},
+		} {
+			m := &schema.TargetManifest{
+				Schema:  1,
+				Kind:    "deeprel-target",
+				Name:    "run-override-demo",
+				Adapter: schema.TargetAdapterGoTest,
+				WorkDir: repo,
+				Command: cmdSpec,
+			}
+			prep, err := target.Prepare(ctx, m, filepath.Join(repo, "deeprel-target.json"))
+			if err != nil {
+				t.Fatalf("Prepare %v: %v", cmdSpec, err)
+			}
+
+			// Step key overrides manifest -run -> runs failing TestSpecific -> confirmed (exit 1).
+			for _, st := range []schema.Step{
+				{Op: "test", Key: "^TestSpecific$"},
+				{Op: "test", Args: map[string]string{"run": "^TestSpecific$"}},
+			} {
+				cas := &schema.Cassette{
+					Schema: 1,
+					Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: false, RequireFaultTriggeredSet: true},
+					Steps:  []schema.Step{st},
+				}
+				res := target.Execute(ctx, prep, cas, target.RunOptions{StepTimeout: 15 * time.Second})
+				v := oracle.Evaluate(target.EffectiveCassetteForOracle(cas, m), res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+				if v.Status != schema.StatusConfirmed || v.ExitCode != schema.ExitConfirmed {
+					prep.Close()
+					t.Fatalf("cmd=%v step=%+v expected confirmed/1, got %s/%d: %s", cmdSpec, st, v.Status, v.ExitCode, v.Summary)
+				}
+				if !strings.Contains(strings.Join(factLines(t, v), "\n"), "specific-bug-hit") {
+					prep.Close()
+					t.Fatalf("cmd=%v step=%+v expected specific-bug-hit in failed_test_output, got %#v", cmdSpec, st, v.Observation.Facts["failed_test_output"])
+				}
+			}
+
+			// Without step override, manifest -run ^TestDefault$ still applies -> refuted (exit 0).
+			defaultCas := &schema.Cassette{
+				Schema: 1,
+				Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: false, RequireFaultTriggeredSet: true},
+				Steps:  []schema.Step{{Op: "test"}},
+			}
+			resDef := target.Execute(ctx, prep, defaultCas, target.RunOptions{StepTimeout: 15 * time.Second})
+			vDef := oracle.Evaluate(target.EffectiveCassetteForOracle(defaultCas, m), resDef.Observation, resDef.FaultsApplied, resDef.HarnessErr, resDef.ErrorDetail, resDef.Duration.Milliseconds())
+			prep.Close()
+			if vDef.Status != schema.StatusRefuted || vDef.ExitCode != schema.ExitPass {
+				t.Fatalf("cmd=%v default step expected refuted/0, got %s/%d: %s", cmdSpec, vDef.Status, vDef.ExitCode, vDef.Summary)
+			}
+		}
+	})
+}

@@ -1503,16 +1503,32 @@ func runGoTestStep(
 }
 
 type goTestParseResult struct {
-	runCount           int
-	passCount          int
-	failCount          int
-	skipCount          int
-	failedNames        []string
-	failedOutput       []string
-	noTests            bool
-	packageFinished    bool
-	unindentedCrashSig string
-	failedBuild        string
+	runCount            int
+	passCount           int
+	failCount           int
+	skipCount           int
+	failedNames         []string
+	failedOutput        []string
+	noTests             bool
+	allPackagesFinished bool
+	unfinishedCrashSig  string
+	postSummaryCrashSig string
+	anyCrashSig         string
+	failedBuild         string
+}
+
+type goTestCollectorKey struct {
+	pkg  string
+	test string
+}
+
+type goTestPackageState struct {
+	finished            bool
+	skipped             bool
+	passedAction        bool
+	preSummaryCrashSig  string
+	postSummaryCrashSig string
+	pkgLines            testLineCollector
 }
 
 type goTestJSONEvent struct {
@@ -1599,21 +1615,40 @@ func parseGoTestExecution(ctx context.Context, stdout, stderr string) goTestPars
 	return parseGoTestOutput(stdout + "\n" + stderr)
 }
 
-func looksLikeGoTestJSON(s string) bool {
-	sc := bufio.NewScanner(strings.NewReader(s))
-	sc.Buffer(make([]byte, 0, 64*1024), maxCapturedOutput+1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
+func forEachLine(s string, fn func(string) bool) {
+	r := bufio.NewReader(strings.NewReader(s))
+	for {
+		line, err := r.ReadString('\n')
+		if len(line) > 0 {
+			line = strings.TrimSuffix(line, "\n")
+			line = strings.TrimSuffix(line, "\r")
+			if !fn(line) {
+				return
+			}
 		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func looksLikeGoTestJSON(s string) bool {
+	found := false
+	isJSON := false
+	forEachLine(s, func(rawLine string) bool {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			return true
+		}
+		found = true
 		if line[0] != '{' {
 			return false
 		}
 		var ev goTestJSONEvent
-		return json.Unmarshal([]byte(line), &ev) == nil && ev.Action != ""
-	}
-	return false
+		isJSON = json.Unmarshal([]byte(line), &ev) == nil && ev.Action != ""
+		return false
+	})
+	return found && isJSON
 }
 
 func convertGoTestToJSON(ctx context.Context, rawStdout string) (string, bool) {
@@ -1638,36 +1673,63 @@ func convertGoTestToJSON(ctx context.Context, rawStdout string) (string, bool) {
 
 func parseGoTestJSONStream(raw string) goTestParseResult {
 	var res goTestParseResult
-	collectors := make(map[string]*testLineCollector)
-	pkgLines := &testLineCollector{}
-	getCollector := func(testName string) *testLineCollector {
-		if testName == "" {
-			return pkgLines
+	collectors := make(map[goTestCollectorKey]*testLineCollector)
+	collectorOrder := make([]goTestCollectorKey, 0)
+	pkgStates := make(map[string]*goTestPackageState)
+	pkgOrder := make([]string, 0)
+
+	getPkg := func(pkgName string) *goTestPackageState {
+		ps, ok := pkgStates[pkgName]
+		if !ok {
+			ps = &goTestPackageState{}
+			pkgStates[pkgName] = ps
+			pkgOrder = append(pkgOrder, pkgName)
 		}
-		c, ok := collectors[testName]
+		return ps
+	}
+	getCollector := func(pkgName, testName string) *testLineCollector {
+		ps := getPkg(pkgName)
+		if testName == "" {
+			return &ps.pkgLines
+		}
+		k := goTestCollectorKey{pkg: pkgName, test: testName}
+		c, ok := collectors[k]
 		if !ok {
 			c = &testLineCollector{}
-			collectors[testName] = c
+			collectors[k] = c
+			collectorOrder = append(collectorOrder, k)
 		}
 		return c
+	}
+	recordCrashLine := func(ps *goTestPackageState, line string) {
+		sig := detectUnindentedCrashLine(line)
+		if sig == "" {
+			return
+		}
+		if ps.finished {
+			if ps.postSummaryCrashSig == "" {
+				ps.postSummaryCrashSig = sig
+			}
+		} else if ps.preSummaryCrashSig == "" {
+			ps.preSummaryCrashSig = sig
+		}
 	}
 
 	var rawFailed []string
 
-	sc := bufio.NewScanner(strings.NewReader(raw))
-	sc.Buffer(make([]byte, 0, 64*1024), maxCapturedOutput+64*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+	forEachLine(raw, func(rawLine string) bool {
+		line := strings.TrimSpace(rawLine)
 		if line == "" || line[0] != '{' {
-			continue
+			return true
 		}
 		var ev goTestJSONEvent
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
-			continue
+			return true
 		}
 		if ev.FailedBuild != "" && res.failedBuild == "" {
 			res.failedBuild = ev.FailedBuild
 		}
+		ps := getPkg(ev.Package)
 		switch ev.Action {
 		case "run":
 			if ev.Test != "" {
@@ -1676,76 +1738,102 @@ func parseGoTestJSONStream(raw string) goTestParseResult {
 		case "pass":
 			if ev.Test != "" {
 				res.passCount++
-				delete(collectors, ev.Test)
+				delete(collectors, goTestCollectorKey{pkg: ev.Package, test: ev.Test})
+			} else {
+				ps.passedAction = true
 			}
 		case "skip":
 			if ev.Test != "" {
 				res.skipCount++
-				delete(collectors, ev.Test)
+				delete(collectors, goTestCollectorKey{pkg: ev.Package, test: ev.Test})
+			} else {
+				ps.skipped = true
 			}
 		case "fail":
 			if ev.Test != "" {
 				res.failCount++
 				res.failedNames = append(res.failedNames, ev.Test)
-				if c, ok := collectors[ev.Test]; ok {
+				k := goTestCollectorKey{pkg: ev.Package, test: ev.Test}
+				if c, ok := collectors[k]; ok {
+					prevLen := len(c.lines)
 					c.flushLine()
-					for _, l := range c.lines {
-						if res.unindentedCrashSig == "" {
-							if sig := detectUnindentedCrashLine(l); sig != "" {
-								res.unindentedCrashSig = sig
-							}
-						}
+					for _, l := range c.lines[prevLen:] {
+						recordCrashLine(ps, l)
 					}
 					rawFailed = append(rawFailed, selectBoundedFailedLines(c.lines, maxFailedTestOutputLines, maxFailedTestOutputTotalBytes)...)
-					delete(collectors, ev.Test)
+					delete(collectors, k)
 				}
 			}
 		case "output":
 			if ev.Test == "" {
 				if ev.Output == "PASS\n" || ev.Output == "FAIL\n" || ev.Output == "PASS\r\n" || ev.Output == "FAIL\r\n" {
-					res.packageFinished = true
+					prevLen := len(ps.pkgLines.lines)
+					ps.pkgLines.flushLine()
+					for _, l := range ps.pkgLines.lines[prevLen:] {
+						recordCrashLine(ps, l)
+					}
+					ps.finished = true
+					return true
 				}
 				if strings.Contains(ev.Output, "testing: warning: no tests to run") {
 					res.noTests = true
 				}
 			}
-			c := getCollector(ev.Test)
+			c := getCollector(ev.Package, ev.Test)
 			prevLen := len(c.lines)
 			c.addChunk(ev.Output)
-			if res.unindentedCrashSig == "" {
-				for _, l := range c.lines[prevLen:] {
-					if sig := detectUnindentedCrashLine(l); sig != "" {
-						res.unindentedCrashSig = sig
-						break
-					}
-				}
+			for _, l := range c.lines[prevLen:] {
+				recordCrashLine(ps, l)
 			}
 		}
-	}
+		return true
+	})
 	res.failedOutput = selectBoundedFailedLines(rawFailed, maxFailedTestOutputLines, maxFailedTestOutputTotalBytes)
 
-	// Scan any remaining unfinished test/package output buffers (e.g. background goroutine panic before Action:fail).
-	if res.unindentedCrashSig == "" {
-		pkgLines.flushLine()
-		for _, l := range pkgLines.lines {
-			if sig := detectUnindentedCrashLine(l); sig != "" {
-				res.unindentedCrashSig = sig
-				break
-			}
+	// Flush any remaining unfinished package/test output buffers deterministically
+	// (e.g. background goroutine panic before Action:fail or partial trailing line).
+	for _, pkgName := range pkgOrder {
+		ps := pkgStates[pkgName]
+		prevLen := len(ps.pkgLines.lines)
+		ps.pkgLines.flushLine()
+		for _, l := range ps.pkgLines.lines[prevLen:] {
+			recordCrashLine(ps, l)
 		}
 	}
-	if res.unindentedCrashSig == "" {
-		for _, c := range collectors {
-			c.flushLine()
-			for _, l := range c.lines {
-				if sig := detectUnindentedCrashLine(l); sig != "" {
-					res.unindentedCrashSig = sig
-					break
-				}
+	for _, k := range collectorOrder {
+		c, ok := collectors[k]
+		if !ok {
+			continue
+		}
+		ps := getPkg(k.pkg)
+		prevLen := len(c.lines)
+		c.flushLine()
+		for _, l := range c.lines[prevLen:] {
+			recordCrashLine(ps, l)
+		}
+	}
+
+	res.allPackagesFinished = len(pkgOrder) > 0
+	for _, pkgName := range pkgOrder {
+		ps := pkgStates[pkgName]
+		if ps.postSummaryCrashSig != "" {
+			if res.postSummaryCrashSig == "" {
+				res.postSummaryCrashSig = ps.postSummaryCrashSig
 			}
-			if res.unindentedCrashSig != "" {
-				break
+			if res.anyCrashSig == "" {
+				res.anyCrashSig = ps.postSummaryCrashSig
 			}
+		}
+		if ps.preSummaryCrashSig != "" {
+			if !ps.finished && res.unfinishedCrashSig == "" {
+				res.unfinishedCrashSig = ps.preSummaryCrashSig
+			}
+			if res.anyCrashSig == "" {
+				res.anyCrashSig = ps.preSummaryCrashSig
+			}
+		}
+		if !ps.finished && !ps.skipped && !ps.passedAction {
+			res.allPackagesFinished = false
 		}
 	}
 
@@ -1760,16 +1848,24 @@ func detectUnindentedCrashLine(line string) string {
 }
 
 func detectUnrecoveredGoTestCrash(parsed goTestParseResult, stderr string, exitCode int) string {
-	// When testing.M.Run() printed its clean PASS/FAIL package summary and exited 0 or 1,
+	// Any unindented crash after PASS/FAIL (e.g. TestMain panic after m.Run) or in a
+	// package that never emitted a clean PASS/FAIL summary is always an unrecovered crash.
+	if parsed.postSummaryCrashSig != "" {
+		return parsed.postSummaryCrashSig
+	}
+	if parsed.unfinishedCrashSig != "" {
+		return parsed.unfinishedCrashSig
+	}
+	// When every executed package printed its clean PASS/FAIL summary and exited 0 or 1,
 	// the Go runtime did not abort with an unrecovered panic or fatal error.
-	if parsed.packageFinished && (exitCode == 0 || exitCode == 1) {
+	if parsed.allPackagesFinished && (exitCode == 0 || exitCode == 1) {
 		return ""
 	}
 	if sig := detectCrashSignature(stderr); sig != "" {
 		return sig
 	}
-	if parsed.unindentedCrashSig != "" {
-		return parsed.unindentedCrashSig
+	if parsed.anyCrashSig != "" {
+		return parsed.anyCrashSig
 	}
 	return ""
 }
@@ -1839,16 +1935,16 @@ func appendFailedTestOutput(tracker *runTracker, lines []string) {
 func parseGoTestOutput(out string) goTestParseResult {
 	var res goTestParseResult
 	var curTest string
+	var finished bool
+	var preSummaryCrashSig string
 	collectors := make(map[string]*testLineCollector)
 	var rawFailed []string
-	sc := bufio.NewScanner(strings.NewReader(out))
-	sc.Buffer(make([]byte, 0, 64*1024), maxCapturedOutput+1024)
-	for sc.Scan() {
-		rawLine := strings.TrimPrefix(sc.Text(), "\x16")
+	forEachLine(out, func(text string) bool {
+		rawLine := strings.TrimPrefix(text, "\x16")
 		line := strings.TrimSpace(rawLine)
 		switch {
 		case rawLine == "PASS" || rawLine == "FAIL":
-			res.packageFinished = true
+			finished = true
 			curTest = ""
 		case strings.HasPrefix(line, "=== RUN"):
 			res.runCount++
@@ -1892,9 +1988,16 @@ func parseGoTestOutput(out string) goTestParseResult {
 		case strings.Contains(line, "testing: warning: no tests to run"):
 			res.noTests = true
 		default:
-			if res.unindentedCrashSig == "" {
-				if sig := detectUnindentedCrashLine(rawLine); sig != "" {
-					res.unindentedCrashSig = sig
+			if sig := detectUnindentedCrashLine(rawLine); sig != "" {
+				if finished {
+					if res.postSummaryCrashSig == "" {
+						res.postSummaryCrashSig = sig
+					}
+				} else if preSummaryCrashSig == "" {
+					preSummaryCrashSig = sig
+				}
+				if res.anyCrashSig == "" {
+					res.anyCrashSig = sig
 				}
 			}
 			if curTest != "" {
@@ -1903,6 +2006,11 @@ func parseGoTestOutput(out string) goTestParseResult {
 				}
 			}
 		}
+		return true
+	})
+	res.allPackagesFinished = finished
+	if !finished && preSummaryCrashSig != "" {
+		res.unfinishedCrashSig = preSummaryCrashSig
 	}
 	res.failedOutput = selectBoundedFailedLines(rawFailed, maxFailedTestOutputLines, maxFailedTestOutputTotalBytes)
 	return res
@@ -3233,6 +3341,9 @@ func appendGoToolchainEnv(base []string, cgo bool) []string {
 
 func hasAnyFlag(argv []string, names ...string) bool {
 	for _, tok := range argv {
+		if tok == "--" || tok == "-args" {
+			break
+		}
 		for _, name := range names {
 			if tok == name || strings.HasPrefix(tok, name+"=") {
 				return true
@@ -3240,6 +3351,47 @@ func hasAnyFlag(argv []string, names ...string) bool {
 		}
 	}
 	return false
+}
+
+func stripFlagArgs(argv []string, stopTokens []string, names ...string) []string {
+	out := make([]string, 0, len(argv))
+	for i := 0; i < len(argv); i++ {
+		tok := argv[i]
+		stop := false
+		for _, st := range stopTokens {
+			if tok == st {
+				stop = true
+				break
+			}
+		}
+		if stop {
+			out = append(out, argv[i:]...)
+			break
+		}
+		matchedEq := false
+		matchedVal := false
+		for _, name := range names {
+			if tok == name {
+				matchedVal = true
+				break
+			}
+			if strings.HasPrefix(tok, name+"=") {
+				matchedEq = true
+				break
+			}
+		}
+		if matchedEq {
+			continue
+		}
+		if matchedVal {
+			if i+1 < len(argv) {
+				i++
+			}
+			continue
+		}
+		out = append(out, tok)
+	}
+	return out
 }
 
 func buildGoTestArgv(prepared *Prepared, mode string, st schema.Step, vars map[string]string) []string {
@@ -3257,22 +3409,23 @@ func buildGoTestArgv(prepared *Prepared, mode string, st schema.Step, vars map[s
 
 	if isGoTestInvocation(base) {
 		var extra []string
-		if !hasAnyFlag(base[2:], "-json", "--json") {
+		tail := base[2:]
+		if !hasAnyFlag(tail, "-json", "--json") {
 			extra = append(extra, "-json")
 		}
+		explicitRun := false
 		if tpl, ok := m.StepTemplates[st.Op]; ok && tpl.Args != nil {
-			base = append(base, expandSlice(tpl.Args, vars)...)
+			tail = append(tail, expandSlice(tpl.Args, vars)...)
 		} else if tpl, ok := m.StepTemplates["*"]; ok && tpl.Args != nil {
-			base = append(base, expandSlice(tpl.Args, vars)...)
+			tail = append(tail, expandSlice(tpl.Args, vars)...)
 		} else {
-			if !hasAnyFlag(base[2:], "-count", "--count") {
+			if !hasAnyFlag(tail, "-count", "--count") {
 				extra = append(extra, "-count=1")
 			}
 			pattern := "^Test"
 			if m.GoTest != nil && strings.TrimSpace(m.GoTest.TestPattern) != "" {
 				pattern = m.GoTest.TestPattern
 			}
-			explicitRun := false
 			if st.Key != "" {
 				pattern = st.Key
 				explicitRun = true
@@ -3280,28 +3433,38 @@ func buildGoTestArgv(prepared *Prepared, mode string, st schema.Step, vars map[s
 				pattern = runArg
 				explicitRun = true
 			}
-			if explicitRun || !hasAnyFlag(base[2:], "-run", "--run") {
+			if explicitRun {
+				tail = stripFlagArgs(tail, []string{"-args", "--"}, "-run", "--run")
+				extra = append(extra, "-run", pattern)
+			} else if !hasAnyFlag(tail, "-run", "--run") {
 				extra = append(extra, "-run", pattern)
 			}
 		}
-		if len(extra) > 0 {
-			out := make([]string, 0, len(base)+len(extra))
-			out = append(out, base[:2]...)
-			out = append(out, extra...)
-			out = append(out, base[2:]...)
-			base = out
-		}
+		out := make([]string, 0, 2+len(extra)+len(tail))
+		out = append(out, base[:2]...)
+		out = append(out, extra...)
+		out = append(out, tail...)
+		base = out
 		if len(m.Args) > 0 {
-			base = append(base, expandSlice(m.Args, vars)...)
+			mArgs := expandSlice(m.Args, vars)
+			if explicitRun {
+				mArgs = stripFlagArgs(mArgs, []string{"-args", "--"}, "-run", "--run")
+			}
+			base = append(base, mArgs...)
 		}
 		if mode != "" {
 			if ov, ok := m.Modes[mode]; ok && len(ov.Args) > 0 {
-				base = append(base, expandSlice(ov.Args, vars)...)
+				ovArgs := expandSlice(ov.Args, vars)
+				if explicitRun {
+					ovArgs = stripFlagArgs(ovArgs, []string{"-args", "--"}, "-run", "--run")
+				}
+				base = append(base, ovArgs...)
 			}
 		}
 		return base
 	}
 
+	explicitRun := false
 	if tpl, ok := m.StepTemplates[st.Op]; ok && tpl.Args != nil {
 		base = append(base, expandSlice(tpl.Args, vars)...)
 	} else if tpl, ok := m.StepTemplates["*"]; ok && tpl.Args != nil {
@@ -3313,17 +3476,31 @@ func buildGoTestArgv(prepared *Prepared, mode string, st schema.Step, vars map[s
 		}
 		if st.Key != "" {
 			pattern = st.Key
+			explicitRun = true
 		} else if runArg := strings.TrimSpace(st.Args["run"]); runArg != "" {
 			pattern = runArg
+			explicitRun = true
+		}
+		if explicitRun && len(base) > 1 {
+			stripped := stripFlagArgs(base[1:], []string{"--"}, "-test.run", "--test.run")
+			base = append(base[:1:1], stripped...)
 		}
 		base = append(base, "-test.v=test2json", "-test.count=1", "-test.run", pattern)
 	}
 	if len(m.Args) > 0 {
-		base = append(base, expandSlice(m.Args, vars)...)
+		mArgs := expandSlice(m.Args, vars)
+		if explicitRun {
+			mArgs = stripFlagArgs(mArgs, []string{"--"}, "-test.run", "--test.run")
+		}
+		base = append(base, mArgs...)
 	}
 	if mode != "" {
 		if ov, ok := m.Modes[mode]; ok && len(ov.Args) > 0 {
-			base = append(base, expandSlice(ov.Args, vars)...)
+			ovArgs := expandSlice(ov.Args, vars)
+			if explicitRun {
+				ovArgs = stripFlagArgs(ovArgs, []string{"--"}, "-test.run", "--test.run")
+			}
+			base = append(base, ovArgs...)
 		}
 	}
 	return base

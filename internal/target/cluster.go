@@ -757,12 +757,13 @@ func (cr *clusterRuntime) startNode(ctx context.Context, nodeID string, base map
 		if combined == "" {
 			combined = strings.TrimSpace(stdout)
 		}
+		allOutput := strings.TrimSpace(stderr + "\n" + stdout)
 		if ctx.Err() != nil {
 			return fmt.Errorf("cluster node %q startup canceled: %w", nodeID, ctx.Err())
 		}
 		// Retry transient pre-fault loopback bind collisions cleanly.
 		if !tracker.anyFaultTriggered && exitedBeforeStop && attempt < maxBindRetries &&
-			strings.Contains(strings.ToLower(combined), "address already in use") {
+			strings.Contains(strings.ToLower(allOutput), "address already in use") {
 			timer := time.NewTimer(50 * time.Millisecond)
 			select {
 			case <-timer.C:

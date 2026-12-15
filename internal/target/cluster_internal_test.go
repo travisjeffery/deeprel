@@ -1,8 +1,10 @@
 package target
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 
@@ -181,5 +183,70 @@ func TestClusterParallelPortReservationNoBindCollisions(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Fatal(err)
+	}
+}
+
+func TestParseGoTestJSONStreamOversizedEscapedLine(t *testing.T) {
+	// Simulate a single JSON event line exceeding maxCapturedOutput+64KiB via heavy JSON escaping
+	// (e.g., control chars escaped as \u0001 -> 6 bytes per byte) followed by a failing test + FAIL.
+	hugePayload := strings.Repeat("\x01", 80*1024) // ~480 KiB once JSON-encoded
+	evHuge, err := json.Marshal(goTestJSONEvent{
+		Action:  "output",
+		Package: "example.com/huge",
+		Test:    "TestNoise",
+		Output:  hugePayload + "\n",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evHuge) <= maxCapturedOutput+64*1024 {
+		t.Fatalf("expected encoded JSON line > %d bytes, got %d", maxCapturedOutput+64*1024, len(evHuge))
+	}
+
+	stream := strings.Join([]string{
+		`{"Action":"start","Package":"example.com/huge"}`,
+		`{"Action":"run","Package":"example.com/huge","Test":"TestNoise"}`,
+		string(evHuge),
+		`{"Action":"pass","Package":"example.com/huge","Test":"TestNoise"}`,
+		`{"Action":"run","Package":"example.com/huge","Test":"TestAfterHuge"}`,
+		`{"Action":"output","Package":"example.com/huge","Test":"TestAfterHuge","Output":"    huge_test.go:12: assertion after huge line\n"}`,
+		`{"Action":"output","Package":"example.com/huge","Test":"TestAfterHuge","Output":"--- FAIL: TestAfterHuge (0.00s)\n"}`,
+		`{"Action":"fail","Package":"example.com/huge","Test":"TestAfterHuge"}`,
+		`{"Action":"output","Package":"example.com/huge","Output":"FAIL\n"}`,
+		`{"Action":"fail","Package":"example.com/huge"}`,
+	}, "\n") + "\n"
+
+	parsed := parseGoTestJSONStream(stream)
+	if parsed.runCount != 2 || parsed.passCount != 1 || parsed.failCount != 1 || !parsed.allPackagesFinished {
+		t.Fatalf("unexpected parse result after oversized JSON line: %+v", parsed)
+	}
+	joined := strings.Join(parsed.failedOutput, "\n")
+	if !strings.Contains(joined, "assertion after huge line") || !strings.Contains(joined, "--- FAIL: TestAfterHuge") {
+		t.Fatalf("expected failure output after oversized JSON line, got:\n%s", joined)
+	}
+}
+
+func TestBuildGoTestArgvStripsManifestRunPreservesDashArgs(t *testing.T) {
+	prep := &Prepared{
+		WorkDir: t.TempDir(),
+		Manifest: &schema.TargetManifest{
+			Schema:  1,
+			Kind:    "deeprel-target",
+			Name:    "argv-strip-test",
+			Adapter: schema.TargetAdapterGoTest,
+			Command: []string{"go", "test", "-v", "-run", "^TestDefault$", "--run=^TestAlsoDefault$", "./...", "-args", "-run", "keep-binary-flag"},
+		},
+	}
+
+	got := buildGoTestArgv(prep, "", schema.Step{Op: "test", Key: "^TestSpecific$"}, nil)
+	joined := strings.Join(got, " ")
+	if !strings.Contains(joined, "-run ^TestSpecific$") {
+		t.Fatalf("expected explicit step -run ^TestSpecific$, got: %v", got)
+	}
+	if strings.Contains(joined, "^TestDefault$") || strings.Contains(joined, "^TestAlsoDefault$") {
+		t.Fatalf("expected manifest -run flags stripped before -args, got: %v", got)
+	}
+	if !strings.HasSuffix(joined, "-args -run keep-binary-flag") {
+		t.Fatalf("expected -args tail preserved verbatim, got: %v", got)
 	}
 }

@@ -1684,3 +1684,100 @@ func runObserve() int {
 		}
 	}
 }
+
+func TestClusterBindCollisionRetryWithStderrBannerAndStdoutBindError(t *testing.T) {
+	ctx := context.Background()
+	work := t.TempDir()
+
+	nodeSrc := `package main
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+)
+
+func main() {
+	stateDir := os.Getenv("DEEPREL_NODE_STATE_DIR")
+	peerAddr := os.Getenv("DEEPREL_NODE_ADDR")
+	marker := filepath.Join(stateDir, "first-attempt-seen")
+
+	fmt.Fprintln(os.Stderr, "starting cluster node daemon")
+	if _, err := os.Stat(marker); os.IsNotExist(err) {
+		_ = os.WriteFile(marker, []byte("1"), 0o644)
+		// Emit bind error on stdout while stderr is non-empty.
+		fmt.Fprintf(os.Stdout, "listen tcp %s: bind: address already in use\n", peerAddr)
+		os.Exit(1)
+	}
+
+	ln, err := net.Listen("tcp", peerAddr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "listen %s: %v\n", peerAddr, err)
+		os.Exit(1)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	<-sigCh
+}
+`
+	if err := os.WriteFile(filepath.Join(work, "go.mod"), []byte("module example.com/bindretrycluster\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "main.go"), []byte(nodeSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	m := &schema.TargetManifest{
+		Schema:  1,
+		Kind:    "deeprel-target",
+		Name:    "cluster-bind-retry-stdout",
+		Adapter: schema.TargetAdapterCluster,
+		WorkDir: work,
+		Build:   &schema.TargetBuildSpec{Cmd: []string{"go", "build", "-o", "${BIN}", "."}},
+		Command: []string{"${BIN}"},
+		Cluster: &schema.TargetClusterSpec{
+			NodeCount:      1,
+			ReadyMode:      "tcp",
+			ReadyTimeoutMS: 3000,
+		},
+		Oracle: &schema.OracleSpec{
+			Invariant:             oracle.InvariantTargetContract,
+			RequireFaultTriggered: true,
+		},
+	}
+	prep, err := target.Prepare(ctx, m, filepath.Join(work, "deeprel-target.json"))
+	if err != nil {
+		t.Fatalf("Prepare bind-retry cluster: %v", err)
+	}
+	defer prep.Close()
+
+	cas := &schema.Cassette{
+		Schema: 1,
+		Oracle: m.Oracle,
+		Steps: []schema.Step{
+			{Op: "start_cluster"},
+			{Op: "fault", Kind: "sigkill_node", Key: "node1"},
+			{Op: "start_node", Key: "node1"},
+		},
+	}
+	res := target.Execute(ctx, prep, cas, target.RunOptions{StepTimeout: 10 * time.Second})
+	v := oracle.Evaluate(target.EffectiveCassetteForOracle(cas, m), res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+	if v.Status != schema.StatusRefuted || v.ExitCode != schema.ExitPass {
+		t.Fatalf("expected bind collision on stdout with non-empty stderr to retry cleanly -> refuted/0, got %s/%d: %s (err=%v)",
+			v.Status, v.ExitCode, v.Summary, res.HarnessErr)
+	}
+}
