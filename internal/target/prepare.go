@@ -145,7 +145,7 @@ func Prepare(ctx context.Context, m *schema.TargetManifest, manifestPath string)
 			"WORKDIR": workDir,
 		}
 		argv := expandSlice(m.Build.Cmd, vars)
-		buildEnv := scrubbedBuildEnv(buildDir, m.PassEnv, isCargo)
+		buildEnv := scrubbedBuildEnv(buildDir, m.PassEnv, isCargo, m.CGO)
 		if _, err := runOfflineBuildCmd(ctx, cmdDir, argv, buildEnv, timeout); err != nil {
 			_ = os.RemoveAll(buildDir)
 			return nil, fmt.Errorf("build target %q failed: %w", m.Name, err)
@@ -188,7 +188,7 @@ func Prepare(ctx context.Context, m *schema.TargetManifest, manifestPath string)
 			}
 		}
 		argv := []string{"go", "test", "-c", "-buildvcs=false", "-o", binPath, pkg}
-		buildEnv := scrubbedBuildEnv(buildDir, m.PassEnv, false)
+		buildEnv := scrubbedBuildEnv(buildDir, m.PassEnv, false, m.CGO)
 		if _, err := runOfflineBuildCmd(ctx, workDir, argv, buildEnv, timeout); err != nil {
 			_ = os.RemoveAll(buildDir)
 			return nil, fmt.Errorf("compile go-test target %q (%s) failed: %w", m.Name, pkg, err)
@@ -225,7 +225,7 @@ func Prepare(ctx context.Context, m *schema.TargetManifest, manifestPath string)
 		if testTarget != "" {
 			argv = append(argv, "--test", testTarget)
 		}
-		buildEnv := scrubbedBuildEnv(buildDir, m.PassEnv, true)
+		buildEnv := scrubbedBuildEnv(buildDir, m.PassEnv, true, m.CGO)
 		stdout, err := runOfflineBuildCmd(ctx, workDir, argv, buildEnv, timeout)
 		if err != nil {
 			_ = os.RemoveAll(buildDir)
@@ -249,37 +249,50 @@ func Prepare(ctx context.Context, m *schema.TargetManifest, manifestPath string)
 	return p, nil
 }
 
-// EffectiveCassetteForOracle merges manifest default oracle settings when a cassette omits its oracle
-// (for example, minimal fault-cassette Schema 1 files containing only {"schema":1,"steps":[...]}).
+// EffectiveCassetteForOracle merges cassette oracle overrides onto manifest default oracle
+// settings so partial cassette oracle blocks (e.g. setting only invariant or
+// require_fault_triggered) preserve manifest oracle.assertions and other unset defaults
+// instead of shadowing or wiping them.
 func EffectiveCassetteForOracle(c *schema.Cassette, m *schema.TargetManifest) *schema.Cassette {
-	if c == nil {
-		return nil
-	}
-	if m == nil {
+	if c == nil || m == nil {
 		return c
 	}
-	if c.Oracle != nil {
-		if c.Oracle.Invariant != "" || m.Oracle == nil || m.Oracle.Invariant == "" {
-			return c
+	if c.Oracle == nil && m.Oracle == nil {
+		if c.Fixture == "" && m.Name != "" {
+			cp := *c
+			cp.Fixture = m.Name
+			return &cp
 		}
-		cp := *c
-		o := *c.Oracle
-		o.Invariant = m.Oracle.Invariant
-		cp.Oracle = &o
-		return &cp
-	}
-	if m.Oracle == nil {
 		return c
 	}
+
 	cp := *c
-	o := *m.Oracle
-	if m.Oracle.Assertions != nil {
-		o.Assertions = append([]schema.Assertion(nil), m.Oracle.Assertions...)
-	}
-	cp.Oracle = &o
 	if cp.Fixture == "" {
 		cp.Fixture = m.Name
 	}
+
+	var merged schema.OracleSpec
+	if m.Oracle != nil {
+		merged = *m.Oracle
+		if m.Oracle.Assertions != nil {
+			merged.Assertions = make([]schema.Assertion, len(m.Oracle.Assertions))
+			copy(merged.Assertions, m.Oracle.Assertions)
+		}
+	}
+	if c.Oracle != nil {
+		if c.Oracle.Invariant != "" {
+			merged.Invariant = c.Oracle.Invariant
+		}
+		if c.Oracle.RequireFaultTriggered || c.Oracle.RequireFaultTriggeredSet {
+			merged.RequireFaultTriggered = c.Oracle.RequireFaultTriggered
+			merged.RequireFaultTriggeredSet = true
+		}
+		if c.Oracle.Assertions != nil {
+			merged.Assertions = make([]schema.Assertion, len(c.Oracle.Assertions))
+			copy(merged.Assertions, c.Oracle.Assertions)
+		}
+	}
+	cp.Oracle = &merged
 	return &cp
 }
 
@@ -325,11 +338,14 @@ func runOfflineBuildCmd(ctx context.Context, dir string, argv, env []string, tim
 	return stdout.Bytes(), nil
 }
 
-func scrubbedBuildEnv(tmpDir string, passEnv []string, cargoBuild bool) []string {
+func scrubbedBuildEnv(tmpDir string, passEnv []string, cargoBuild bool, cgo bool) []string {
 	allow := []string{
 		"PATH", "HOME",
 		"GOCACHE", "GOPATH", "GOMODCACHE", "GOROOT", "GOOS", "GOARCH",
 		"CARGO_HOME", "RUSTUP_HOME", "CARGO_TARGET_DIR", "RUSTFLAGS", "RUSTUP_TOOLCHAIN",
+	}
+	if !cargoBuild && cgo {
+		allow = append(allow, "CC", "CXX", "CGO_CFLAGS", "CGO_CPPFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS")
 	}
 	envMap := make(map[string]string, len(allow)+len(passEnv)+6)
 	for _, k := range allow {
@@ -349,7 +365,11 @@ func scrubbedBuildEnv(tmpDir string, passEnv []string, cargoBuild bool) []string
 	envMap["CARGO_NET_OFFLINE"] = "true"
 	envMap["DEEPREL_NO_NETWORK"] = "1"
 	if !cargoBuild {
-		envMap["CGO_ENABLED"] = "0"
+		if cgo {
+			envMap["CGO_ENABLED"] = "1"
+		} else {
+			envMap["CGO_ENABLED"] = "0"
+		}
 	}
 
 	keys := make([]string, 0, len(envMap))

@@ -31,11 +31,14 @@ import (
 )
 
 const (
-	defaultReadyTimeout    = 5 * time.Second
-	defaultShutdownTimeout = 1500 * time.Millisecond
-	defaultControlledTO    = 250 * time.Millisecond
-	maxCapturedOutput      = 256 << 10
-	maxHTTPResponseBytes   = 1 << 20
+	defaultReadyTimeout           = 5 * time.Second
+	defaultShutdownTimeout        = 1500 * time.Millisecond
+	defaultControlledTO           = 250 * time.Millisecond
+	maxCapturedOutput             = 256 << 10
+	maxHTTPResponseBytes          = 1 << 20
+	maxFailedTestOutputLines      = 32
+	maxFailedTestOutputLineBytes  = 512
+	maxFailedTestOutputTotalBytes = 4096
 )
 
 // RunOptions configures a single isolated generic-target sandbox execution.
@@ -70,6 +73,8 @@ type runTracker struct {
 	testsPassed             int
 	testsFailed             int
 	failedTests             []string
+	failedTestOutput        []string
+	failedTestOutputBytes   int
 	ackedKeys               map[string]float64
 	inDoubtKeys             map[string]float64
 	hasAckedNumeric         bool
@@ -1315,10 +1320,15 @@ func runGoTestStep(
 	}
 
 	beforeOffset := fileSizeOrZero(faultEventsPath)
+	execDir := stateDir
 	env := buildTargetEnv(prepared, mode, vars, stateDir, runDir, homeDir, tmpDir, c.Seed, &st, "", faultEventsPath)
+	if isGoTestInvocation(argv) {
+		execDir = prepared.WorkDir
+		env = appendGoToolchainEnv(env, m.CGO)
+	}
 	sr, err := execManagedSubprocess(ctx, managedExecConfig{
 		Argv:    argv,
-		Dir:     stateDir,
+		Dir:     execDir,
 		Env:     env,
 		Timeout: stepTimeout,
 		Armed:   activeFault,
@@ -1334,10 +1344,14 @@ func runGoTestStep(
 	svcEv, svcHasEv := applyRecordedServiceFaultEvents(stepIdx, activeFault, sr, newRecs, tracker)
 
 	combined := sr.Stdout + "\n" + sr.Stderr
-	if detectUsageError(combined, sr.ExitCode) {
+	parsed := parseGoTestExecution(ctx, sr.Stdout, sr.Stderr)
+	if parsed.failedBuild != "" {
+		return schema.FaultEvent{}, false, fmt.Errorf("step %d (%s) go-test build failed (%s): %s", stepIdx, st.Op, parsed.failedBuild, trimPreview(combined))
+	}
+	if parsed.runCount == 0 && detectUsageError(combined, sr.ExitCode) {
 		return schema.FaultEvent{}, false, fmt.Errorf("step %d (%s) go-test flag/regexp error: %s", stepIdx, st.Op, trimPreview(combined))
 	}
-	if sig := detectCrashSignature(combined); sig != "" {
+	if sig := detectUnrecoveredGoTestCrash(parsed, sr.Stderr, sr.ExitCode); sig != "" {
 		faultActive := tracker.anyFaultTriggered || (activeFault != nil && sr.FaultTriggered) || (svcHasEv && svcEv.Triggered)
 		if !faultActive {
 			return schema.FaultEvent{}, false, fmt.Errorf("step %d (%s) go-test emitted crash/traceback (%s): %s", stepIdx, st.Op, sig, trimPreview(combined))
@@ -1445,7 +1459,6 @@ func runGoTestStep(
 		return ev, hasEv, fmt.Errorf("step %d (%s) go-test terminated unexpectedly by signal %v", stepIdx, st.Op, sr.Signal)
 	}
 
-	parsed := parseGoTestOutput(combined)
 	if parsed.noTests && parsed.runCount == 0 {
 		// Matched zero tests: leave stepsExecuted unchanged so oracle returns inconclusive (exit 3).
 		return ev, hasEv, nil
@@ -1455,6 +1468,7 @@ func runGoTestStep(
 	tracker.testsPassed += parsed.passCount
 	tracker.testsFailed += parsed.failCount
 	tracker.failedTests = append(tracker.failedTests, parsed.failedNames...)
+	appendFailedTestOutput(tracker, parsed.failedOutput)
 
 	if parsed.passCount+parsed.failCount > 0 {
 		tracker.stepsExecuted++
@@ -1463,7 +1477,7 @@ func runGoTestStep(
 
 	if sr.ExitCode != 0 {
 		if parsed.failCount > 0 {
-			// Deterministic Go test assertion failure (--- FAIL:) feeds cleanly into oracle confirmed (exit 1).
+			// Deterministic Go test assertion failure (structured fail event) feeds cleanly into oracle confirmed (exit 1).
 			return ev, hasEv, nil
 		}
 		if len(readOnlySet) > 0 && strings.Contains(strings.ToLower(combined), "permission denied") {
@@ -1489,34 +1503,535 @@ func runGoTestStep(
 }
 
 type goTestParseResult struct {
-	runCount    int
-	passCount   int
-	failCount   int
-	failedNames []string
-	noTests     bool
+	runCount            int
+	passCount           int
+	failCount           int
+	skipCount           int
+	failedNames         []string
+	failedOutput        []string
+	noTests             bool
+	allPackagesFinished bool
+	unfinishedCrashSig  string
+	postSummaryCrashSig string
+	anyCrashSig         string
+	failedBuild         string
+}
+
+type goTestCollectorKey struct {
+	pkg  string
+	test string
+}
+
+type goTestPackageState struct {
+	finished            bool
+	skipped             bool
+	passedAction        bool
+	preSummaryCrashSig  string
+	postSummaryCrashSig string
+	pkgLines            testLineCollector
+}
+
+type goTestJSONEvent struct {
+	Action      string  `json:"Action"`
+	Package     string  `json:"Package"`
+	ImportPath  string  `json:"ImportPath"`
+	Test        string  `json:"Test"`
+	Elapsed     float64 `json:"Elapsed"`
+	Output      string  `json:"Output"`
+	FailedBuild string  `json:"FailedBuild"`
+}
+
+type testLineCollector struct {
+	lines     []string
+	cur       strings.Builder
+	curCapped bool
+}
+
+func (c *testLineCollector) addChunk(chunk string) {
+	for len(chunk) > 0 {
+		nl := strings.IndexByte(chunk, '\n')
+		var part string
+		if nl >= 0 {
+			part = chunk[:nl]
+			chunk = chunk[nl+1:]
+		} else {
+			part = chunk
+			chunk = ""
+		}
+		if !c.curCapped {
+			rem := maxFailedTestOutputLineBytes - c.cur.Len()
+			if rem > 0 {
+				if len(part) > rem {
+					c.cur.WriteString(truncateUTF8Bytes(part, rem))
+					c.curCapped = true
+				} else {
+					c.cur.WriteString(part)
+				}
+			} else {
+				c.curCapped = true
+			}
+		}
+		if nl >= 0 {
+			c.flushLine()
+		}
+	}
+}
+
+func (c *testLineCollector) flushLine() {
+	if c.cur.Len() == 0 && !c.curCapped {
+		return
+	}
+	line := strings.TrimRight(c.cur.String(), "\r")
+	if c.curCapped {
+		line += "..."
+	}
+	c.cur.Reset()
+	c.curCapped = false
+	c.lines = append(c.lines, line)
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+func parseGoTestExecution(ctx context.Context, stdout, stderr string) goTestParseResult {
+	if looksLikeGoTestJSON(stdout) {
+		return parseGoTestJSONStream(stdout)
+	}
+	if strings.TrimSpace(stdout) != "" {
+		if converted, ok := convertGoTestToJSON(ctx, stdout); ok {
+			return parseGoTestJSONStream(converted)
+		}
+	}
+	return parseGoTestOutput(stdout + "\n" + stderr)
+}
+
+func forEachLine(s string, fn func(string) bool) {
+	r := bufio.NewReader(strings.NewReader(s))
+	for {
+		line, err := r.ReadString('\n')
+		if len(line) > 0 {
+			line = strings.TrimSuffix(line, "\n")
+			line = strings.TrimSuffix(line, "\r")
+			if !fn(line) {
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func looksLikeGoTestJSON(s string) bool {
+	found := false
+	isJSON := false
+	forEachLine(s, func(rawLine string) bool {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			return true
+		}
+		found = true
+		if line[0] != '{' {
+			return false
+		}
+		var ev goTestJSONEvent
+		isJSON = json.Unmarshal([]byte(line), &ev) == nil && ev.Action != ""
+		return false
+	})
+	return found && isJSON
+}
+
+func convertGoTestToJSON(ctx context.Context, rawStdout string) (string, bool) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		return "", false
+	}
+	convCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(convCtx, goBin, "tool", "test2json")
+	cmd.Stdin = strings.NewReader(rawStdout)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	if err := cmd.Run(); err != nil {
+		return "", false
+	}
+	if out.Len() == 0 {
+		return "", false
+	}
+	return out.String(), true
+}
+
+func parseGoTestJSONStream(raw string) goTestParseResult {
+	var res goTestParseResult
+	collectors := make(map[goTestCollectorKey]*testLineCollector)
+	collectorOrder := make([]goTestCollectorKey, 0)
+	pkgStates := make(map[string]*goTestPackageState)
+	pkgOrder := make([]string, 0)
+
+	getPkg := func(pkgName string) *goTestPackageState {
+		ps, ok := pkgStates[pkgName]
+		if !ok {
+			ps = &goTestPackageState{}
+			pkgStates[pkgName] = ps
+			pkgOrder = append(pkgOrder, pkgName)
+		}
+		return ps
+	}
+	getCollector := func(pkgName, testName string) *testLineCollector {
+		ps := getPkg(pkgName)
+		if testName == "" {
+			return &ps.pkgLines
+		}
+		k := goTestCollectorKey{pkg: pkgName, test: testName}
+		c, ok := collectors[k]
+		if !ok {
+			c = &testLineCollector{}
+			collectors[k] = c
+			collectorOrder = append(collectorOrder, k)
+		}
+		return c
+	}
+	recordCrashLine := func(ps *goTestPackageState, line string) {
+		sig := detectUnindentedCrashLine(line)
+		if sig == "" {
+			return
+		}
+		if ps.finished {
+			if ps.postSummaryCrashSig == "" {
+				ps.postSummaryCrashSig = sig
+			}
+		} else if ps.preSummaryCrashSig == "" {
+			ps.preSummaryCrashSig = sig
+		}
+	}
+
+	var rawFailed []string
+
+	forEachLine(raw, func(rawLine string) bool {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || line[0] != '{' {
+			return true
+		}
+		var ev goTestJSONEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			return true
+		}
+		if ev.FailedBuild != "" && res.failedBuild == "" {
+			res.failedBuild = ev.FailedBuild
+		}
+		// Go 1.24+ emits build-output / build-fail events with ImportPath and empty Package;
+		// handle them before getPkg so they never create a phantom "" package entry.
+		switch ev.Action {
+		case "build-output":
+			return true
+		case "build-fail":
+			if res.failedBuild == "" {
+				if ev.ImportPath != "" {
+					res.failedBuild = ev.ImportPath
+				} else {
+					res.failedBuild = "build-fail"
+				}
+			}
+			return true
+		}
+		if ev.ImportPath != "" && ev.Package == "" {
+			return true
+		}
+		ps := getPkg(ev.Package)
+		switch ev.Action {
+		case "run":
+			if ev.Test != "" {
+				res.runCount++
+			}
+		case "pass":
+			if ev.Test != "" {
+				res.passCount++
+				delete(collectors, goTestCollectorKey{pkg: ev.Package, test: ev.Test})
+			} else {
+				ps.passedAction = true
+			}
+		case "skip":
+			if ev.Test != "" {
+				res.skipCount++
+				delete(collectors, goTestCollectorKey{pkg: ev.Package, test: ev.Test})
+			} else {
+				ps.skipped = true
+			}
+		case "fail":
+			if ev.Test != "" {
+				res.failCount++
+				res.failedNames = append(res.failedNames, ev.Test)
+				k := goTestCollectorKey{pkg: ev.Package, test: ev.Test}
+				if c, ok := collectors[k]; ok {
+					prevLen := len(c.lines)
+					c.flushLine()
+					for _, l := range c.lines[prevLen:] {
+						recordCrashLine(ps, l)
+					}
+					rawFailed = append(rawFailed, selectBoundedFailedLines(c.lines, maxFailedTestOutputLines, maxFailedTestOutputTotalBytes)...)
+					delete(collectors, k)
+				}
+			}
+		case "output":
+			if ev.Test == "" {
+				if ev.Output == "PASS\n" || ev.Output == "FAIL\n" || ev.Output == "PASS\r\n" || ev.Output == "FAIL\r\n" {
+					prevLen := len(ps.pkgLines.lines)
+					ps.pkgLines.flushLine()
+					for _, l := range ps.pkgLines.lines[prevLen:] {
+						recordCrashLine(ps, l)
+					}
+					ps.finished = true
+					return true
+				}
+				if strings.Contains(ev.Output, "testing: warning: no tests to run") {
+					res.noTests = true
+				}
+			}
+			c := getCollector(ev.Package, ev.Test)
+			prevLen := len(c.lines)
+			c.addChunk(ev.Output)
+			for _, l := range c.lines[prevLen:] {
+				recordCrashLine(ps, l)
+			}
+		}
+		return true
+	})
+	res.failedOutput = selectBoundedFailedLines(rawFailed, maxFailedTestOutputLines, maxFailedTestOutputTotalBytes)
+
+	// Flush any remaining unfinished package/test output buffers deterministically
+	// (e.g. background goroutine panic before Action:fail or partial trailing line).
+	for _, pkgName := range pkgOrder {
+		ps := pkgStates[pkgName]
+		prevLen := len(ps.pkgLines.lines)
+		ps.pkgLines.flushLine()
+		for _, l := range ps.pkgLines.lines[prevLen:] {
+			recordCrashLine(ps, l)
+		}
+	}
+	for _, k := range collectorOrder {
+		c, ok := collectors[k]
+		if !ok {
+			continue
+		}
+		ps := getPkg(k.pkg)
+		prevLen := len(c.lines)
+		c.flushLine()
+		for _, l := range c.lines[prevLen:] {
+			recordCrashLine(ps, l)
+		}
+	}
+
+	res.allPackagesFinished = len(pkgOrder) > 0
+	for _, pkgName := range pkgOrder {
+		ps := pkgStates[pkgName]
+		if ps.postSummaryCrashSig != "" {
+			if res.postSummaryCrashSig == "" {
+				res.postSummaryCrashSig = ps.postSummaryCrashSig
+			}
+			if res.anyCrashSig == "" {
+				res.anyCrashSig = ps.postSummaryCrashSig
+			}
+		}
+		if ps.preSummaryCrashSig != "" {
+			if !ps.finished && res.unfinishedCrashSig == "" {
+				res.unfinishedCrashSig = ps.preSummaryCrashSig
+			}
+			if res.anyCrashSig == "" {
+				res.anyCrashSig = ps.preSummaryCrashSig
+			}
+		}
+		if !ps.finished && !ps.skipped && !ps.passedAction {
+			res.allPackagesFinished = false
+		}
+	}
+
+	return res
+}
+
+func detectUnindentedCrashLine(line string) string {
+	if line == "" || line[0] == ' ' || line[0] == '\t' {
+		return ""
+	}
+	return detectCrashSignature(line)
+}
+
+func detectUnrecoveredGoTestCrash(parsed goTestParseResult, stderr string, exitCode int) string {
+	// Any unindented crash after PASS/FAIL (e.g. TestMain panic after m.Run) or in a
+	// package that never emitted a clean PASS/FAIL summary is always an unrecovered crash.
+	if parsed.postSummaryCrashSig != "" {
+		return parsed.postSummaryCrashSig
+	}
+	if parsed.unfinishedCrashSig != "" {
+		return parsed.unfinishedCrashSig
+	}
+	// When every executed package printed its clean PASS/FAIL summary and exited 0 or 1,
+	// the Go runtime did not abort with an unrecovered panic or fatal error.
+	if parsed.allPackagesFinished && (exitCode == 0 || exitCode == 1) {
+		return ""
+	}
+	if sig := detectCrashSignature(stderr); sig != "" {
+		return sig
+	}
+	if parsed.anyCrashSig != "" {
+		return parsed.anyCrashSig
+	}
+	return ""
+}
+
+func selectBoundedFailedLines(lines []string, maxLines, maxBytes int) []string {
+	if maxLines <= 0 || maxBytes <= 0 || len(lines) == 0 {
+		return nil
+	}
+	filtered := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" ||
+			strings.HasPrefix(trimmed, "=== RUN") ||
+			strings.HasPrefix(trimmed, "=== PAUSE") ||
+			strings.HasPrefix(trimmed, "=== CONT") ||
+			strings.HasPrefix(trimmed, "=== NAME") {
+			continue
+		}
+		filtered = append(filtered, trimmed)
+	}
+	if len(filtered) == 0 {
+		return nil
+	}
+	start := len(filtered)
+	totalBytes := 0
+	count := 0
+	for i := len(filtered) - 1; i >= 0 && count < maxLines; i-- {
+		l := filtered[i]
+		if totalBytes+len(l) > maxBytes {
+			if count == 0 {
+				if maxBytes >= 16 {
+					filtered[i] = truncateUTF8Bytes(l, maxBytes-3) + "..."
+				} else {
+					filtered[i] = truncateUTF8Bytes(l, maxBytes)
+				}
+				start = i
+				count = 1
+			}
+			break
+		}
+		totalBytes += len(l)
+		count++
+		start = i
+	}
+	out := make([]string, count)
+	copy(out, filtered[start:start+count])
+	return out
+}
+
+func appendFailedTestOutput(tracker *runTracker, lines []string) {
+	for _, line := range lines {
+		if len(tracker.failedTestOutput) >= maxFailedTestOutputLines {
+			return
+		}
+		if tracker.failedTestOutputBytes+len(line) > maxFailedTestOutputTotalBytes {
+			rem := maxFailedTestOutputTotalBytes - tracker.failedTestOutputBytes
+			if rem < 16 {
+				return
+			}
+			line = truncateUTF8Bytes(line, rem-3) + "..."
+		}
+		tracker.failedTestOutput = append(tracker.failedTestOutput, line)
+		tracker.failedTestOutputBytes += len(line)
+	}
 }
 
 func parseGoTestOutput(out string) goTestParseResult {
 	var res goTestParseResult
-	sc := bufio.NewScanner(strings.NewReader(out))
-	sc.Buffer(make([]byte, 0, 64*1024), maxCapturedOutput+1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+	var curTest string
+	var finished bool
+	var preSummaryCrashSig string
+	collectors := make(map[string]*testLineCollector)
+	var rawFailed []string
+	forEachLine(out, func(text string) bool {
+		rawLine := strings.TrimPrefix(text, "\x16")
+		line := strings.TrimSpace(rawLine)
 		switch {
+		case rawLine == "PASS" || rawLine == "FAIL":
+			finished = true
+			curTest = ""
 		case strings.HasPrefix(line, "=== RUN"):
 			res.runCount++
+			fields := strings.Fields(strings.TrimPrefix(line, "=== RUN"))
+			if len(fields) > 0 {
+				curTest = fields[0]
+				collectors[curTest] = &testLineCollector{}
+			}
+		case strings.HasPrefix(line, "=== NAME"):
+			fields := strings.Fields(strings.TrimPrefix(line, "=== NAME"))
+			if len(fields) > 0 {
+				curTest = fields[0]
+			} else {
+				curTest = ""
+			}
 		case strings.HasPrefix(line, "--- PASS:"):
 			res.passCount++
+			fields := strings.Fields(strings.TrimPrefix(line, "--- PASS:"))
+			if len(fields) > 0 {
+				delete(collectors, fields[0])
+			}
+		case strings.HasPrefix(line, "--- SKIP:"):
+			res.skipCount++
+			fields := strings.Fields(strings.TrimPrefix(line, "--- SKIP:"))
+			if len(fields) > 0 {
+				delete(collectors, fields[0])
+			}
 		case strings.HasPrefix(line, "--- FAIL:"):
 			res.failCount++
 			fields := strings.Fields(strings.TrimPrefix(line, "--- FAIL:"))
 			if len(fields) > 0 {
-				res.failedNames = append(res.failedNames, fields[0])
+				name := fields[0]
+				res.failedNames = append(res.failedNames, name)
+				if c, ok := collectors[name]; ok {
+					c.flushLine()
+					rawFailed = append(rawFailed, selectBoundedFailedLines(c.lines, maxFailedTestOutputLines, maxFailedTestOutputTotalBytes)...)
+					delete(collectors, name)
+				}
 			}
+			rawFailed = append(rawFailed, line)
 		case strings.Contains(line, "testing: warning: no tests to run"):
 			res.noTests = true
+		default:
+			if sig := detectUnindentedCrashLine(rawLine); sig != "" {
+				if finished {
+					if res.postSummaryCrashSig == "" {
+						res.postSummaryCrashSig = sig
+					}
+				} else if preSummaryCrashSig == "" {
+					preSummaryCrashSig = sig
+				}
+				if res.anyCrashSig == "" {
+					res.anyCrashSig = sig
+				}
+			}
+			if curTest != "" {
+				if c, ok := collectors[curTest]; ok {
+					c.addChunk(rawLine + "\n")
+				}
+			}
 		}
+		return true
+	})
+	res.allPackagesFinished = finished
+	if !finished && preSummaryCrashSig != "" {
+		res.unfinishedCrashSig = preSummaryCrashSig
 	}
+	res.failedOutput = selectBoundedFailedLines(rawFailed, maxFailedTestOutputLines, maxFailedTestOutputTotalBytes)
 	return res
 }
 
@@ -2349,6 +2864,13 @@ func buildObservation(
 		}
 		facts["failed_tests"] = arr
 	}
+	if len(tracker.failedTestOutput) > 0 {
+		arr := make([]any, len(tracker.failedTestOutput))
+		for i, line := range tracker.failedTestOutput {
+			arr[i] = line
+		}
+		facts["failed_test_output"] = arr
+	}
 
 	obs := &schema.Observation{
 		Schema:    schema.SchemaVersion1,
@@ -2798,6 +3320,99 @@ func buildCLIArgv(prepared *Prepared, mode string, st schema.Step, vars map[stri
 	return argv
 }
 
+func isGoTestInvocation(argv []string) bool {
+	if len(argv) < 2 {
+		return false
+	}
+	bin := filepath.Base(argv[0])
+	return (bin == "go" || bin == "go.exe") && argv[1] == "test"
+}
+
+func appendGoToolchainEnv(base []string, cgo bool) []string {
+	existing := make(map[string]struct{}, len(base))
+	for _, kv := range base {
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			existing[k] = struct{}{}
+		}
+	}
+	allow := []string{"GOCACHE", "GOPATH", "GOMODCACHE", "GOROOT", "GOOS", "GOARCH"}
+	if cgo {
+		allow = append(allow, "CC", "CXX", "CGO_CFLAGS", "CGO_CPPFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS")
+	}
+	extra := make(map[string]string, len(allow)+3)
+	for _, k := range allow {
+		if _, set := existing[k]; set {
+			continue
+		}
+		if v, ok := os.LookupEnv(k); ok {
+			extra[k] = v
+		}
+	}
+	extra["GOPROXY"] = "off"
+	extra["GOSUMDB"] = "off"
+	if cgo {
+		extra["CGO_ENABLED"] = "1"
+	} else {
+		extra["CGO_ENABLED"] = "0"
+	}
+	return mergeEnvSlice(base, extra)
+}
+
+func hasAnyFlag(argv []string, names ...string) bool {
+	for _, tok := range argv {
+		if tok == "--" || tok == "-args" {
+			break
+		}
+		for _, name := range names {
+			if tok == name || strings.HasPrefix(tok, name+"=") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func stripFlagArgs(argv []string, stopTokens []string, names ...string) []string {
+	out := make([]string, 0, len(argv))
+	for i := 0; i < len(argv); i++ {
+		tok := argv[i]
+		stop := false
+		for _, st := range stopTokens {
+			if tok == st {
+				stop = true
+				break
+			}
+		}
+		if stop {
+			out = append(out, argv[i:]...)
+			break
+		}
+		matchedEq := false
+		matchedVal := false
+		for _, name := range names {
+			if tok == name {
+				matchedVal = true
+				break
+			}
+			if strings.HasPrefix(tok, name+"=") {
+				matchedEq = true
+				break
+			}
+		}
+		if matchedEq {
+			continue
+		}
+		if matchedVal {
+			if i+1 < len(argv) {
+				i++
+			}
+			continue
+		}
+		out = append(out, tok)
+	}
+	return out
+}
+
 func buildGoTestArgv(prepared *Prepared, mode string, st schema.Step, vars map[string]string) []string {
 	m := prepared.Manifest
 	var base []string
@@ -2811,6 +3426,64 @@ func buildGoTestArgv(prepared *Prepared, mode string, st schema.Step, vars map[s
 	}
 	base[0] = resolveCommandBinary(base[0], prepared.WorkDir)
 
+	if isGoTestInvocation(base) {
+		var extra []string
+		tail := base[2:]
+		if !hasAnyFlag(tail, "-json", "--json") {
+			extra = append(extra, "-json")
+		}
+		explicitRun := false
+		if tpl, ok := m.StepTemplates[st.Op]; ok && tpl.Args != nil {
+			tail = append(tail, expandSlice(tpl.Args, vars)...)
+		} else if tpl, ok := m.StepTemplates["*"]; ok && tpl.Args != nil {
+			tail = append(tail, expandSlice(tpl.Args, vars)...)
+		} else {
+			if !hasAnyFlag(tail, "-count", "--count", "-test.count", "--test.count") {
+				extra = append(extra, "-count=1")
+			}
+			pattern := "^Test"
+			if m.GoTest != nil && strings.TrimSpace(m.GoTest.TestPattern) != "" {
+				pattern = m.GoTest.TestPattern
+			}
+			if st.Key != "" {
+				pattern = st.Key
+				explicitRun = true
+			} else if runArg := strings.TrimSpace(st.Args["run"]); runArg != "" {
+				pattern = runArg
+				explicitRun = true
+			}
+			if explicitRun {
+				tail = stripFlagArgs(tail, []string{"-args", "--"}, "-run", "--run", "-test.run", "--test.run")
+				extra = append(extra, "-run", pattern)
+			} else if !hasAnyFlag(tail, "-run", "--run", "-test.run", "--test.run") {
+				extra = append(extra, "-run", pattern)
+			}
+		}
+		out := make([]string, 0, 2+len(extra)+len(tail))
+		out = append(out, base[:2]...)
+		out = append(out, extra...)
+		out = append(out, tail...)
+		base = out
+		if len(m.Args) > 0 {
+			mArgs := expandSlice(m.Args, vars)
+			if explicitRun {
+				mArgs = stripFlagArgs(mArgs, []string{"-args", "--"}, "-run", "--run", "-test.run", "--test.run")
+			}
+			base = append(base, mArgs...)
+		}
+		if mode != "" {
+			if ov, ok := m.Modes[mode]; ok && len(ov.Args) > 0 {
+				ovArgs := expandSlice(ov.Args, vars)
+				if explicitRun {
+					ovArgs = stripFlagArgs(ovArgs, []string{"-args", "--"}, "-run", "--run", "-test.run", "--test.run")
+				}
+				base = append(base, ovArgs...)
+			}
+		}
+		return base
+	}
+
+	explicitRun := false
 	if tpl, ok := m.StepTemplates[st.Op]; ok && tpl.Args != nil {
 		base = append(base, expandSlice(tpl.Args, vars)...)
 	} else if tpl, ok := m.StepTemplates["*"]; ok && tpl.Args != nil {
@@ -2822,17 +3495,31 @@ func buildGoTestArgv(prepared *Prepared, mode string, st schema.Step, vars map[s
 		}
 		if st.Key != "" {
 			pattern = st.Key
+			explicitRun = true
 		} else if runArg := strings.TrimSpace(st.Args["run"]); runArg != "" {
 			pattern = runArg
+			explicitRun = true
 		}
-		base = append(base, "-test.v", "-test.count=1", "-test.run", pattern)
+		if explicitRun && len(base) > 1 {
+			stripped := stripFlagArgs(base[1:], []string{"--"}, "-test.run", "--test.run")
+			base = append(base[:1:1], stripped...)
+		}
+		base = append(base, "-test.v=test2json", "-test.count=1", "-test.run", pattern)
 	}
 	if len(m.Args) > 0 {
-		base = append(base, expandSlice(m.Args, vars)...)
+		mArgs := expandSlice(m.Args, vars)
+		if explicitRun {
+			mArgs = stripFlagArgs(mArgs, []string{"--"}, "-test.run", "--test.run")
+		}
+		base = append(base, mArgs...)
 	}
 	if mode != "" {
 		if ov, ok := m.Modes[mode]; ok && len(ov.Args) > 0 {
-			base = append(base, expandSlice(ov.Args, vars)...)
+			ovArgs := expandSlice(ov.Args, vars)
+			if explicitRun {
+				ovArgs = stripFlagArgs(ovArgs, []string{"--"}, "-test.run", "--test.run")
+			}
+			base = append(base, ovArgs...)
 		}
 	}
 	return base
@@ -3142,6 +3829,9 @@ func buildTargetEnv(
 		}
 	}
 	m := prepared.Manifest
+	if m.CGO {
+		envMap["CGO_ENABLED"] = "1"
+	}
 	for _, passName := range m.PassEnv {
 		if val, ok := os.LookupEnv(passName); ok {
 			envMap[passName] = val

@@ -83,7 +83,7 @@ Usage:
   deeprel scan        [--target DIR|FILE] [--include PATTERN ...] [--max-files N] [--include-generated] [--provider none|mock|openai|cli] [--scanner-cmd CMD] [--out FILE] [--json]
   deeprel init-target [--repo DIR] [--kind auto|cli|http|go-test|rust-test|cluster] [--out DIR] [--cmd CMD] [--step-cmd CMD] [--nodes N] [--client-ports] [--service-faults] [--health-url URL] [--state-files SPEC ...] [--json]
   deeprel verify      (--cassette FILE | --scan FILE [--candidate ID]) [--target DIR|BIN|MANIFEST] [--mode buggy|fixed] [--out FILE] [--json]
-  deeprel shrink      --cassette FILE [--target DIR|BIN|MANIFEST] [--mode buggy|fixed] [--max-iters N] [--out FILE] [--export-schema1 FILE] [--json]
+  deeprel shrink      --cassette FILE [--target DIR|BIN|MANIFEST] [--mode buggy|fixed] [--max-iters N] [--pin-rules=true|false] [--out FILE] [--export-schema1 FILE] [--json]
   deeprel replay      --cassette FILE [--target DIR|BIN|MANIFEST] [--mode buggy|fixed] [--emit-test FILE] [--test-lang auto|go|rust|rust-tokio] [--export-schema1 FILE] [--out FILE] [--json]
   deeprel fix         --target DIR --cassette FILE [--provider mock|openai|cli] [--max-iters N] [--dry-run] [--out FILE] [--json]
   deeprel report      [--scan FILE] [--verdict FILE ...] [--fix FILE] [--out FILE] [--json]
@@ -229,7 +229,7 @@ func cmdInitTarget(ctx context.Context, args []string, stdout, stderr io.Writer)
 	fs.SetOutput(stderr)
 	repoDir := fs.String("repo", ".", "target repository directory to inspect")
 	kind := fs.String("kind", "auto", "target adapter kind: auto, cli, http, go-test, rust-test, or cluster")
-	name := fs.String("name", "", "target name (defaults to repository directory name)")
+	name := fs.String("name", "", "target name (defaults to Cargo.toml/go.mod package name or repository directory name)")
 	outDir := fs.String("out", "", "output directory for scaffolded manifest and cassettes (defaults to <repo>/.deeprel)")
 	cmdStr := fs.String("cmd", "", "explicit target command argv (quoted tokens, no shell)")
 	buildCmdStr := fs.String("build-cmd", "", "optional offline build command argv (quoted tokens, no shell)")
@@ -439,6 +439,7 @@ func cmdShrink(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	targetFlag := fs.String("target", "", "target Go package directory, executable binary, or deeprel-target.json manifest")
 	modeFlag := fs.String("mode", "", "target mode override (e.g. buggy or fixed)")
 	maxIters := fs.Int("max-iters", shrink.DefaultMaxEvaluations, "maximum deterministic shrink evaluations")
+	pinRules := fs.Bool("pin-rules", true, "pin initial failing violation rules during shrinking so setup steps cannot be swapped for unrelated failures")
 	timeoutFlag := fs.Duration("timeout", sandbox.DefaultStepTimeout, "per-step subprocess timeout")
 	outFile := fs.String("out", "", "path to write shrunk Cassette v1 JSON")
 	exportS1 := fs.String("export-schema1", "", "optional path to export minimal fault-cassette Schema 1 JSON")
@@ -475,7 +476,10 @@ func cmdShrink(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		return runner.Evaluate(evalCtx, &cand, *modeFlag, *timeoutFlag)
 	}
 
-	sres, err := shrink.Minimize(ctx, c, eval, shrink.Options{MaxEvaluations: *maxIters})
+	sres, err := shrink.Minimize(ctx, c, eval, shrink.Options{
+		MaxEvaluations:     *maxIters,
+		DisableRulePinning: !*pinRules,
+	})
 	if err != nil {
 		return emitErrorVerdict(stdout, stderr, *asJSON, "", err)
 	}

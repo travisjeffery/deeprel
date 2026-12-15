@@ -64,10 +64,11 @@ type TargetRustTestSpec struct {
 
 // TargetClusterNodeSpec declares an explicit cluster member ID and optional per-node command/args/env overrides.
 type TargetClusterNodeSpec struct {
-	ID      string            `json:"id"`
-	Command []string          `json:"command,omitempty"`
-	Args    []string          `json:"args,omitempty"`
-	Env     map[string]string `json:"env,omitempty"`
+	ID         string            `json:"id"`
+	Command    []string          `json:"command,omitempty"`
+	Args       []string          `json:"args,omitempty"`
+	Env        map[string]string `json:"env,omitempty"`
+	ClientPort *bool             `json:"client_port,omitempty"`
 }
 
 // TargetClusterSpec configures a declarative multi-node daemon cluster with a built-in L4 TCP chaos proxy.
@@ -77,6 +78,7 @@ type TargetClusterSpec struct {
 	ReadyTimeoutMS    int                     `json:"ready_timeout_ms,omitempty"`
 	ShutdownTimeoutMS int                     `json:"shutdown_timeout_ms,omitempty"`
 	ClientPorts       bool                    `json:"client_ports,omitempty"`
+	InboundProxy      bool                    `json:"inbound_proxy,omitempty"`
 	StepCmd           []string                `json:"step_cmd,omitempty"`
 	ReadyMode         string                  `json:"ready_mode,omitempty"`  // tcp (default) | http
 	HealthPath        string                  `json:"health_path,omitempty"` // used when ready_mode == "http"
@@ -135,6 +137,7 @@ type TargetManifest struct {
 	Name          string                        `json:"name"`
 	Adapter       string                        `json:"adapter"` // cli | http | go-test | rust-test | cluster
 	WorkDir       string                        `json:"workdir,omitempty"`
+	CGO           bool                          `json:"cgo,omitempty"`
 	Build         *TargetBuildSpec              `json:"build,omitempty"`
 	Command       []string                      `json:"command,omitempty"`
 	Args          []string                      `json:"args,omitempty"`
@@ -177,6 +180,7 @@ var (
 		"name":           {},
 		"adapter":        {},
 		"workdir":        {},
+		"cgo":            {},
 		"build":          {},
 		"command":        {},
 		"args":           {},
@@ -232,15 +236,17 @@ var (
 		"ready_timeout_ms":    {},
 		"shutdown_timeout_ms": {},
 		"client_ports":        {},
+		"inbound_proxy":       {},
 		"step_cmd":            {},
 		"ready_mode":          {},
 		"health_path":         {},
 	}
 	allowedTargetClusterNodeKeys = map[string]struct{}{
-		"id":      {},
-		"command": {},
-		"args":    {},
-		"env":     {},
+		"id":          {},
+		"command":     {},
+		"args":        {},
+		"env":         {},
+		"client_port": {},
 	}
 	allowedTargetStateFileKeys = map[string]struct{}{
 		"path":             {},
@@ -308,6 +314,9 @@ func ParseTargetManifest(raw []byte) (*TargetManifest, error) {
 		return nil, err
 	}
 	if m.WorkDir, _, err = optionalString(obj, "workdir"); err != nil {
+		return nil, err
+	}
+	if m.CGO, _, err = optionalBool(obj, "cgo"); err != nil {
 		return nil, err
 	}
 	if m.Command, err = optionalStringSlice(obj, "command"); err != nil {
@@ -486,6 +495,9 @@ func ParseTargetManifest(raw []byte) (*TargetManifest, error) {
 		if cs.ClientPorts, _, err = optionalBool(cObj, "client_ports"); err != nil {
 			return nil, err
 		}
+		if cs.InboundProxy, _, err = optionalBool(cObj, "inbound_proxy"); err != nil {
+			return nil, err
+		}
 		if cs.StepCmd, err = optionalStringSlice(cObj, "step_cmd"); err != nil {
 			return nil, err
 		}
@@ -521,6 +533,11 @@ func ParseTargetManifest(raw []byte) (*TargetManifest, error) {
 				}
 				if ns.Env, err = optionalStringMap(nObj, "env"); err != nil {
 					return nil, err
+				}
+				if cpVal, present, err := optionalBool(nObj, "client_port"); err != nil {
+					return nil, err
+				} else if present {
+					ns.ClientPort = &cpVal
 				}
 				cs.Nodes = append(cs.Nodes, ns)
 			}

@@ -1,6 +1,7 @@
 package target
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -65,6 +66,7 @@ type goPkgInfo struct {
 
 type repoDetection struct {
 	hasGoMod      bool
+	goModuleBase  string
 	pkgs          map[string]*goPkgInfo
 	goMainHTTPPkg string
 	goMainCLIPkg  string
@@ -119,9 +121,6 @@ func Init(_ context.Context, opts InitOptions) (*schema.InitTargetReport, error)
 	}
 
 	name := strings.TrimSpace(opts.Name)
-	if name == "" {
-		name = sanitizeTargetName(filepath.Base(absRepo))
-	}
 
 	stateFiles, err := ParseStateFileSpecs(opts.StateFiles, opts.UniqueKeyField, opts.BalanceField)
 	if err != nil {
@@ -204,6 +203,10 @@ func Init(_ context.Context, opts InitOptions) (*schema.InitTargetReport, error)
 		}
 	} else {
 		detectedFrom = "flag:kind"
+	}
+
+	if name == "" {
+		name = deriveTargetName(absRepo, det, kind, detectedFrom)
 	}
 
 	workDir := absRepo
@@ -916,6 +919,7 @@ func detectRepo(repoDir string) repoDetection {
 	}
 	if _, err := os.Stat(filepath.Join(repoDir, "go.mod")); err == nil {
 		det.hasGoMod = true
+		det.goModuleBase = detectGoModuleBase(repoDir)
 	}
 
 	pkgs := det.pkgs
@@ -1240,7 +1244,89 @@ func SplitArgv(raw string) ([]string, error) {
 	return args, nil
 }
 
+func deriveTargetName(absRepo string, det repoDetection, kind, detectedFrom string) string {
+	preferCargo := kind == schema.TargetAdapterRustTest || strings.HasPrefix(detectedFrom, "cargo-")
+	var candidates []string
+	if preferCargo {
+		if det.cargo.rootPackageName != "" {
+			candidates = append(candidates, det.cargo.rootPackageName)
+		}
+		if det.goModuleBase != "" {
+			candidates = append(candidates, det.goModuleBase)
+		}
+	} else {
+		if det.goModuleBase != "" {
+			candidates = append(candidates, det.goModuleBase)
+		}
+		if det.cargo.rootPackageName != "" {
+			candidates = append(candidates, det.cargo.rootPackageName)
+		}
+	}
+	for _, raw := range candidates {
+		if sanitized := sanitizeTargetNameNonEmpty(raw); sanitized != "" {
+			return sanitized
+		}
+	}
+	return sanitizeTargetName(filepath.Base(absRepo))
+}
+
+func detectGoModuleBase(repoDir string) string {
+	raw, err := schema.ReadFileBounded(filepath.Join(repoDir, "go.mod"), maxDetectFileBytes)
+	if err != nil {
+		return ""
+	}
+	sc := bufio.NewScanner(bytes.NewReader(raw))
+	for sc.Scan() {
+		line := sc.Text()
+		if idx := strings.Index(line, "//"); idx >= 0 {
+			line = line[:idx]
+		}
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "module") {
+			continue
+		}
+		rest := line[len("module"):]
+		if rest == "" || (rest[0] != ' ' && rest[0] != '\t') {
+			continue
+		}
+		modPath := strings.TrimSpace(rest)
+		if len(modPath) >= 2 && (modPath[0] == '"' || modPath[0] == '`') {
+			if unq, uErr := strconv.Unquote(modPath); uErr == nil {
+				modPath = unq
+			} else {
+				modPath = strings.Trim(modPath, "\"`")
+			}
+		}
+		modPath = strings.Trim(strings.TrimSpace(modPath), "/")
+		if modPath == "" {
+			return ""
+		}
+		parts := strings.Split(modPath, "/")
+		base := parts[len(parts)-1]
+		if len(parts) >= 2 && isGoMajorVersionSegment(base) {
+			base = parts[len(parts)-2]
+		}
+		return base
+	}
+	return ""
+}
+
+func isGoMajorVersionSegment(seg string) bool {
+	if len(seg) < 2 || seg[0] != 'v' || seg[1] == '0' {
+		return false
+	}
+	n, err := strconv.Atoi(seg[1:])
+	return err == nil && n >= 2
+}
+
 func sanitizeTargetName(raw string) string {
+	if s := sanitizeTargetNameNonEmpty(raw); s != "" {
+		return s
+	}
+	return "target"
+}
+
+func sanitizeTargetNameNonEmpty(raw string) string {
 	var b strings.Builder
 	for _, r := range strings.ToLower(raw) {
 		switch {
@@ -1250,11 +1336,7 @@ func sanitizeTargetName(raw string) string {
 			b.WriteByte('-')
 		}
 	}
-	s := strings.Trim(b.String(), "-_")
-	if s == "" {
-		return "target"
-	}
-	return s
+	return strings.Trim(b.String(), "-_")
 }
 
 func normalizeCleanRelPkg(p string) string {

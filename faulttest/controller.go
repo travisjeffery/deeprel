@@ -194,6 +194,10 @@ func (c *Controller) IsArmed(kind string) bool {
 // target must contain spec.At case-insensitively or match it as a URL path prefix).
 // If matched, consumes one trigger from spec.Count (when Count > 0) and returns the spec.
 func (c *Controller) Consume(kind, target string) (ArmedSpec, bool) {
+	return c.consumeMatching(kind, target, nil)
+}
+
+func (c *Controller) consumeMatching(kind, target string, match func(ArmedSpec) bool) (ArmedSpec, bool) {
 	if c == nil {
 		return ArmedSpec{}, false
 	}
@@ -207,6 +211,9 @@ func (c *Controller) Consume(kind, target string) (ArmedSpec, bool) {
 			continue
 		}
 		if !targetMatchesAt(target, e.spec.At) {
+			continue
+		}
+		if match != nil && !match(e.spec) {
 			continue
 		}
 		e.used++

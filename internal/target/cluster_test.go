@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -1150,5 +1151,633 @@ esac
 	}
 	if !foundPipe {
 		t.Fatalf("expected triggered closed_pipe FaultEvent in FaultsApplied, got %+v", pipeRes.FaultsApplied)
+	}
+}
+
+func TestClusterPerNodeClientPortOptOutAndClearReadinessErrors(t *testing.T) {
+	ctx := context.Background()
+	work := t.TempDir()
+
+	nodeSrc := `package main
+
+import (
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+)
+
+func main() {
+	nodeID := os.Getenv("DEEPREL_NODE_ID")
+	peerAddr := os.Getenv("DEEPREL_NODE_ADDR")
+	clientAddr := os.Getenv("DEEPREL_CLIENT_ADDR")
+	stateDir := os.Getenv("DEEPREL_NODE_STATE_DIR")
+
+	_ = os.WriteFile(filepath.Join(stateDir, "client_addr.txt"), []byte(clientAddr), 0o644)
+
+	if os.Getenv("FAIL_PEER") == "1" && nodeID == "node1" {
+		// Deliberately do not bind peer_addr.
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+		<-sigCh
+		return
+	}
+
+	if os.Getenv("FAIL_HTTP") == "1" && nodeID == "node1" {
+		ln, err := net.Listen("tcp", peerAddr)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "listen http: %v\n", err)
+			os.Exit(1)
+		}
+		defer ln.Close()
+		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "not ready", http.StatusServiceUnavailable)
+		})}
+		go func() { _ = srv.Serve(ln) }()
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+		<-sigCh
+		_ = srv.Close()
+		return
+	}
+
+	peerLn, err := net.Listen("tcp", peerAddr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "listen peer %s: %v\n", peerAddr, err)
+		os.Exit(1)
+	}
+	defer peerLn.Close()
+	go func() {
+		for {
+			c, err := peerLn.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	if clientAddr != "" && clientAddr != peerAddr && !(os.Getenv("FAIL_CLIENT") == "1" && nodeID == "node1") {
+		clientLn, err := net.Listen("tcp", clientAddr)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "listen client %s: %v\n", clientAddr, err)
+			os.Exit(1)
+		}
+		defer clientLn.Close()
+		go func() {
+			for {
+				c, err := clientLn.Accept()
+				if err != nil {
+					return
+				}
+				_ = c.Close()
+			}
+		}()
+	}
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	<-sigCh
+}
+`
+	if err := os.WriteFile(filepath.Join(work, "go.mod"), []byte("module example.com/clientportcluster\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "main.go"), []byte(nodeSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stepScript := filepath.Join(work, "verify_client_ports.sh")
+	stepSrc := `#!/bin/sh
+set -eu
+if [ -z "${DEEPREL_CLIENT_ADDR_NODE1:-}" ] || [ "$DEEPREL_CLIENT_ADDR_NODE1" = "$DEEPREL_NODE_ADDR_NODE1" ]; then
+  echo "expected node1 to have a distinct client port (node=$DEEPREL_NODE_ADDR_NODE1 client=$DEEPREL_CLIENT_ADDR_NODE1)" >&2
+  exit 1
+fi
+if [ "$DEEPREL_CLIENT_ADDR_MOCK" != "$DEEPREL_NODE_ADDR_MOCK" ]; then
+  echo "expected mock node with client_port:false to not allocate a separate client port (node=$DEEPREL_NODE_ADDR_MOCK client=$DEEPREL_CLIENT_ADDR_MOCK)" >&2
+  exit 1
+fi
+`
+	if err := os.WriteFile(stepScript, []byte(stepSrc), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("per_node_client_port_false", func(t *testing.T) {
+		noClientPort := false
+		m := &schema.TargetManifest{
+			Schema:  1,
+			Kind:    "deeprel-target",
+			Name:    "cluster-client-port-optout",
+			Adapter: schema.TargetAdapterCluster,
+			WorkDir: work,
+			Build:   &schema.TargetBuildSpec{Cmd: []string{"go", "build", "-o", "${BIN}", "."}},
+			Command: []string{"${BIN}"},
+			Cluster: &schema.TargetClusterSpec{
+				ClientPorts:    true,
+				ReadyMode:      "tcp",
+				ReadyTimeoutMS: 3000,
+				StepCmd:        []string{stepScript},
+				Nodes: []schema.TargetClusterNodeSpec{
+					{ID: "node1"},
+					{ID: "mock", ClientPort: &noClientPort},
+				},
+			},
+			Oracle: &schema.OracleSpec{
+				Invariant:             oracle.InvariantTargetContract,
+				RequireFaultTriggered: true,
+			},
+		}
+		mPath := filepath.Join(work, "deeprel-target.json")
+		prep, err := target.Prepare(ctx, m, mPath)
+		if err != nil {
+			t.Fatalf("Prepare client_port opt-out cluster: %v", err)
+		}
+		defer prep.Close()
+
+		cas := &schema.Cassette{
+			Schema: 1,
+			Oracle: m.Oracle,
+			Steps: []schema.Step{
+				{Op: "start_cluster"},
+				{Op: "verify_ports"},
+				{Op: "fault", Kind: "sigkill_node", Key: "mock"},
+				{Op: "start_node", Key: "mock"},
+			},
+		}
+		res := target.Execute(ctx, prep, cas, target.RunOptions{StepTimeout: 5 * time.Second})
+		v := oracle.Evaluate(target.EffectiveCassetteForOracle(cas, m), res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+		if v.Status != schema.StatusRefuted || v.ExitCode != schema.ExitPass {
+			t.Fatalf("expected refuted/0 with mock client_port:false, got %s/%d: %s (err=%v)", v.Status, v.ExitCode, v.Summary, res.HarnessErr)
+		}
+	})
+
+	t.Run("readiness_errors_label_peer_vs_client_addr", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			env         map[string]string
+			clientPorts bool
+			readyMode   string
+			healthPath  string
+			wantSub     string
+			notSub      string
+		}{
+			{
+				name:        "tcp_peer_addr_timeout",
+				env:         map[string]string{"FAIL_PEER": "1"},
+				clientPorts: true,
+				readyMode:   "tcp",
+				wantSub:     "peer_addr ",
+				notSub:      "client_addr ",
+			},
+			{
+				name:        "tcp_client_addr_timeout",
+				env:         map[string]string{"FAIL_CLIENT": "1"},
+				clientPorts: true,
+				readyMode:   "tcp",
+				wantSub:     "client_addr ",
+			},
+			{
+				name:        "http_peer_addr_503",
+				env:         map[string]string{"FAIL_HTTP": "1"},
+				clientPorts: false,
+				readyMode:   "http",
+				healthPath:  "/healthz",
+				wantSub:     "peer_addr ",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				m := &schema.TargetManifest{
+					Schema:  1,
+					Kind:    "deeprel-target",
+					Name:    "cluster-ready-" + tc.name,
+					Adapter: schema.TargetAdapterCluster,
+					WorkDir: work,
+					Env:     tc.env,
+					Build:   &schema.TargetBuildSpec{Cmd: []string{"go", "build", "-o", "${BIN}", "."}},
+					Command: []string{"${BIN}"},
+					Cluster: &schema.TargetClusterSpec{
+						NodeCount:      1,
+						ClientPorts:    tc.clientPorts,
+						ReadyMode:      tc.readyMode,
+						HealthPath:     tc.healthPath,
+						ReadyTimeoutMS: 450,
+					},
+				}
+				mPath := filepath.Join(work, "ready-"+tc.name+".json")
+				prep, err := target.Prepare(ctx, m, mPath)
+				if err != nil {
+					t.Fatalf("Prepare %s: %v", tc.name, err)
+				}
+				defer prep.Close()
+
+				cas := &schema.Cassette{
+					Schema: 1,
+					Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: false, RequireFaultTriggeredSet: true},
+					Steps:  []schema.Step{{Op: "start_cluster"}},
+				}
+				res := target.Execute(ctx, prep, cas, target.RunOptions{StepTimeout: 5 * time.Second})
+				if res.HarnessErr == nil {
+					t.Fatalf("%s: expected readiness failure HarnessErr, got nil", tc.name)
+				}
+				msg := res.HarnessErr.Error()
+				if !strings.Contains(msg, tc.wantSub) {
+					t.Fatalf("%s: expected error containing %q, got: %s", tc.name, tc.wantSub, msg)
+				}
+				if tc.notSub != "" && strings.Contains(msg, tc.notSub) {
+					t.Fatalf("%s: expected error NOT containing %q, got: %s", tc.name, tc.notSub, msg)
+				}
+				if tc.readyMode == "http" && !strings.Contains(msg, "503") {
+					t.Fatalf("%s: expected HTTP status 503 detail in readiness error, got: %s", tc.name, msg)
+				}
+			})
+		}
+	})
+}
+
+func TestClusterInboundProxySingleAdvertisedAddressE2E(t *testing.T) {
+	ctx := context.Background()
+	work := t.TempDir()
+
+	src := `package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+)
+
+type topologyDoc struct {
+	Nodes map[string]struct {
+		ID               string ` + "`json:\"id\"`" + `
+		Addr             string ` + "`json:\"addr\"`" + `
+		InboundProxyAddr string ` + "`json:\"inbound_proxy_addr\"`" + `
+	} ` + "`json:\"nodes\"`" + `
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		os.Exit(2)
+	}
+	switch os.Args[1] {
+	case "daemon":
+		os.Exit(runDaemon())
+	case "client":
+		os.Exit(runClient())
+	case "observe":
+		os.Exit(runObserve())
+	default:
+		os.Exit(2)
+	}
+}
+
+func runDaemon() int {
+	nodeID := os.Getenv("DEEPREL_NODE_ID")
+	listenAddr := os.Getenv("DEEPREL_NODE_ADDR")
+	advAddr := os.Getenv("DEEPREL_INBOUND_PROXY_ADDR")
+	advPort := os.Getenv("DEEPREL_INBOUND_PROXY_PORT")
+	allAdv := os.Getenv("DEEPREL_ALL_INBOUND_PROXIES")
+	if advAddr == "" || advPort == "" || allAdv == "" || advAddr == listenAddr {
+		fmt.Fprintf(os.Stderr, "missing/invalid inbound proxy env: addr=%q port=%q all=%q listen=%q\n", advAddr, advPort, allAdv, listenAddr)
+		return 1
+	}
+	for _, k := range []string{"DEEPREL_INBOUND_PROXY_ADDR_NODE1", "DEEPREL_INBOUND_PROXY_ADDR_NODE2", "DEEPREL_INBOUND_PROXY_ADDR_NODE3"} {
+		if os.Getenv(k) == "" {
+			fmt.Fprintf(os.Stderr, "missing env %s\n", k)
+			return 1
+		}
+	}
+
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "listen %s: %v\n", listenAddr, err)
+		return 1
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+				line, err := bufio.NewReader(c).ReadString('\n')
+				if err != nil {
+					return
+				}
+				if strings.TrimSpace(line) == "PING" {
+					_, _ = fmt.Fprintf(c, "PONG %s %s\n", nodeID, advAddr)
+				}
+			}(conn)
+		}
+	}()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	<-sigCh
+	return 0
+}
+
+func runClient() int {
+	stateDir := os.Getenv("DEEPREL_STATE_DIR")
+	topoPath := os.Getenv("DEEPREL_CLUSTER_TOPOLOGY_FILE")
+	raw, err := os.ReadFile(topoPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "read topology: %v\n", err)
+		return 1
+	}
+	var topo topologyDoc
+	if err := json.Unmarshal(raw, &topo); err != nil {
+		fmt.Fprintf(os.Stderr, "parse topology: %v\n", err)
+		return 1
+	}
+
+	targetNode := os.Getenv("DEEPREL_STEP_KEY")
+	label := os.Getenv("DEEPREL_STEP_VALUE")
+	nd, ok := topo.Nodes[targetNode]
+	if !ok || nd.InboundProxyAddr == "" || nd.InboundProxyAddr == nd.Addr {
+		fmt.Fprintf(os.Stderr, "invalid inbound_proxy_addr for %q: %+v\n", targetNode, nd)
+		return 1
+	}
+
+	start := time.Now()
+	conn, err := net.DialTimeout("tcp", nd.InboundProxyAddr, 400*time.Millisecond)
+	okPing := false
+	errMsg := ""
+	if err != nil {
+		errMsg = err.Error()
+	} else {
+		_ = conn.SetDeadline(time.Now().Add(800 * time.Millisecond))
+		if _, werr := fmt.Fprint(conn, "PING\n"); werr != nil {
+			errMsg = werr.Error()
+		} else if reply, rerr := bufio.NewReader(conn).ReadString('\n'); rerr != nil {
+			errMsg = rerr.Error()
+		} else if strings.HasPrefix(strings.TrimSpace(reply), "PONG "+targetNode+" "+nd.InboundProxyAddr) {
+			okPing = true
+		} else {
+			errMsg = "unexpected reply: " + strings.TrimSpace(reply)
+		}
+		_ = conn.Close()
+	}
+	elapsedMS := time.Since(start).Milliseconds()
+
+	rec, _ := json.Marshal(map[string]any{
+		"label":      label,
+		"node":       targetNode,
+		"ok":         okPing,
+		"elapsed_ms": elapsedMS,
+		"err":        errMsg,
+	})
+	f, err := os.OpenFile(filepath.Join(stateDir, "inbound.jsonl"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "open inbound.jsonl: %v\n", err)
+		return 1
+	}
+	_, _ = f.Write(append(rec, '\n'))
+	_ = f.Close()
+	return 0
+}
+
+func runObserve() int {
+	stateDir := os.Getenv("DEEPREL_STATE_DIR")
+	obsPath := os.Getenv("DEEPREL_OBSERVATION_FILE")
+	raw, err := os.ReadFile(filepath.Join(stateDir, "inbound.jsonl"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "read inbound.jsonl: %v\n", err)
+		return 1
+	}
+	results := make(map[string]bool)
+	delays := make(map[string]float64)
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec struct {
+			Label     string  ` + "`json:\"label\"`" + `
+			OK        bool    ` + "`json:\"ok\"`" + `
+			ElapsedMS float64 ` + "`json:\"elapsed_ms\"`" + `
+		}
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			continue
+		}
+		results[rec.Label] = rec.OK
+		delays[rec.Label] = rec.ElapsedMS
+	}
+	okMetric := func(label string, want bool) float64 {
+		if got, ok := results[label]; ok && got == want {
+			return 1
+		}
+		return 0
+	}
+	obs := map[string]any{
+		"schema":    1,
+		"kind":      "deeprel-observation",
+		"exercised": len(results) > 0,
+		"metrics": map[string]float64{
+			"before_ok":      okMetric("before", true),
+			"isolated_fail":  okMetric("isolated", false),
+			"healed_ok":      okMetric("healed", true),
+			"dropped_fail":   okMetric("dropped", false),
+			"after_drop_ok":  okMetric("after_drop", true),
+			"delayed_ok":     okMetric("delayed", true),
+			"delayed_ms":     delays["delayed"],
+		},
+	}
+	out, _ := json.MarshalIndent(obs, "", "  ")
+	if err := os.WriteFile(obsPath, append(out, '\n'), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "write obs: %v\n", err)
+		return 1
+	}
+	return 0
+}
+`
+	if err := os.WriteFile(filepath.Join(work, "go.mod"), []byte("module example.com/inboundcluster\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "main.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	m := &schema.TargetManifest{
+		Schema:  1,
+		Kind:    "deeprel-target",
+		Name:    "inbound-proxy-cluster",
+		Adapter: schema.TargetAdapterCluster,
+		WorkDir: work,
+		Build:   &schema.TargetBuildSpec{Cmd: []string{"go", "build", "-o", "${BIN}", "."}},
+		Command: []string{"${BIN}", "daemon"},
+		Cluster: &schema.TargetClusterSpec{
+			NodeCount:    3,
+			InboundProxy: true,
+			ReadyMode:    "tcp",
+			StepCmd:      []string{"${BIN}", "client"},
+		},
+		ObserveCmd: []string{"${BIN}", "observe"},
+		Oracle: &schema.OracleSpec{
+			Invariant:             oracle.InvariantTargetContract,
+			RequireFaultTriggered: true,
+			Assertions: []schema.Assertion{
+				{Name: "before_ok", Metric: "before_ok", Op: "eq", Value: 1},
+				{Name: "isolated_fail", Metric: "isolated_fail", Op: "eq", Value: 1},
+				{Name: "healed_ok", Metric: "healed_ok", Op: "eq", Value: 1},
+				{Name: "dropped_fail", Metric: "dropped_fail", Op: "eq", Value: 1},
+				{Name: "after_drop_ok", Metric: "after_drop_ok", Op: "eq", Value: 1},
+				{Name: "delayed_ok", Metric: "delayed_ok", Op: "eq", Value: 1},
+				{Name: "delayed_latency_seen", Metric: "delayed_ms", Op: "gte", Value: 90},
+			},
+		},
+	}
+	mPath := filepath.Join(work, "deeprel-target.json")
+	prep, err := target.Prepare(ctx, m, mPath)
+	if err != nil {
+		t.Fatalf("Prepare inbound_proxy cluster: %v", err)
+	}
+	defer prep.Close()
+
+	cas := &schema.Cassette{
+		Schema: 1,
+		Oracle: m.Oracle,
+		Steps: []schema.Step{
+			{Op: "start_cluster"},
+			{Op: "ping", Key: "node1", Value: "before"},
+			{Op: "fault", Kind: "isolate_node", Key: "node1"},
+			{Op: "ping", Key: "node1", Value: "isolated"},
+			{Op: "fault", Kind: "heal_all"},
+			{Op: "ping", Key: "node1", Value: "healed"},
+			{Op: "fault", Kind: "drop_next_conn", Key: "node2", Count: 1},
+			{Op: "ping", Key: "node2", Value: "dropped"},
+			{Op: "ping", Key: "node2", Value: "after_drop"},
+			{Op: "fault", Kind: "delay", Key: "node3", TimeoutMS: 120},
+			{Op: "ping", Key: "node3", Value: "delayed"},
+		},
+	}
+	res := target.Execute(ctx, prep, cas, target.RunOptions{StepTimeout: 10 * time.Second})
+	v := oracle.Evaluate(target.EffectiveCassetteForOracle(cas, m), res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+	if v.Status != schema.StatusRefuted || v.ExitCode != schema.ExitPass {
+		t.Fatalf("expected refuted/0 for inbound_proxy E2E, got %s/%d: %s\nmetrics=%+v\nfaults=%+v\nharnessErr=%v",
+			v.Status, v.ExitCode, v.Summary, res.Observation.Metrics, res.FaultsApplied, res.HarnessErr)
+	}
+	// Verify drop_next_conn and delay on inbound proxy both recorded Triggered:true.
+	triggeredKinds := map[string]bool{}
+	for _, fe := range res.FaultsApplied {
+		if fe.Triggered {
+			triggeredKinds[fe.Kind] = true
+		}
+	}
+	for _, want := range []string{"isolate_node", "drop_next_conn", "delay"} {
+		if !triggeredKinds[want] {
+			t.Fatalf("expected %q to record Triggered:true via inbound proxy, got faults=%+v", want, res.FaultsApplied)
+		}
+	}
+}
+
+func TestClusterBindCollisionRetryWithStderrBannerAndStdoutBindError(t *testing.T) {
+	ctx := context.Background()
+	work := t.TempDir()
+
+	nodeSrc := `package main
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+)
+
+func main() {
+	stateDir := os.Getenv("DEEPREL_NODE_STATE_DIR")
+	peerAddr := os.Getenv("DEEPREL_NODE_ADDR")
+	marker := filepath.Join(stateDir, "first-attempt-seen")
+
+	fmt.Fprintln(os.Stderr, "starting cluster node daemon")
+	if _, err := os.Stat(marker); os.IsNotExist(err) {
+		_ = os.WriteFile(marker, []byte("1"), 0o644)
+		// Emit bind error on stdout while stderr is non-empty.
+		fmt.Fprintf(os.Stdout, "listen tcp %s: bind: address already in use\n", peerAddr)
+		os.Exit(1)
+	}
+
+	ln, err := net.Listen("tcp", peerAddr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "listen %s: %v\n", peerAddr, err)
+		os.Exit(1)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	<-sigCh
+}
+`
+	if err := os.WriteFile(filepath.Join(work, "go.mod"), []byte("module example.com/bindretrycluster\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "main.go"), []byte(nodeSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	m := &schema.TargetManifest{
+		Schema:  1,
+		Kind:    "deeprel-target",
+		Name:    "cluster-bind-retry-stdout",
+		Adapter: schema.TargetAdapterCluster,
+		WorkDir: work,
+		Build:   &schema.TargetBuildSpec{Cmd: []string{"go", "build", "-o", "${BIN}", "."}},
+		Command: []string{"${BIN}"},
+		Cluster: &schema.TargetClusterSpec{
+			NodeCount:      1,
+			ReadyMode:      "tcp",
+			ReadyTimeoutMS: 3000,
+		},
+		Oracle: &schema.OracleSpec{
+			Invariant:             oracle.InvariantTargetContract,
+			RequireFaultTriggered: true,
+		},
+	}
+	prep, err := target.Prepare(ctx, m, filepath.Join(work, "deeprel-target.json"))
+	if err != nil {
+		t.Fatalf("Prepare bind-retry cluster: %v", err)
+	}
+	defer prep.Close()
+
+	cas := &schema.Cassette{
+		Schema: 1,
+		Oracle: m.Oracle,
+		Steps: []schema.Step{
+			{Op: "start_cluster"},
+			{Op: "fault", Kind: "sigkill_node", Key: "node1"},
+			{Op: "start_node", Key: "node1"},
+		},
+	}
+	res := target.Execute(ctx, prep, cas, target.RunOptions{StepTimeout: 10 * time.Second})
+	v := oracle.Evaluate(target.EffectiveCassetteForOracle(cas, m), res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+	if v.Status != schema.StatusRefuted || v.ExitCode != schema.ExitPass {
+		t.Fatalf("expected bind collision on stdout with non-empty stderr to retry cleanly -> refuted/0, got %s/%d: %s (err=%v)",
+			v.Status, v.ExitCode, v.Summary, res.HarnessErr)
 	}
 }

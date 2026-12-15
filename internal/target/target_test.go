@@ -2194,7 +2194,7 @@ fn main() {
 		// Verify pass_env reached build.rs during Prepare!
 		markerCas := &schema.Cassette{
 			Schema: 1,
-			Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: false},
+			Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: false, RequireFaultTriggeredSet: true},
 			Steps:  []schema.Step{{Op: "check_marker"}},
 		}
 		if v := eval(markerCas, "fixed"); v.Status != schema.StatusRefuted {
@@ -2455,6 +2455,919 @@ mod tests {
 		}
 		if autoMan.Adapter != schema.TargetAdapterRustTest || autoMan.RustTest == nil || autoMan.RustTest.Package != "core-lib" {
 			t.Fatalf("expected rust-test adapter for core-lib, got adapter=%q rust_test=%+v", autoMan.Adapter, autoMan.RustTest)
+		}
+	})
+}
+
+func TestEffectiveCassetteForOracleMergeAndOverrides(t *testing.T) {
+	manifest := &schema.TargetManifest{
+		Schema:  1,
+		Kind:    "deeprel-target",
+		Name:    "oracle-merge-demo",
+		Adapter: schema.TargetAdapterCLI,
+		Oracle: &schema.OracleSpec{
+			Invariant:             oracle.InvariantTargetContract,
+			RequireFaultTriggered: true,
+			Assertions: []schema.Assertion{
+				{Name: "zero_dups", Metric: "custom_dups", Op: "eq", Value: 0},
+			},
+		},
+	}
+
+	// 1. Partial cassette setting only invariant preserves manifest assertions and require_fault_triggered.
+	partialInv, err := schema.ParseCassette([]byte(`{
+		"schema": 1,
+		"oracle": { "invariant": "target_contract" },
+		"steps": [{ "op": "run" }]
+	}`))
+	if err != nil {
+		t.Fatalf("ParseCassette partialInv: %v", err)
+	}
+	effInv := target.EffectiveCassetteForOracle(partialInv, manifest)
+	if effInv.Oracle == nil || effInv.Oracle.Invariant != oracle.InvariantTargetContract || !effInv.Oracle.RequireFaultTriggered {
+		t.Fatalf("expected merged invariant+require_fault_triggered=true, got %+v", effInv.Oracle)
+	}
+	if len(effInv.Oracle.Assertions) != 1 || effInv.Oracle.Assertions[0].Name != "zero_dups" {
+		t.Fatalf("expected manifest assertion zero_dups preserved, got %+v", effInv.Oracle.Assertions)
+	}
+
+	obsFail := &schema.Observation{
+		Schema:    1,
+		Kind:      "deeprel-observation",
+		Exercised: true,
+		Metrics:   map[string]float64{"custom_dups": 2, "leaked_processes": 0},
+	}
+	triggered := []schema.FaultEvent{{StepIndex: 0, Kind: "timeout", Triggered: true}}
+	vFail := oracle.Evaluate(effInv, obsFail, triggered, nil, "", 10)
+	if vFail.Status != schema.StatusConfirmed || vFail.ExitCode != schema.ExitConfirmed {
+		t.Fatalf("expected confirmed/1 from preserved manifest assertion, got %s/%d: %s", vFail.Status, vFail.ExitCode, vFail.Summary)
+	}
+	foundRule := false
+	for _, viol := range vFail.Violations {
+		if viol.Rule == "zero_dups" {
+			foundRule = true
+		}
+	}
+	if !foundRule {
+		t.Fatalf("expected zero_dups violation, got %+v", vFail.Violations)
+	}
+	// Without a triggered fault, preserved require_fault_triggered:true must yield inconclusive (exit 3).
+	vInc := oracle.Evaluate(effInv, obsFail, nil, nil, "", 10)
+	if vInc.Status != schema.StatusInconclusive || vInc.ExitCode != schema.ExitInconclusive {
+		t.Fatalf("expected inconclusive/3 from preserved require_fault_triggered, got %s/%d: %s", vInc.Status, vInc.ExitCode, vInc.Summary)
+	}
+
+	// 2. Partial cassette setting only require_fault_triggered preserves manifest invariant and assertions.
+	partialReq, err := schema.ParseCassette([]byte(`{
+		"schema": 1,
+		"oracle": { "require_fault_triggered": true },
+		"steps": [{ "op": "run" }]
+	}`))
+	if err != nil {
+		t.Fatalf("ParseCassette partialReq: %v", err)
+	}
+	effReq := target.EffectiveCassetteForOracle(partialReq, manifest)
+	if effReq.Oracle.Invariant != oracle.InvariantTargetContract || !effReq.Oracle.RequireFaultTriggered || len(effReq.Oracle.Assertions) != 1 {
+		t.Fatalf("expected manifest invariant+assertions preserved, got %+v", effReq.Oracle)
+	}
+
+	// 3. Explicit require_fault_triggered:false overrides manifest while keeping manifest assertions.
+	overrideReqFalse, err := schema.ParseCassette([]byte(`{
+		"schema": 1,
+		"oracle": { "require_fault_triggered": false },
+		"steps": [{ "op": "run" }]
+	}`))
+	if err != nil {
+		t.Fatalf("ParseCassette overrideReqFalse: %v", err)
+	}
+	effReqFalse := target.EffectiveCassetteForOracle(overrideReqFalse, manifest)
+	if effReqFalse.Oracle.RequireFaultTriggered || !effReqFalse.Oracle.RequireFaultTriggeredSet {
+		t.Fatalf("expected explicit require_fault_triggered=false override, got %+v", effReqFalse.Oracle)
+	}
+	if len(effReqFalse.Oracle.Assertions) != 1 || effReqFalse.Oracle.Assertions[0].Name != "zero_dups" {
+		t.Fatalf("expected manifest assertions kept when cassette omits assertions, got %+v", effReqFalse.Oracle.Assertions)
+	}
+	vNoFaultFail := oracle.Evaluate(effReqFalse, obsFail, nil, nil, "", 10)
+	if vNoFaultFail.Status != schema.StatusConfirmed {
+		t.Fatalf("expected confirmed without fault when require_fault_triggered:false explicitly overrides, got %s: %s", vNoFaultFail.Status, vNoFaultFail.Summary)
+	}
+
+	// 4. Explicit assertions:[] clears manifest assertions while keeping manifest require_fault_triggered.
+	clearAssertions, err := schema.ParseCassette([]byte(`{
+		"schema": 1,
+		"oracle": { "assertions": [] },
+		"steps": [{ "op": "run" }]
+	}`))
+	if err != nil {
+		t.Fatalf("ParseCassette clearAssertions: %v", err)
+	}
+	effClear := target.EffectiveCassetteForOracle(clearAssertions, manifest)
+	if effClear.Oracle.Assertions == nil || len(effClear.Oracle.Assertions) != 0 {
+		t.Fatalf("expected explicit empty assertions override, got %#v", effClear.Oracle.Assertions)
+	}
+	if !effClear.Oracle.RequireFaultTriggered || effClear.Oracle.Invariant != oracle.InvariantTargetContract {
+		t.Fatalf("expected manifest invariant and require_fault_triggered preserved, got %+v", effClear.Oracle)
+	}
+	vClearedPass := oracle.Evaluate(effClear, obsFail, triggered, nil, "", 10)
+	if vClearedPass.Status != schema.StatusRefuted {
+		t.Fatalf("expected refuted once manifest assertions explicitly cleared, got %s: %s", vClearedPass.Status, vClearedPass.Summary)
+	}
+
+	// 5. Explicit invariant + assertions replace manifest fields while preserving require_fault_triggered.
+	customCas, err := schema.ParseCassette([]byte(`{
+		"schema": 1,
+		"oracle": {
+			"invariant": "custom_assertions",
+			"assertions": [{ "name": "custom_only", "metric": "custom_dups", "op": "eq", "value": 2 }]
+		},
+		"steps": [{ "op": "run" }]
+	}`))
+	if err != nil {
+		t.Fatalf("ParseCassette customCas: %v", err)
+	}
+	effCustom := target.EffectiveCassetteForOracle(customCas, manifest)
+	if effCustom.Oracle.Invariant != oracle.InvariantCustomAssertions || !effCustom.Oracle.RequireFaultTriggered ||
+		len(effCustom.Oracle.Assertions) != 1 || effCustom.Oracle.Assertions[0].Name != "custom_only" {
+		t.Fatalf("unexpected custom override merge: %+v", effCustom.Oracle)
+	}
+
+	// 6. Nil cassette oracle clones manifest oracle without aliasing Assertions slice.
+	noOracle := &schema.Cassette{Schema: 1, Steps: []schema.Step{{Op: "run"}}}
+	effNoOracle := target.EffectiveCassetteForOracle(noOracle, manifest)
+	effNoOracle.Oracle.Assertions[0].Name = "mutated"
+	if manifest.Oracle.Assertions[0].Name != "zero_dups" {
+		t.Fatalf("mutating merged assertions aliased manifest oracle: %+v", manifest.Oracle.Assertions)
+	}
+}
+
+func TestGoTestStructuredJSONRecoveredPanicAndFailureFacts(t *testing.T) {
+	ctx := context.Background()
+	repo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.com/gotestjson\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testSrc := `package gotestjson
+
+import (
+	"fmt"
+	"os"
+	"testing"
+	"time"
+)
+
+func TestRecoveredPanicFail(t *testing.T) {
+	if os.Getenv("DEEPREL_STEP_VALUE") == "verbose" {
+		for i := 0; i < 60; i++ {
+			t.Logf("setup log line %02d: %s", i, "padding-payload-to-verify-bounded-capture")
+		}
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("caught panic:\npanic: %v\nruntime error: slice bounds out of range\ngoroutine 1 [running]:", r)
+		}
+	}()
+	panic("simulated bug")
+}
+
+func TestAssertionError(t *testing.T) {
+	t.Errorf("expected balance=100, got balance=42")
+}
+
+func TestUnrecoveredPanic(t *testing.T) {
+	panic("real unrecovered crash")
+}
+
+func TestBackgroundGoroutinePanic(t *testing.T) {
+	go func() {
+		panic("background goroutine crash")
+	}()
+	time.Sleep(250 * time.Millisecond)
+	fmt.Println("unreachable")
+}
+
+func TestCleanPass(t *testing.T) {}
+`
+	if err := os.WriteFile(filepath.Join(repo, "suite_test.go"), []byte(testSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	evalGoTest := func(t *testing.T, m *schema.TargetManifest, testPattern, val string) schema.Verdict {
+		t.Helper()
+		mPath := filepath.Join(repo, "deeprel-target.json")
+		prep, err := target.Prepare(ctx, m, mPath)
+		if err != nil {
+			t.Fatalf("Prepare go-test: %v", err)
+		}
+		defer prep.Close()
+		cas := &schema.Cassette{
+			Schema: 1,
+			Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: false, RequireFaultTriggeredSet: true},
+			Steps:  []schema.Step{{Op: "test", Value: val, Args: map[string]string{"run": testPattern}}},
+		}
+		res := target.Execute(ctx, prep, cas, target.RunOptions{StepTimeout: 15 * time.Second})
+		eff := target.EffectiveCassetteForOracle(cas, m)
+		return oracle.Evaluate(eff, res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+	}
+
+	factLines := func(t *testing.T, v schema.Verdict) []string {
+		t.Helper()
+		raw, ok := v.Observation.Facts["failed_test_output"]
+		if !ok {
+			return nil
+		}
+		switch typed := raw.(type) {
+		case []string:
+			return typed
+		case []any:
+			out := make([]string, 0, len(typed))
+			for _, elem := range typed {
+				s, ok := elem.(string)
+				if !ok {
+					t.Fatalf("expected string element in failed_test_output, got %T (%#v)", elem, elem)
+				}
+				out = append(out, s)
+			}
+			return out
+		default:
+			t.Fatalf("expected []string or []any for failed_test_output, got %T (%#v)", raw, raw)
+			return nil
+		}
+	}
+
+	compiledManifest := &schema.TargetManifest{
+		Schema:  1,
+		Kind:    "deeprel-target",
+		Name:    "gotest-compiled",
+		Adapter: schema.TargetAdapterGoTest,
+		WorkDir: repo,
+		GoTest:  &schema.TargetGoTestSpec{Package: ".", TestPattern: "^TestCleanPass$"},
+	}
+
+	t.Run("compiled_test_binary", func(t *testing.T) {
+		vRec := evalGoTest(t, compiledManifest, "^TestRecoveredPanicFail$", "")
+		if vRec.Status != schema.StatusConfirmed || vRec.ExitCode != schema.ExitConfirmed {
+			t.Fatalf("recovered panic via t.Fatalf expected confirmed/1, got %s/%d: %s", vRec.Status, vRec.ExitCode, vRec.Summary)
+		}
+		joinedRec := strings.Join(factLines(t, vRec), "\n")
+		if !strings.Contains(joinedRec, "caught panic:") || !strings.Contains(joinedRec, "--- FAIL: TestRecoveredPanicFail") {
+			t.Fatalf("expected caught panic and --- FAIL in failed_test_output, got:\n%s", joinedRec)
+		}
+
+		vVerbose := evalGoTest(t, compiledManifest, "^TestRecoveredPanicFail$", "verbose")
+		if vVerbose.Status != schema.StatusConfirmed || vVerbose.ExitCode != schema.ExitConfirmed {
+			t.Fatalf("verbose recovered panic expected confirmed/1, got %s/%d: %s", vVerbose.Status, vVerbose.ExitCode, vVerbose.Summary)
+		}
+		verboseLines := factLines(t, vVerbose)
+		if len(verboseLines) == 0 || len(verboseLines) > 32 {
+			t.Fatalf("expected bounded failed_test_output lines (1..32), got %d", len(verboseLines))
+		}
+		totalBytes := 0
+		for _, l := range verboseLines {
+			totalBytes += len(l)
+		}
+		if totalBytes > 4096 {
+			t.Fatalf("expected bounded failed_test_output bytes <= 4096, got %d", totalBytes)
+		}
+		joinedVerbose := strings.Join(verboseLines, "\n")
+		if !strings.Contains(joinedVerbose, "caught panic:") || !strings.Contains(joinedVerbose, "--- FAIL: TestRecoveredPanicFail") {
+			t.Fatalf("expected tail assertion and --- FAIL retained under verbose logs, got:\n%s", joinedVerbose)
+		}
+
+		vErr := evalGoTest(t, compiledManifest, "^TestAssertionError$", "")
+		if vErr.Status != schema.StatusConfirmed || vErr.ExitCode != schema.ExitConfirmed {
+			t.Fatalf("t.Errorf expected confirmed/1, got %s/%d: %s", vErr.Status, vErr.ExitCode, vErr.Summary)
+		}
+		joinedErr := strings.Join(factLines(t, vErr), "\n")
+		if !strings.Contains(joinedErr, "expected balance=100, got balance=42") || !strings.Contains(joinedErr, "--- FAIL: TestAssertionError") {
+			t.Fatalf("expected assertion detail in failed_test_output, got:\n%s", joinedErr)
+		}
+
+		vUnrec := evalGoTest(t, compiledManifest, "^TestUnrecoveredPanic$", "")
+		if vUnrec.Status != schema.StatusError || vUnrec.ExitCode != schema.ExitError {
+			t.Fatalf("unrecovered pre-fault panic expected error/2, got %s/%d: %s", vUnrec.Status, vUnrec.ExitCode, vUnrec.Summary)
+		}
+
+		vBg := evalGoTest(t, compiledManifest, "^TestBackgroundGoroutinePanic$", "")
+		if vBg.Status != schema.StatusError || vBg.ExitCode != schema.ExitError {
+			t.Fatalf("unrecovered background goroutine panic expected error/2, got %s/%d: %s", vBg.Status, vBg.ExitCode, vBg.Summary)
+		}
+
+		vPass := evalGoTest(t, compiledManifest, "^TestCleanPass$", "")
+		if vPass.Status != schema.StatusRefuted || vPass.ExitCode != schema.ExitPass {
+			t.Fatalf("clean pass expected refuted/0, got %s/%d: %s", vPass.Status, vPass.ExitCode, vPass.Summary)
+		}
+		if _, exists := vPass.Observation.Facts["failed_test_output"]; exists {
+			t.Fatalf("expected no failed_test_output on passing run, got %#v", vPass.Observation.Facts["failed_test_output"])
+		}
+	})
+
+	t.Run("direct_go_test_json_command", func(t *testing.T) {
+		directManifest := &schema.TargetManifest{
+			Schema:  1,
+			Kind:    "deeprel-target",
+			Name:    "gotest-direct",
+			Adapter: schema.TargetAdapterGoTest,
+			WorkDir: repo,
+			Command: []string{"go", "test", "."},
+		}
+
+		vRec := evalGoTest(t, directManifest, "^TestRecoveredPanicFail$", "")
+		if vRec.Status != schema.StatusConfirmed || vRec.ExitCode != schema.ExitConfirmed {
+			t.Fatalf("direct go test -json recovered panic expected confirmed/1, got %s/%d: %s", vRec.Status, vRec.ExitCode, vRec.Summary)
+		}
+		joinedRec := strings.Join(factLines(t, vRec), "\n")
+		if !strings.Contains(joinedRec, "caught panic:") || !strings.Contains(joinedRec, "--- FAIL: TestRecoveredPanicFail") {
+			t.Fatalf("direct go test -json expected caught panic + --- FAIL in failed_test_output, got:\n%s", joinedRec)
+		}
+
+		vUnrec := evalGoTest(t, directManifest, "^TestUnrecoveredPanic$", "")
+		if vUnrec.Status != schema.StatusError || vUnrec.ExitCode != schema.ExitError {
+			t.Fatalf("direct go test -json unrecovered panic expected error/2, got %s/%d: %s", vUnrec.Status, vUnrec.ExitCode, vUnrec.Summary)
+		}
+	})
+}
+
+func TestGoManifestCGOOptInAndRaceDetector(t *testing.T) {
+	ctx := context.Background()
+	repo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.com/racedemo\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	raceSrc := `package racedemo
+
+import (
+	"os"
+	"sync"
+	"testing"
+)
+
+func TestDataRace(t *testing.T) {
+	fixed := os.Getenv("DEEPREL_MODE") == "fixed"
+	var mu sync.Mutex
+	counter := 0
+	var wg sync.WaitGroup
+	wg.Add(2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				if fixed {
+					mu.Lock()
+					counter++
+					mu.Unlock()
+				} else {
+					counter++
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if counter == 0 {
+		t.Fatal("unreachable")
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(repo, "race_test.go"), []byte(raceSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mPath := filepath.Join(repo, "deeprel-target.json")
+
+	// 1. Default cgo=false preserves CGO_ENABLED=0, so `go test -race -c` must fail.
+	noCGO := &schema.TargetManifest{
+		Schema:  1,
+		Kind:    "deeprel-target",
+		Name:    "race-no-cgo",
+		Adapter: schema.TargetAdapterGoTest,
+		WorkDir: repo,
+		Build:   &schema.TargetBuildSpec{Cmd: []string{"go", "test", "-race", "-c", "-o", "${BIN}", "."}},
+		Command: []string{"${BIN}"},
+	}
+	if prep, err := target.Prepare(ctx, noCGO, mPath); err == nil {
+		prep.Close()
+		t.Fatal("expected go test -race -c to fail when cgo is false (CGO_ENABLED=0)")
+	} else if !strings.Contains(strings.ToLower(err.Error()), "cgo") {
+		t.Fatalf("expected cgo-related build error with cgo=false, got: %v", err)
+	}
+
+	// 2. Opt-in cgo=true sets CGO_ENABLED=1 and runs the compiled -race binary cleanly.
+	withCGO := &schema.TargetManifest{
+		Schema:  1,
+		Kind:    "deeprel-target",
+		Name:    "race-with-cgo",
+		Adapter: schema.TargetAdapterGoTest,
+		WorkDir: repo,
+		CGO:     true,
+		Build:   &schema.TargetBuildSpec{Cmd: []string{"go", "test", "-race", "-c", "-o", "${BIN}", "."}},
+		Command: []string{"${BIN}"},
+		GoTest:  &schema.TargetGoTestSpec{Package: ".", TestPattern: "^TestDataRace$"},
+	}
+	prep, err := target.Prepare(ctx, withCGO, mPath)
+	if err != nil {
+		t.Fatalf("Prepare with cgo:true and -race: %v", err)
+	}
+	defer prep.Close()
+
+	cas := &schema.Cassette{
+		Schema: 1,
+		Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: false, RequireFaultTriggeredSet: true},
+		Steps:  []schema.Step{{Op: "test"}},
+	}
+
+	buggyRes := target.Execute(ctx, prep, cas, target.RunOptions{Mode: "buggy", StepTimeout: 15 * time.Second})
+	buggyV := oracle.Evaluate(target.EffectiveCassetteForOracle(cas, withCGO), buggyRes.Observation, buggyRes.FaultsApplied, buggyRes.HarnessErr, buggyRes.ErrorDetail, buggyRes.Duration.Milliseconds())
+	if buggyV.Status != schema.StatusConfirmed || buggyV.ExitCode != schema.ExitConfirmed {
+		t.Fatalf("race buggy expected confirmed/1, got %s/%d: %s", buggyV.Status, buggyV.ExitCode, buggyV.Summary)
+	}
+	var lines []string
+	switch raw := buggyV.Observation.Facts["failed_test_output"].(type) {
+	case []string:
+		lines = raw
+	case []any:
+		for _, elem := range raw {
+			if s, ok := elem.(string); ok {
+				lines = append(lines, s)
+			}
+		}
+	}
+	if !strings.Contains(strings.ToLower(strings.Join(lines, "\n")), "race detected") {
+		t.Fatalf("expected 'race detected' in failed_test_output, got %#v", buggyV.Observation.Facts["failed_test_output"])
+	}
+
+	fixedRes := target.Execute(ctx, prep, cas, target.RunOptions{Mode: "fixed", StepTimeout: 15 * time.Second})
+	fixedV := oracle.Evaluate(target.EffectiveCassetteForOracle(cas, withCGO), fixedRes.Observation, fixedRes.FaultsApplied, fixedRes.HarnessErr, fixedRes.ErrorDetail, fixedRes.Duration.Milliseconds())
+	if fixedV.Status != schema.StatusRefuted || fixedV.ExitCode != schema.ExitPass {
+		t.Fatalf("race fixed expected refuted/0, got %s/%d: %s", fixedV.Status, fixedV.ExitCode, fixedV.Summary)
+	}
+}
+
+func TestInitTargetAutoNamingFromCargoGoModAndFallback(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("cargo_package_name", func(t *testing.T) {
+		repo := filepath.Join(t.TempDir(), "checkout-12345")
+		if err := os.MkdirAll(filepath.Join(repo, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "Cargo.toml"), []byte("[package]\nname = \"my_rust_broker\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "src", "main.rs"), []byte("fn main() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rep, err := target.Init(ctx, target.InitOptions{
+			RepoDir: repo,
+			Kind:    "auto",
+			OutDir:  filepath.Join(t.TempDir(), "out"),
+		})
+		if err != nil {
+			t.Fatalf("Init cargo repo: %v", err)
+		}
+		m, _, err := target.LoadManifest(rep.ManifestPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.Name != "my_rust_broker" {
+			t.Fatalf("expected target name from Cargo.toml package.name 'my_rust_broker', got %q", m.Name)
+		}
+	})
+
+	t.Run("go_mod_basename_strips_major_version_and_comment", func(t *testing.T) {
+		repo := filepath.Join(t.TempDir(), "worktree")
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module github.com/acme/ledger-api/v2 // primary module\n\ngo 1.24\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rep, err := target.Init(ctx, target.InitOptions{
+			RepoDir: repo,
+			Kind:    "auto",
+			OutDir:  filepath.Join(t.TempDir(), "out"),
+		})
+		if err != nil {
+			t.Fatalf("Init go repo: %v", err)
+		}
+		m, _, err := target.LoadManifest(rep.ManifestPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.Name != "ledger-api" {
+			t.Fatalf("expected target name 'ledger-api' from go.mod, got %q", m.Name)
+		}
+	})
+
+	t.Run("fallback_directory_basename_and_explicit_override", func(t *testing.T) {
+		repo := filepath.Join(t.TempDir(), "custom-script-dir")
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "run.sh"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		rep, err := target.Init(ctx, target.InitOptions{
+			RepoDir: repo,
+			Kind:    "cli",
+			Cmd:     []string{"./run.sh"},
+			OutDir:  filepath.Join(t.TempDir(), "out-fallback"),
+		})
+		if err != nil {
+			t.Fatalf("Init fallback repo: %v", err)
+		}
+		m, _, err := target.LoadManifest(rep.ManifestPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.Name != "custom-script-dir" {
+			t.Fatalf("expected fallback dir name 'custom-script-dir', got %q", m.Name)
+		}
+
+		repOverride, err := target.Init(ctx, target.InitOptions{
+			RepoDir: repo,
+			Name:    "explicit-override",
+			Kind:    "cli",
+			Cmd:     []string{"./run.sh"},
+			OutDir:  filepath.Join(t.TempDir(), "out-override"),
+		})
+		if err != nil {
+			t.Fatalf("Init explicit override: %v", err)
+		}
+		mOverride, _, err := target.LoadManifest(repOverride.ManifestPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mOverride.Name != "explicit-override" {
+			t.Fatalf("expected explicit --name override 'explicit-override', got %q", mOverride.Name)
+		}
+	})
+}
+
+func TestGoTestMultiPackagePanicsSameNameOutputAndStepRunOverride(t *testing.T) {
+	ctx := context.Background()
+
+	factLines := func(t *testing.T, v schema.Verdict) []string {
+		t.Helper()
+		raw, ok := v.Observation.Facts["failed_test_output"]
+		if !ok {
+			return nil
+		}
+		switch typed := raw.(type) {
+		case []string:
+			return typed
+		case []any:
+			out := make([]string, 0, len(typed))
+			for _, elem := range typed {
+				if s, ok := elem.(string); ok {
+					out = append(out, s)
+				}
+			}
+			return out
+		default:
+			t.Fatalf("unexpected failed_test_output type %T", raw)
+			return nil
+		}
+	}
+
+	writeFiles := func(t *testing.T, root string, files map[string]string) {
+		t.Helper()
+		for rel, content := range files {
+			full := filepath.Join(root, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	t.Run("multi_package_pass_plus_unrecovered_panic_is_error", func(t *testing.T) {
+		repo := t.TempDir()
+		writeFiles(t, repo, map[string]string{
+			"go.mod": "module example.com/multipkgpanic\n\ngo 1.24\n",
+			"pkga/a_test.go": `package pkga
+import "testing"
+func TestOK(t *testing.T) {}
+`,
+			"pkgb/b_test.go": `package pkgb
+import "testing"
+func TestCrash(t *testing.T) {
+	panic("pkgb unrecovered boom")
+}
+`,
+		})
+		m := &schema.TargetManifest{
+			Schema:  1,
+			Kind:    "deeprel-target",
+			Name:    "multipkg-panic",
+			Adapter: schema.TargetAdapterGoTest,
+			WorkDir: repo,
+			Command: []string{"go", "test", "./..."},
+		}
+		prep, err := target.Prepare(ctx, m, filepath.Join(repo, "deeprel-target.json"))
+		if err != nil {
+			t.Fatalf("Prepare: %v", err)
+		}
+		defer prep.Close()
+
+		cas := &schema.Cassette{
+			Schema: 1,
+			Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: false, RequireFaultTriggeredSet: true},
+			Steps:  []schema.Step{{Op: "test"}},
+		}
+		res := target.Execute(ctx, prep, cas, target.RunOptions{StepTimeout: 15 * time.Second})
+		v := oracle.Evaluate(target.EffectiveCassetteForOracle(cas, m), res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+		if v.Status != schema.StatusError || v.ExitCode != schema.ExitError {
+			t.Fatalf("pkga PASS + pkgb unrecovered panic expected error/2, got %s/%d: %s", v.Status, v.ExitCode, v.Summary)
+		}
+	})
+
+	t.Run("multi_package_same_test_name_preserves_both_failed_outputs", func(t *testing.T) {
+		repo := t.TempDir()
+		writeFiles(t, repo, map[string]string{
+			"go.mod": "module example.com/multipkgsamename\n\ngo 1.24\n",
+			"pkga/a_test.go": `package pkga
+import "testing"
+func TestSharedName(t *testing.T) {
+	t.Fatalf("pkga-unique-marker")
+}
+`,
+			"pkgb/b_test.go": `package pkgb
+import "testing"
+func TestSharedName(t *testing.T) {
+	t.Fatalf("pkgb-unique-marker")
+}
+`,
+			"pkgc/c_test.go": `package pkgc
+import "testing"
+func TestSharedName(t *testing.T) {}
+`,
+		})
+		m := &schema.TargetManifest{
+			Schema:  1,
+			Kind:    "deeprel-target",
+			Name:    "multipkg-samename",
+			Adapter: schema.TargetAdapterGoTest,
+			WorkDir: repo,
+			Command: []string{"go", "test", "./..."},
+		}
+		prep, err := target.Prepare(ctx, m, filepath.Join(repo, "deeprel-target.json"))
+		if err != nil {
+			t.Fatalf("Prepare: %v", err)
+		}
+		defer prep.Close()
+
+		cas := &schema.Cassette{
+			Schema: 1,
+			Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: false, RequireFaultTriggeredSet: true},
+			Steps:  []schema.Step{{Op: "test"}},
+		}
+		res := target.Execute(ctx, prep, cas, target.RunOptions{StepTimeout: 15 * time.Second})
+		v := oracle.Evaluate(target.EffectiveCassetteForOracle(cas, m), res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+		if v.Status != schema.StatusConfirmed || v.ExitCode != schema.ExitConfirmed {
+			t.Fatalf("same-named multi-pkg test failure expected confirmed/1, got %s/%d: %s", v.Status, v.ExitCode, v.Summary)
+		}
+		joined := strings.Join(factLines(t, v), "\n")
+		if !strings.Contains(joined, "pkga-unique-marker") || !strings.Contains(joined, "pkgb-unique-marker") {
+			t.Fatalf("expected both pkga and pkgb markers in failed_test_output, got:\n%s", joined)
+		}
+	})
+
+	t.Run("testmain_post_summary_panic_is_error_on_direct_and_compiled", func(t *testing.T) {
+		repo := t.TempDir()
+		writeFiles(t, repo, map[string]string{
+			"go.mod": "module example.com/testmaincrash\n\ngo 1.24\n",
+			"main_test.go": `package testmaincrash
+import (
+	"os"
+	"testing"
+)
+func TestMain(m *testing.M) {
+	code := m.Run()
+	panic("post-summary TestMain crash")
+	os.Exit(code)
+}
+func TestFailsBeforePanic(t *testing.T) {
+	t.Error("ordinary failure before TestMain panic")
+}
+func TestPassesBeforePanic(t *testing.T) {}
+`,
+		})
+
+		manifests := []struct {
+			label string
+			m     *schema.TargetManifest
+		}{
+			{
+				label: "direct_go_test",
+				m: &schema.TargetManifest{
+					Schema:  1,
+					Kind:    "deeprel-target",
+					Name:    "testmain-direct",
+					Adapter: schema.TargetAdapterGoTest,
+					WorkDir: repo,
+					Command: []string{"go", "test", "."},
+				},
+			},
+			{
+				label: "compiled_test_bin",
+				m: &schema.TargetManifest{
+					Schema:  1,
+					Kind:    "deeprel-target",
+					Name:    "testmain-compiled",
+					Adapter: schema.TargetAdapterGoTest,
+					WorkDir: repo,
+					GoTest:  &schema.TargetGoTestSpec{Package: ".", TestPattern: "^TestFailsBeforePanic$"},
+				},
+			},
+		}
+
+		for _, entry := range manifests {
+			t.Run(entry.label, func(t *testing.T) {
+				prep, err := target.Prepare(ctx, entry.m, filepath.Join(repo, entry.label+".json"))
+				if err != nil {
+					t.Fatalf("Prepare %s: %v", entry.label, err)
+				}
+				defer prep.Close()
+
+				for _, pat := range []string{"^TestFailsBeforePanic$", "^TestPassesBeforePanic$"} {
+					cas := &schema.Cassette{
+						Schema: 1,
+						Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: false, RequireFaultTriggeredSet: true},
+						Steps:  []schema.Step{{Op: "test", Key: pat}},
+					}
+					res := target.Execute(ctx, prep, cas, target.RunOptions{StepTimeout: 15 * time.Second})
+					v := oracle.Evaluate(target.EffectiveCassetteForOracle(cas, entry.m), res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+					if v.Status != schema.StatusError || v.ExitCode != schema.ExitError {
+						t.Fatalf("%s (%s): post-summary TestMain panic expected error/2, got %s/%d: %s", entry.label, pat, v.Status, v.ExitCode, v.Summary)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("explicit_step_run_overrides_manifest_command_run", func(t *testing.T) {
+		repo := t.TempDir()
+		writeFiles(t, repo, map[string]string{
+			"go.mod": "module example.com/runoverride\n\ngo 1.24\n",
+			"override_test.go": `package runoverride
+import "testing"
+func TestDefault(t *testing.T) {}
+func TestSpecific(t *testing.T) {
+	t.Fatalf("specific-bug-hit")
+}
+`,
+		})
+
+		for _, cmdSpec := range [][]string{
+			{"go", "test", "-run", "^TestDefault$", "."},
+			{"go", "test", "-run=^TestDefault$", "."},
+			{"go", "test", "-test.run", "^TestDefault$", "."},
+			{"go", "test", "--test.run=^TestDefault$", "."},
+		} {
+			m := &schema.TargetManifest{
+				Schema:  1,
+				Kind:    "deeprel-target",
+				Name:    "run-override-demo",
+				Adapter: schema.TargetAdapterGoTest,
+				WorkDir: repo,
+				Command: cmdSpec,
+			}
+			prep, err := target.Prepare(ctx, m, filepath.Join(repo, "deeprel-target.json"))
+			if err != nil {
+				t.Fatalf("Prepare %v: %v", cmdSpec, err)
+			}
+
+			// Step key overrides manifest -run -> runs failing TestSpecific -> confirmed (exit 1).
+			for _, st := range []schema.Step{
+				{Op: "test", Key: "^TestSpecific$"},
+				{Op: "test", Args: map[string]string{"run": "^TestSpecific$"}},
+			} {
+				cas := &schema.Cassette{
+					Schema: 1,
+					Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: false, RequireFaultTriggeredSet: true},
+					Steps:  []schema.Step{st},
+				}
+				res := target.Execute(ctx, prep, cas, target.RunOptions{StepTimeout: 15 * time.Second})
+				v := oracle.Evaluate(target.EffectiveCassetteForOracle(cas, m), res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+				if v.Status != schema.StatusConfirmed || v.ExitCode != schema.ExitConfirmed {
+					prep.Close()
+					t.Fatalf("cmd=%v step=%+v expected confirmed/1, got %s/%d: %s", cmdSpec, st, v.Status, v.ExitCode, v.Summary)
+				}
+				if !strings.Contains(strings.Join(factLines(t, v), "\n"), "specific-bug-hit") {
+					prep.Close()
+					t.Fatalf("cmd=%v step=%+v expected specific-bug-hit in failed_test_output, got %#v", cmdSpec, st, v.Observation.Facts["failed_test_output"])
+				}
+			}
+
+			// Without step override, manifest -run ^TestDefault$ still applies -> refuted (exit 0).
+			defaultCas := &schema.Cassette{
+				Schema: 1,
+				Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: false, RequireFaultTriggeredSet: true},
+				Steps:  []schema.Step{{Op: "test"}},
+			}
+			resDef := target.Execute(ctx, prep, defaultCas, target.RunOptions{StepTimeout: 15 * time.Second})
+			vDef := oracle.Evaluate(target.EffectiveCassetteForOracle(defaultCas, m), resDef.Observation, resDef.FaultsApplied, resDef.HarnessErr, resDef.ErrorDetail, resDef.Duration.Milliseconds())
+			prep.Close()
+			if vDef.Status != schema.StatusRefuted || vDef.ExitCode != schema.ExitPass {
+				t.Fatalf("cmd=%v default step expected refuted/0, got %s/%d: %s", cmdSpec, vDef.Status, vDef.ExitCode, vDef.Summary)
+			}
+		}
+	})
+
+	t.Run("cgo_build_output_warning_preserves_recovered_panic_classification", func(t *testing.T) {
+		repo := t.TempDir()
+		writeFiles(t, repo, map[string]string{
+			"go.mod": "module example.com/cgowarn\n\ngo 1.24\n",
+			"warn.go": `package cgowarn
+
+/*
+#warning "benign cgo compiler warning for build-output JSON event"
+static int cgo_add(int a, int b) { return a + b; }
+*/
+import "C"
+
+func Add(a, b int) int {
+	return int(C.cgo_add(C.int(a), C.int(b)))
+}
+`,
+			"warn_test.go": `package cgowarn
+
+import (
+	"log"
+	"testing"
+)
+
+func TestRecoveredPanicWithStderr(t *testing.T) {
+	if Add(1, 2) != 3 {
+		t.Fatal("bad math")
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("recovered panic: %v", r)
+			t.Fatalf("caught:\npanic: %v", r)
+		}
+	}()
+	panic("simulated bug")
+}
+
+func TestPassingLogRecoveredPanic(t *testing.T) {
+	if Add(2, 3) != 5 {
+		t.Fatal("bad math")
+	}
+	log.Printf("recovered panic: handled cleanly")
+}
+
+func TestUnrecoveredPanicWithCGOWarning(t *testing.T) {
+	_ = Add(1, 1)
+	panic("real unrecovered crash")
+}
+`,
+		})
+
+		m := &schema.TargetManifest{
+			Schema:  1,
+			Kind:    "deeprel-target",
+			Name:    "cgo-build-output-warn",
+			Adapter: schema.TargetAdapterGoTest,
+			WorkDir: repo,
+			CGO:     true,
+			Command: []string{"go", "test", "."},
+		}
+		prep, err := target.Prepare(ctx, m, filepath.Join(repo, "deeprel-target.json"))
+		if err != nil {
+			t.Fatalf("Prepare cgo warning target: %v", err)
+		}
+		defer prep.Close()
+
+		evalPat := func(pat string) schema.Verdict {
+			cas := &schema.Cassette{
+				Schema: 1,
+				Oracle: &schema.OracleSpec{Invariant: oracle.InvariantTargetContract, RequireFaultTriggered: false, RequireFaultTriggeredSet: true},
+				Steps:  []schema.Step{{Op: "test", Key: pat}},
+			}
+			res := target.Execute(ctx, prep, cas, target.RunOptions{StepTimeout: 30 * time.Second})
+			return oracle.Evaluate(target.EffectiveCassetteForOracle(cas, m), res.Observation, res.FaultsApplied, res.HarnessErr, res.ErrorDetail, res.Duration.Milliseconds())
+		}
+
+		vRec := evalPat("^TestRecoveredPanicWithStderr$")
+		if vRec.Status != schema.StatusConfirmed || vRec.ExitCode != schema.ExitConfirmed {
+			t.Fatalf("cgo build-output + recovered panic expected confirmed/1, got %s/%d: %s", vRec.Status, vRec.ExitCode, vRec.Summary)
+		}
+		if !strings.Contains(strings.Join(factLines(t, vRec), "\n"), "caught:") {
+			t.Fatalf("expected 'caught:' in failed_test_output, got %#v", vRec.Observation.Facts["failed_test_output"])
+		}
+
+		vPass := evalPat("^TestPassingLogRecoveredPanic$")
+		if vPass.Status != schema.StatusRefuted || vPass.ExitCode != schema.ExitPass {
+			t.Fatalf("cgo build-output + passing log recovered panic expected refuted/0, got %s/%d: %s", vPass.Status, vPass.ExitCode, vPass.Summary)
+		}
+
+		vUnrec := evalPat("^TestUnrecoveredPanicWithCGOWarning$")
+		if vUnrec.Status != schema.StatusError || vUnrec.ExitCode != schema.ExitError {
+			t.Fatalf("cgo build-output + unrecovered panic expected error/2, got %s/%d: %s", vUnrec.Status, vUnrec.ExitCode, vUnrec.Summary)
 		}
 	})
 }

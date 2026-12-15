@@ -3,6 +3,7 @@ package faulttest
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"fmt"
 	"io"
 	"net"
@@ -188,6 +189,18 @@ type HTTPServer struct {
 // NewHTTPServer starts a loopback HTTP test server wired to ctrl and fallback.
 // When no HTTP fault matches an incoming request, fallback serves it normally.
 func NewHTTPServer(ctrl *Controller, fallback http.Handler, opts ...HTTPOption) *HTTPServer {
+	return newHTTPServer(ctrl, fallback, false, opts...)
+}
+
+// NewTLSHTTPServer starts a loopback HTTPS test server (wrapping httptest.NewTLSServer)
+// wired to ctrl, fallback, and an HTTP RedirectSink for 1-line HTTPS->HTTP downgrade and
+// pinned-CA redirect testing. Use Client(), Certificate(), or CertPool() to configure
+// TLS clients trusting the server's ephemeral certificate.
+func NewTLSHTTPServer(ctrl *Controller, fallback http.Handler, opts ...HTTPOption) *HTTPServer {
+	return newHTTPServer(ctrl, fallback, true, opts...)
+}
+
+func newHTTPServer(ctrl *Controller, fallback http.Handler, useTLS bool, opts ...HTTPOption) *HTTPServer {
 	if ctrl == nil {
 		ctrl = NewController()
 	}
@@ -212,13 +225,53 @@ func NewHTTPServer(ctrl *Controller, fallback http.Handler, opts ...HTTPOption) 
 		sink:     NewRedirectSink(),
 		closeCh:  make(chan struct{}),
 	}
-	s.server = httptest.NewServer(http.HandlerFunc(s.serveHTTP))
+	if useTLS {
+		s.server = httptest.NewTLSServer(http.HandlerFunc(s.serveHTTP))
+	} else {
+		s.server = httptest.NewServer(http.HandlerFunc(s.serveHTTP))
+	}
 	return s
 }
 
-// URL returns the main loopback HTTP server base URL.
+// URL returns the main loopback HTTP(S) server base URL.
 func (s *HTTPServer) URL() string {
 	return s.server.URL
+}
+
+// Client returns a distinct *http.Client configured to talk to this server (trusting
+// the server's ephemeral TLS certificate when started with NewTLSHTTPServer). Each call
+// clones the underlying client and *http.Transport so callers can safely customize
+// CheckRedirect or Timeout without affecting other callers.
+func (s *HTTPServer) Client() *http.Client {
+	if s == nil || s.server == nil {
+		return &http.Client{}
+	}
+	base := s.server.Client()
+	cp := *base
+	if tr, ok := base.Transport.(*http.Transport); ok && tr != nil {
+		cp.Transport = tr.Clone()
+	}
+	return &cp
+}
+
+// Certificate returns the ephemeral TLS certificate of the server, or nil for plain HTTP servers.
+func (s *HTTPServer) Certificate() *x509.Certificate {
+	if s == nil || s.server == nil {
+		return nil
+	}
+	return s.server.Certificate()
+}
+
+// CertPool returns an *x509.CertPool containing the server's TLS certificate for
+// pinned-CA client configuration, or nil for plain HTTP servers.
+func (s *HTTPServer) CertPool() *x509.CertPool {
+	cert := s.Certificate()
+	if cert == nil {
+		return nil
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	return pool
 }
 
 // RedirectURL returns the cross-host redirect target base URL.
@@ -247,10 +300,44 @@ func (s *HTTPServer) Close() {
 	}
 }
 
+func httpMethodMatches(spec ArmedSpec, reqMethod string) bool {
+	want := strings.TrimSpace(spec.Args["method"])
+	if want == "" || want == "*" {
+		return true
+	}
+	got := strings.TrimSpace(reqMethod)
+	if got == "" {
+		got = http.MethodGet
+	}
+	return strings.EqualFold(want, got)
+}
+
+type underlyingNetConner interface {
+	NetConn() net.Conn
+}
+
+func setZeroLinger(conn net.Conn) {
+	if conn == nil {
+		return
+	}
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetLinger(0)
+		return
+	}
+	if nc, ok := conn.(underlyingNetConner); ok {
+		if tc, ok := nc.NetConn().(*net.TCPConn); ok {
+			_ = tc.SetLinger(0)
+		}
+	}
+}
+
 func (s *HTTPServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
+	matchMethod := func(sp ArmedSpec) bool {
+		return httpMethodMatches(sp, r.Method)
+	}
 
-	if spec, ok := s.ctrl.Consume(KindHTTPRedirect, path); ok {
+	if spec, ok := s.ctrl.consumeMatching(KindHTTPRedirect, path, matchMethod); ok {
 		status := s.cfg.redirectStatus
 		if raw := strings.TrimSpace(spec.Args["status"]); raw != "" {
 			if code, err := strconv.Atoi(raw); err == nil && code >= 300 && code <= 399 {
@@ -271,7 +358,7 @@ func (s *HTTPServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if spec, ok := s.ctrl.Consume(KindHTTPBodyDrop, path); ok {
+	if spec, ok := s.ctrl.consumeMatching(KindHTTPBodyDrop, path, matchMethod); ok {
 		prefixLen := spec.Bytes
 		if prefixLen <= 0 {
 			if len(s.cfg.bodyPrefix) > 0 {
@@ -297,9 +384,7 @@ func (s *HTTPServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				if bufrw != nil {
 					_ = bufrw.Flush()
 				}
-				if tc, ok := conn.(*net.TCPConn); ok {
-					_ = tc.SetLinger(0)
-				}
+				setZeroLinger(conn)
 				_ = conn.Close()
 				return
 			}
@@ -307,7 +392,7 @@ func (s *HTTPServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if spec, ok := s.ctrl.Consume(KindHTTPTimeout, path); ok {
+	if spec, ok := s.ctrl.consumeMatching(KindHTTPTimeout, path, matchMethod); ok {
 		waitDur := time.Duration(spec.TimeoutMS) * time.Millisecond
 		s.ctrl.RecordTriggered(KindHTTPTimeout, path, fmt.Sprintf("injected HTTP timeout/stall (%dms)", spec.TimeoutMS))
 		if waitDur <= 0 || strings.EqualFold(spec.Args["mode"], "hang") {
@@ -393,8 +478,11 @@ func (ft *faultRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 	if req.URL != nil {
 		path = req.URL.Path
 	}
+	matchMethod := func(sp ArmedSpec) bool {
+		return httpMethodMatches(sp, req.Method)
+	}
 
-	if spec, ok := ft.ctrl.Consume(KindHTTPRedirect, path); ok {
+	if spec, ok := ft.ctrl.consumeMatching(KindHTTPRedirect, path, matchMethod); ok {
 		status := ft.cfg.redirectStatus
 		if raw := strings.TrimSpace(spec.Args["status"]); raw != "" {
 			if code, err := strconv.Atoi(raw); err == nil && code >= 300 && code <= 399 {
@@ -423,7 +511,7 @@ func (ft *faultRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 		}, nil
 	}
 
-	if spec, ok := ft.ctrl.Consume(KindHTTPBodyDrop, path); ok {
+	if spec, ok := ft.ctrl.consumeMatching(KindHTTPBodyDrop, path, matchMethod); ok {
 		prefixLen := spec.Bytes
 		if prefixLen <= 0 {
 			if len(ft.cfg.bodyPrefix) > 0 {
@@ -451,7 +539,7 @@ func (ft *faultRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 		}, nil
 	}
 
-	if spec, ok := ft.ctrl.Consume(KindHTTPTimeout, path); ok {
+	if spec, ok := ft.ctrl.consumeMatching(KindHTTPTimeout, path, matchMethod); ok {
 		ft.ctrl.RecordTriggered(KindHTTPTimeout, path, fmt.Sprintf("transport injected HTTP timeout (%dms)", spec.TimeoutMS))
 		waitDur := time.Duration(spec.TimeoutMS) * time.Millisecond
 		if waitDur <= 0 {

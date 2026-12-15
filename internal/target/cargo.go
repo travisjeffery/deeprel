@@ -27,13 +27,14 @@ type cargoCrateInfo struct {
 }
 
 type cargoDetection struct {
-	hasCargo      bool
-	isWorkspace   bool
-	crates        []cargoCrateInfo
-	primaryBin    string
-	primaryBinPkg string
-	primaryTestPk string
-	hasTests      bool
+	hasCargo        bool
+	isWorkspace     bool
+	rootPackageName string
+	crates          []cargoCrateInfo
+	primaryBin      string
+	primaryBinPkg   string
+	primaryTestPk   string
+	hasTests        bool
 }
 
 func isRustTargetDir(dirPath, rootDir string, hasCargoRoot bool) bool {
@@ -124,8 +125,13 @@ func detectCargoRepo(repoDir string) cargoDetection {
 		if !ok {
 			continue
 		}
-		if relDir == "." && info.isWorkspace {
-			det.isWorkspace = true
+		if relDir == "." {
+			if info.isWorkspace {
+				det.isWorkspace = true
+			}
+			if info.packageName != "" {
+				det.rootPackageName = info.packageName
+			}
 		}
 		if info.packageName != "" {
 			det.crates = append(det.crates, info)

@@ -2,6 +2,8 @@ package target
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,23 +30,42 @@ type clusterTopologyDoc struct {
 }
 
 type clusterTopologyNode struct {
-	ID         string            `json:"id"`
-	Index      int               `json:"index"`
-	Addr       string            `json:"addr"`
-	ClientAddr string            `json:"client_addr"`
-	StateDir   string            `json:"state_dir"`
-	Peers      map[string]string `json:"peers"`
+	ID               string            `json:"id"`
+	Index            int               `json:"index"`
+	Addr             string            `json:"addr"`
+	ClientAddr       string            `json:"client_addr"`
+	InboundProxyAddr string            `json:"inbound_proxy_addr,omitempty"`
+	StateDir         string            `json:"state_dir"`
+	Peers            map[string]string `json:"peers"`
 }
 
 type clusterNodeState struct {
-	spec       schema.TargetClusterNodeSpec
-	index      int
-	stateDir   string
-	realPort   int
-	realAddr   string
-	clientPort int
-	clientAddr string
-	proc       *managedHTTPServer
+	spec             schema.TargetClusterNodeSpec
+	index            int
+	stateDir         string
+	realPort         int
+	realAddr         string
+	hasClientPort    bool
+	clientPort       int
+	clientAddr       string
+	inboundProxyPort int
+	inboundProxyAddr string
+	reserveMu        sync.Mutex
+	reserveListeners []net.Listener
+	proc             *managedHTTPServer
+}
+
+func (ns *clusterNodeState) releaseReservation() {
+	if ns == nil {
+		return
+	}
+	ns.reserveMu.Lock()
+	lns := ns.reserveListeners
+	ns.reserveListeners = nil
+	ns.reserveMu.Unlock()
+	for _, ln := range lns {
+		_ = ln.Close()
+	}
 }
 
 type proxyFaultRef struct {
@@ -72,6 +93,7 @@ type clusterRuntime struct {
 	readyMode       string
 	healthPath      string
 	clientPorts     bool
+	inboundProxy    bool
 	readyTimeout    time.Duration
 	shutdownTimeout time.Duration
 	proxyFaultRefs  []proxyFaultRef
@@ -100,64 +122,104 @@ func newClusterRuntime(
 		}
 	}
 
+	nodeHasClientPort := make([]bool, len(specs))
 	portsNeeded := len(specs)
-	if cs.ClientPorts {
-		portsNeeded *= 2
+	for i, sp := range specs {
+		hasCP := cs.ClientPorts
+		if sp.ClientPort != nil {
+			hasCP = *sp.ClientPort
+		}
+		nodeHasClientPort[i] = hasCP
+		if hasCP {
+			portsNeeded++
+		}
 	}
-	ports, releasePorts, err := reserveDistinctLoopbackPorts(portsNeeded)
+
+	listeners, ports, err := reserveDistinctLoopbackListeners(portsNeeded)
 	if err != nil {
 		return nil, err
 	}
-	defer releasePorts()
+	releaseUnused := true
+	defer func() {
+		if releaseUnused {
+			for _, ln := range listeners {
+				_ = ln.Close()
+			}
+		}
+	}()
 
 	nodeOrder := make([]string, 0, len(specs))
 	nodes := make(map[string]*clusterNodeState, len(specs))
 	realAddrs := make(map[string]string, len(specs))
 
+	portCursor := 0
 	for i, sp := range specs {
 		nodeStateDir := filepath.Join(stateDir, "nodes", sp.ID)
 		if err := os.MkdirAll(nodeStateDir, 0o755); err != nil {
 			return nil, fmt.Errorf("create cluster node %q state dir: %w", sp.ID, err)
 		}
-		realPort := ports[i]
+		realPort := ports[portCursor]
+		realLn := listeners[portCursor]
+		portCursor++
 		realAddr := fmt.Sprintf("127.0.0.1:%d", realPort)
+
+		hasCP := nodeHasClientPort[i]
 		clientPort := realPort
 		clientAddr := realAddr
-		if cs.ClientPorts {
-			clientPort = ports[len(specs)+i]
+		nodeLns := []net.Listener{realLn}
+		if hasCP {
+			clientPort = ports[portCursor]
+			clientLn := listeners[portCursor]
+			portCursor++
 			clientAddr = fmt.Sprintf("127.0.0.1:%d", clientPort)
+			nodeLns = append(nodeLns, clientLn)
 		}
 		nodeOrder = append(nodeOrder, sp.ID)
 		nodes[sp.ID] = &clusterNodeState{
-			spec:       sp,
-			index:      i,
-			stateDir:   nodeStateDir,
-			realPort:   realPort,
-			realAddr:   realAddr,
-			clientPort: clientPort,
-			clientAddr: clientAddr,
+			spec:             sp,
+			index:            i,
+			stateDir:         nodeStateDir,
+			realPort:         realPort,
+			realAddr:         realAddr,
+			hasClientPort:    hasCP,
+			clientPort:       clientPort,
+			clientAddr:       clientAddr,
+			reserveListeners: nodeLns,
 		}
 		realAddrs[sp.ID] = realAddr
 	}
 
-	proxy, err := tcpproxy.New(nodeOrder, realAddrs)
+	proxy, err := tcpproxy.NewWithOptions(nodeOrder, realAddrs, tcpproxy.Options{
+		InboundProxy: cs.InboundProxy,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("start cluster L4 TCP chaos proxy: %w", err)
 	}
-	// Release reserved node/client loopback listeners only after tcpproxy.New
-	// has bound all N*(N-1) proxy listeners so ephemeral ports cannot collide.
-	releasePorts()
+
+	if cs.InboundProxy {
+		for _, id := range nodeOrder {
+			ns := nodes[id]
+			inAddr := proxy.InboundAddr(id)
+			ns.inboundProxyAddr = inAddr
+			if _, portStr, splitErr := net.SplitHostPort(inAddr); splitErr == nil {
+				if pNum, convErr := strconv.Atoi(portStr); convErr == nil {
+					ns.inboundProxyPort = pNum
+				}
+			}
+		}
+	}
 
 	topo := clusterTopologyDoc{Nodes: make(map[string]clusterTopologyNode, len(nodeOrder))}
 	for _, id := range nodeOrder {
 		ns := nodes[id]
 		topo.Nodes[id] = clusterTopologyNode{
-			ID:         id,
-			Index:      ns.index,
-			Addr:       ns.realAddr,
-			ClientAddr: ns.clientAddr,
-			StateDir:   ns.stateDir,
-			Peers:      proxy.PeerMapFor(id),
+			ID:               id,
+			Index:            ns.index,
+			Addr:             ns.realAddr,
+			ClientAddr:       ns.clientAddr,
+			InboundProxyAddr: ns.inboundProxyAddr,
+			StateDir:         ns.stateDir,
+			Peers:            proxy.PeerMapFor(id),
 		}
 	}
 	rawTopo, err := json.MarshalIndent(topo, "", "  ")
@@ -193,6 +255,10 @@ func newClusterRuntime(
 		hc = buildIsolatedHTTPClient("")
 	}
 
+	// Keep per-node reservation listeners held on each clusterNodeState until that
+	// node actually starts (or cluster teardown runs) so parallel runs cannot steal them.
+	releaseUnused = false
+
 	return &clusterRuntime{
 		prepared:        prepared,
 		mode:            mode,
@@ -210,17 +276,32 @@ func newClusterRuntime(
 		readyMode:       readyMode,
 		healthPath:      healthPath,
 		clientPorts:     cs.ClientPorts,
+		inboundProxy:    cs.InboundProxy,
 		readyTimeout:    readyTimeout,
 		shutdownTimeout: shutdownTimeout,
 	}, nil
 }
 
+const (
+	// Non-ephemeral unprivileged loopback pool below both Linux (32768..60999) and
+	// macOS (49152..65535) ephemeral ranges so OS bind(:0) sockets do not steal
+	// reserved cluster node ports between reservation release and child bind.
+	loopbackPoolStart    = 20000
+	loopbackPoolSize     = 12000
+	loopbackPortCooldown = 3 * time.Second
+)
+
+var (
+	loopbackAllocMu     sync.Mutex
+	recentLoopbackPorts = make(map[int]time.Time)
+	loopbackPoolStrides = []int{7, 11, 13, 17, 19, 23, 29, 31}
+)
+
 func reserveDistinctLoopbackPorts(n int) ([]int, func(), error) {
-	if n <= 0 {
-		return nil, func() {}, nil
+	listeners, ports, err := reserveDistinctLoopbackListeners(n)
+	if err != nil {
+		return nil, nil, err
 	}
-	listeners := make([]net.Listener, 0, n)
-	ports := make([]int, 0, n)
 	var once sync.Once
 	release := func() {
 		once.Do(func() {
@@ -229,16 +310,126 @@ func reserveDistinctLoopbackPorts(n int) ([]int, func(), error) {
 			}
 		})
 	}
+	return ports, release, nil
+}
+
+func reserveDistinctLoopbackListeners(n int) ([]net.Listener, []int, error) {
+	if n <= 0 {
+		return nil, nil, nil
+	}
+	listeners := make([]net.Listener, 0, n)
+	ports := make([]int, 0, n)
+	chosen := make(map[int]struct{}, n)
+	closeAll := func() {
+		for _, ln := range listeners {
+			_ = ln.Close()
+		}
+	}
+
+	offset, stride := randomLoopbackCursor()
+	cursor := 0
 	for i := 0; i < n; i++ {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			release()
+		var (
+			ln   net.Listener
+			port int
+			err  error
+		)
+		// First try randomized ports from the non-ephemeral pool, skipping recently-used
+		// ports and retrying cleanly on transient bind collisions.
+		const maxPoolAttempts = 128
+		for attempt := 0; attempt < maxPoolAttempts; attempt++ {
+			cand := loopbackPoolStart + (offset+cursor*stride)%loopbackPoolSize
+			cursor++
+			if _, dup := chosen[cand]; dup {
+				continue
+			}
+			if isPortCoolingDown(cand) {
+				continue
+			}
+			l, lErr := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", cand))
+			if lErr != nil {
+				continue
+			}
+			ln = l
+			port = l.Addr().(*net.TCPAddr).Port
+			break
+		}
+
+		// Fallback to OS-assigned ephemeral loopback port if the pool is unavailable.
+		if ln == nil {
+			const maxEphemeralAttempts = 8
+			for attempt := 0; attempt < maxEphemeralAttempts; attempt++ {
+				l, lErr := net.Listen("tcp", "127.0.0.1:0")
+				if lErr != nil {
+					err = lErr
+					continue
+				}
+				p := l.Addr().(*net.TCPAddr).Port
+				if _, dup := chosen[p]; dup {
+					_ = l.Close()
+					continue
+				}
+				ln = l
+				port = p
+				err = nil
+				break
+			}
+		}
+
+		if ln == nil {
+			closeAll()
+			if err == nil {
+				err = errors.New("exhausted loopback port reservation attempts")
+			}
 			return nil, nil, fmt.Errorf("allocate cluster loopback port %d/%d: %w", i+1, n, err)
 		}
+		markPortReserved(port)
+		chosen[port] = struct{}{}
 		listeners = append(listeners, ln)
-		ports = append(ports, ln.Addr().(*net.TCPAddr).Port)
+		ports = append(ports, port)
 	}
-	return ports, release, nil
+	return listeners, ports, nil
+}
+
+func randomLoopbackCursor() (offset int, stride int) {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err == nil {
+		v1 := binary.LittleEndian.Uint32(buf[:4])
+		v2 := binary.LittleEndian.Uint32(buf[4:])
+		return int(v1 % loopbackPoolSize), loopbackPoolStrides[int(v2)%len(loopbackPoolStrides)]
+	}
+	now := uint64(time.Now().UnixNano())
+	return int(now % loopbackPoolSize), loopbackPoolStrides[int(now/7)%len(loopbackPoolStrides)]
+}
+
+func isPortCoolingDown(port int) bool {
+	now := time.Now()
+	loopbackAllocMu.Lock()
+	defer loopbackAllocMu.Unlock()
+	for p, ts := range recentLoopbackPorts {
+		if now.Sub(ts) >= loopbackPortCooldown {
+			delete(recentLoopbackPorts, p)
+		}
+	}
+	ts, ok := recentLoopbackPorts[port]
+	return ok && now.Sub(ts) < loopbackPortCooldown
+}
+
+func markPortReserved(port int) {
+	loopbackAllocMu.Lock()
+	recentLoopbackPorts[port] = time.Now()
+	loopbackAllocMu.Unlock()
+}
+
+func (cr *clusterRuntime) releaseAllReservations() {
+	if cr == nil {
+		return
+	}
+	for _, id := range cr.nodeOrder {
+		if ns := cr.nodes[id]; ns != nil {
+			ns.releaseReservation()
+		}
+	}
 }
 
 func sanitizeNodeEnvKey(id string) string {
@@ -258,12 +449,13 @@ func sanitizeNodeEnvKey(id string) string {
 }
 
 func (cr *clusterRuntime) clusterVars(base map[string]string) map[string]string {
-	vars := make(map[string]string, len(base)+len(cr.nodeOrder)*4+4)
+	vars := make(map[string]string, len(base)+len(cr.nodeOrder)*6+6)
 	for k, v := range base {
 		vars[k] = v
 	}
 	allNodes := make([]string, 0, len(cr.nodeOrder))
 	allClientNodes := make([]string, 0, len(cr.nodeOrder))
+	allInbound := make([]string, 0, len(cr.nodeOrder))
 	for _, id := range cr.nodeOrder {
 		ns := cr.nodes[id]
 		allNodes = append(allNodes, id+"="+ns.realAddr)
@@ -273,9 +465,17 @@ func (cr *clusterRuntime) clusterVars(base map[string]string) map[string]string 
 		vars["NODE_PORT_"+key] = strconv.Itoa(ns.realPort)
 		vars["CLIENT_ADDR_"+key] = ns.clientAddr
 		vars["CLIENT_PORT_"+key] = strconv.Itoa(ns.clientPort)
+		if cr.inboundProxy && ns.inboundProxyAddr != "" {
+			allInbound = append(allInbound, id+"="+ns.inboundProxyAddr)
+			vars["INBOUND_PROXY_ADDR_"+key] = ns.inboundProxyAddr
+			vars["INBOUND_PROXY_PORT_"+key] = strconv.Itoa(ns.inboundProxyPort)
+		}
 	}
 	vars["ALL_NODES"] = strings.Join(allNodes, ",")
 	vars["ALL_CLIENT_NODES"] = strings.Join(allClientNodes, ",")
+	if cr.inboundProxy {
+		vars["ALL_INBOUND_PROXIES"] = strings.Join(allInbound, ",")
+	}
 	vars["CLUSTER_TOPOLOGY_FILE"] = cr.topologyFile
 	return vars
 }
@@ -291,6 +491,10 @@ func (cr *clusterRuntime) nodeVars(base map[string]string, ns *clusterNodeState)
 	vars["ADDR"] = ns.realAddr
 	vars["CLIENT_PORT"] = strconv.Itoa(ns.clientPort)
 	vars["CLIENT_ADDR"] = ns.clientAddr
+	if cr.inboundProxy && ns.inboundProxyAddr != "" {
+		vars["INBOUND_PROXY_ADDR"] = ns.inboundProxyAddr
+		vars["INBOUND_PROXY_PORT"] = strconv.Itoa(ns.inboundProxyPort)
+	}
 
 	peersMap := cr.proxy.PeerMapFor(ns.spec.ID)
 	peerPairs := make([]string, 0, len(peersMap))
@@ -351,10 +555,18 @@ func (cr *clusterRuntime) buildNodeEnv(ns *clusterNodeState, vars map[string]str
 		"DEEPREL_ALL_CLIENT_NODES":      vars["ALL_CLIENT_NODES"],
 		"DEEPREL_CLUSTER_TOPOLOGY_FILE": cr.topologyFile,
 	}
+	if cr.inboundProxy && ns.inboundProxyAddr != "" {
+		extra["DEEPREL_INBOUND_PROXY_ADDR"] = ns.inboundProxyAddr
+		extra["DEEPREL_INBOUND_PROXY_PORT"] = strconv.Itoa(ns.inboundProxyPort)
+		extra["DEEPREL_ALL_INBOUND_PROXIES"] = vars["ALL_INBOUND_PROXIES"]
+	}
 	for _, otherID := range cr.nodeOrder {
 		key := sanitizeNodeEnvKey(otherID)
 		extra["DEEPREL_NODE_ADDR_"+key] = cr.nodes[otherID].realAddr
 		extra["DEEPREL_CLIENT_ADDR_"+key] = cr.nodes[otherID].clientAddr
+		if cr.inboundProxy && cr.nodes[otherID].inboundProxyAddr != "" {
+			extra["DEEPREL_INBOUND_PROXY_ADDR_"+key] = cr.nodes[otherID].inboundProxyAddr
+		}
 		if otherID != ns.spec.ID {
 			extra["DEEPREL_PEER_ADDR_"+key] = vars["PEER_ADDR_"+key]
 		}
@@ -374,10 +586,16 @@ func (cr *clusterRuntime) buildClusterStepEnv(vars map[string]string, st *schema
 		"DEEPREL_ALL_CLIENT_NODES":      vars["ALL_CLIENT_NODES"],
 		"DEEPREL_CLUSTER_TOPOLOGY_FILE": cr.topologyFile,
 	}
+	if cr.inboundProxy {
+		extra["DEEPREL_ALL_INBOUND_PROXIES"] = vars["ALL_INBOUND_PROXIES"]
+	}
 	for _, id := range cr.nodeOrder {
 		key := sanitizeNodeEnvKey(id)
 		extra["DEEPREL_NODE_ADDR_"+key] = cr.nodes[id].realAddr
 		extra["DEEPREL_CLIENT_ADDR_"+key] = cr.nodes[id].clientAddr
+		if cr.inboundProxy && cr.nodes[id].inboundProxyAddr != "" {
+			extra["DEEPREL_INBOUND_PROXY_ADDR_"+key] = cr.nodes[id].inboundProxyAddr
+		}
 	}
 	return mergeEnvSlice(
 		buildTargetEnv(cr.prepared, cr.mode, vars, cr.stateDir, cr.runDir, cr.homeDir, cr.tmpDir, cr.seed, st, obsFile, cr.faultEventsPath),
@@ -492,31 +710,42 @@ func (cr *clusterRuntime) startNode(ctx context.Context, nodeID string, base map
 	}
 	env := cr.buildNodeEnv(ns, vars)
 
-	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Dir = ns.stateDir
-	cmd.Env = env
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	stdoutBuf := &limitedBuffer{max: maxCapturedOutput}
-	stderrBuf := &limitedBuffer{max: maxCapturedOutput}
-	cmd.Stdout = stdoutBuf
-	cmd.Stderr = stderrBuf
+	// Release this node's loopback port reservation immediately before spawning the daemon
+	// so parallel runs cannot claim the port while earlier steps/nodes start up.
+	ns.releaseReservation()
 
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start cluster node %q (%q): %w", nodeID, argv[0], err)
-	}
-	srv := &managedHTTPServer{
-		cmd:       cmd,
-		pgid:      cmd.Process.Pid,
-		waitCh:    make(chan error, 1),
-		stdoutBuf: stdoutBuf,
-		stderrBuf: stderrBuf,
-	}
-	go func() {
-		srv.waitCh <- cmd.Wait()
-	}()
+	const maxBindRetries = 2
+	for attempt := 0; ; attempt++ {
+		cmd := exec.Command(argv[0], argv[1:]...)
+		cmd.Dir = ns.stateDir
+		cmd.Env = env
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		stdoutBuf := &limitedBuffer{max: maxCapturedOutput}
+		stderrBuf := &limitedBuffer{max: maxCapturedOutput}
+		cmd.Stdout = stdoutBuf
+		cmd.Stderr = stderrBuf
 
-	readyErr := cr.waitNodeReady(ctx, ns, srv)
-	if readyErr != nil {
+		if err := cmd.Start(); err != nil {
+			return fmt.Errorf("start cluster node %q (%q): %w", nodeID, argv[0], err)
+		}
+		srv := &managedHTTPServer{
+			cmd:       cmd,
+			pgid:      cmd.Process.Pid,
+			waitCh:    make(chan error, 1),
+			stdoutBuf: stdoutBuf,
+			stderrBuf: stderrBuf,
+		}
+		go func() {
+			srv.waitCh <- cmd.Wait()
+		}()
+
+		readyErr := cr.waitNodeReady(ctx, ns, srv)
+		if readyErr == nil {
+			ns.proc = srv
+			tracker.clusterNodesStarted++
+			return nil
+		}
+
 		exitedBeforeStop := srv.done
 		preStopExitErr := srv.exitErr
 		if leaked := stopHTTPServer(srv, cr.shutdownTimeout, true); leaked {
@@ -528,8 +757,21 @@ func (cr *clusterRuntime) startNode(ctx context.Context, nodeID string, base map
 		if combined == "" {
 			combined = strings.TrimSpace(stdout)
 		}
+		allOutput := strings.TrimSpace(stderr + "\n" + stdout)
 		if ctx.Err() != nil {
 			return fmt.Errorf("cluster node %q startup canceled: %w", nodeID, ctx.Err())
+		}
+		// Retry transient pre-fault loopback bind collisions cleanly.
+		if !tracker.anyFaultTriggered && exitedBeforeStop && attempt < maxBindRetries &&
+			strings.Contains(strings.ToLower(allOutput), "address already in use") {
+			timer := time.NewTimer(50 * time.Millisecond)
+			select {
+			case <-timer.C:
+				continue
+			case <-ctx.Done():
+				timer.Stop()
+				return fmt.Errorf("cluster node %q startup canceled: %w", nodeID, ctx.Err())
+			}
 		}
 		if detectUsageError(stderr, extractExitCode(preStopExitErr)) {
 			return fmt.Errorf("cluster node %q usage/flag error: %s", nodeID, trimPreview(stderr))
@@ -568,10 +810,6 @@ func (cr *clusterRuntime) startNode(ctx context.Context, nodeID string, base map
 		}
 		return fmt.Errorf("cluster node %q failed baseline startup: %w (%s)", nodeID, readyErr, trimPreview(combined))
 	}
-
-	ns.proc = srv
-	tracker.clusterNodesStarted++
-	return nil
 }
 
 func (cr *clusterRuntime) waitNodeReady(ctx context.Context, ns *clusterNodeState, srv *managedHTTPServer) error {
@@ -590,28 +828,45 @@ func (cr *clusterRuntime) waitNodeReady(ctx context.Context, ns *clusterNodeStat
 		return true
 	}
 
+	lastReason := fmt.Sprintf("peer_addr %s (tcp)", ns.realAddr)
 	probe := func() bool {
 		if !probeTCP(ns.realAddr) {
+			lastReason = fmt.Sprintf("peer_addr %s (tcp)", ns.realAddr)
 			return false
 		}
 		if cr.readyMode == "http" {
 			probeCtx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
 			defer cancel()
-			healthURL := "http://" + ns.clientAddr + cr.healthPath
+			label := "peer_addr"
+			probeAddr := ns.realAddr
+			if ns.hasClientPort && ns.clientAddr != ns.realAddr {
+				label = "client_addr"
+				probeAddr = ns.clientAddr
+			}
+			healthURL := "http://" + probeAddr + cr.healthPath
 			req, err := newIsolatedHTTPRequest(probeCtx, http.MethodGet, healthURL, nil)
 			if err != nil {
+				lastReason = fmt.Sprintf("%s %s (%s): %v", label, probeAddr, healthURL, err)
 				return false
 			}
 			resp, err := cr.httpClient.Do(req)
 			if err != nil {
+				lastReason = fmt.Sprintf("%s %s (%s): %v", label, probeAddr, healthURL, err)
 				return false
 			}
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
-			return resp.StatusCode >= 200 && resp.StatusCode < 300
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				return true
+			}
+			lastReason = fmt.Sprintf("%s %s (%s): HTTP %d", label, probeAddr, healthURL, resp.StatusCode)
+			return false
 		}
-		if cr.clientPorts && ns.clientAddr != ns.realAddr {
-			return probeTCP(ns.clientAddr)
+		if ns.hasClientPort && ns.clientAddr != ns.realAddr {
+			if !probeTCP(ns.clientAddr) {
+				lastReason = fmt.Sprintf("client_addr %s (tcp)", ns.clientAddr)
+				return false
+			}
 		}
 		return true
 	}
@@ -631,7 +886,7 @@ func (cr *clusterRuntime) waitNodeReady(ctx context.Context, ns *clusterNodeStat
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-deadline.C:
-			return fmt.Errorf("cluster node %q did not become ready on %s within %s", ns.spec.ID, ns.realAddr, cr.readyTimeout)
+			return fmt.Errorf("cluster node %q did not become ready on %s within %s", ns.spec.ID, lastReason, cr.readyTimeout)
 		case <-ticker.C:
 			if probe() {
 				return nil
@@ -744,6 +999,7 @@ func (cr *clusterRuntime) teardown(tracker *runTracker, checkCrashes bool, immed
 		return nil
 	}
 	cr.closed = true
+	cr.releaseAllReservations()
 	var firstErr error
 	for _, id := range cr.nodeOrder {
 		if checkCrashes {

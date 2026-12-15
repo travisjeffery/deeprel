@@ -398,3 +398,161 @@ func TestGenerateRustRegressionTestCompilesAndSupportsTokio(t *testing.T) {
 		t.Fatal("expected unsupported test language to fail closed")
 	}
 }
+
+func TestShrinkRulePinningPreservesSetupStep(t *testing.T) {
+	// Simulates dropping a mandatory setup step in a target_contract schedule:
+	// - Full schedule [noop, setup, noop, fault:truncate, verify, noop] triggers semantic
+	//   violation "state_corrupted == false" (exit 1).
+	// - Dropping setup leaves [fault:truncate, verify], where verify fails with a generic
+	//   post-fault harness error "recovery_failed == false" (STILL exit 1, different rule!).
+	// Default rule-pinning MUST preserve the setup step and keep "state_corrupted == false".
+	orig := &schema.Cassette{
+		Schema:  1,
+		ID:      "rule-pin-setup-guard",
+		Fixture: "wal-storage",
+		Oracle: &schema.OracleSpec{
+			Invariant:             oracle.InvariantTargetContract,
+			RequireFaultTriggered: true,
+		},
+		Steps: []schema.Step{
+			{Op: "noop"},
+			{Op: "setup", Key: "init"},
+			{Op: "noop"},
+			{Op: "fault", Kind: "truncate", Path: "wal.bin", Bytes: 4},
+			{Op: "verify"},
+			{Op: "noop"},
+		},
+	}
+
+	eval := func(_ context.Context, steps []schema.Step) schema.Verdict {
+		var hasSetup, hasFault, hasVerify bool
+		var faults []schema.FaultEvent
+		for i, st := range steps {
+			switch st.Op {
+			case "setup":
+				hasSetup = true
+			case "fault":
+				hasFault = true
+				faults = append(faults, schema.FaultEvent{
+					StepIndex: i,
+					Kind:      st.Kind,
+					Path:      st.Path,
+					Triggered: true,
+				})
+			case "verify":
+				hasVerify = true
+			}
+		}
+		facts := map[string]any{
+			"state_corrupted": false,
+			"recovery_failed": false,
+		}
+		if hasFault && hasVerify {
+			if hasSetup {
+				// Semantic violation when setup ran before fault + verify.
+				facts["state_corrupted"] = true
+				facts["corrupt_reason"] = "wal header corrupted"
+			} else {
+				// Generic post-fault recovery failure when setup was dropped.
+				facts["recovery_failed"] = true
+				facts["recovery_reason"] = "missing initialized wal file"
+			}
+		}
+		obs := &schema.Observation{
+			Schema:    1,
+			Kind:      "deeprel-observation",
+			Fixture:   orig.Fixture,
+			Invariant: oracle.InvariantTargetContract,
+			Exercised: hasVerify,
+			Facts:     facts,
+		}
+		cand := *orig
+		cand.Steps = steps
+		return oracle.Evaluate(&cand, obs, faults, nil, "", 1)
+	}
+
+	// Default Minimize (rule-pinning ON) MUST keep setup + fault + verify (3 steps) with state_corrupted.
+	res, err := shrink.Minimize(context.Background(), orig, eval, shrink.Options{MaxEvaluations: 128})
+	if err != nil {
+		t.Fatalf("Minimize (pinned): %v", err)
+	}
+	if res.Verdict.Status != schema.StatusConfirmed || !res.Stats.OneMinimal {
+		t.Fatalf("expected 1-minimal confirmed verdict, got status=%s stats=%+v", res.Verdict.Status, res.Stats)
+	}
+	if len(res.Cassette.Steps) != 3 {
+		t.Fatalf("expected 3 steps [setup, fault, verify] with rule-pinning, got %d: %+v", len(res.Cassette.Steps), res.Cassette.Steps)
+	}
+	if res.Cassette.Steps[0].Op != "setup" || res.Cassette.Steps[1].Op != "fault" || res.Cassette.Steps[2].Op != "verify" {
+		t.Fatalf("unexpected shrunk steps with rule-pinning: %+v", res.Cassette.Steps)
+	}
+	hasStateCorrupted := false
+	for _, viol := range res.Verdict.Violations {
+		if viol.Rule == "state_corrupted == false" {
+			hasStateCorrupted = true
+		}
+	}
+	if !hasStateCorrupted {
+		t.Fatalf("expected pinned rule state_corrupted == false in final verdict, got %+v", res.Verdict.Violations)
+	}
+
+	// Contrast: explicitly disabling rule-pinning allows shrinking away setup into [fault, verify] with recovery_failed.
+	unpinned, err := shrink.Minimize(context.Background(), orig, eval, shrink.Options{
+		MaxEvaluations:     128,
+		DisableRulePinning: true,
+	})
+	if err != nil {
+		t.Fatalf("Minimize (unpinned): %v", err)
+	}
+	if len(unpinned.Cassette.Steps) != 2 {
+		t.Fatalf("expected unpinned shrink to over-shrink to 2 steps, got %d: %+v", len(unpinned.Cassette.Steps), unpinned.Cassette.Steps)
+	}
+	if len(unpinned.Verdict.Violations) != 1 || unpinned.Verdict.Violations[0].Rule != "recovery_failed == false" {
+		t.Fatalf("expected unpinned shrink to drift to recovery_failed, got %+v", unpinned.Verdict.Violations)
+	}
+
+	// Verify duplicate violation rules & ordering differences do not block valid shrinking.
+	dupOrig := &schema.Cassette{
+		Schema: 1,
+		Steps:  []schema.Step{{Op: "extra"}, {Op: "core"}},
+	}
+	dupEval := func(_ context.Context, steps []schema.Step) schema.Verdict {
+		hasExtra, hasCore := false, false
+		for _, s := range steps {
+			if s.Op == "extra" {
+				hasExtra = true
+			}
+			if s.Op == "core" {
+				hasCore = true
+			}
+		}
+		if !hasCore {
+			return schema.Verdict{Status: schema.StatusRefuted, ExitCode: schema.ExitPass}
+		}
+		if hasExtra {
+			return schema.Verdict{
+				Status:   schema.StatusConfirmed,
+				ExitCode: schema.ExitConfirmed,
+				Violations: []schema.Violation{
+					{Rule: "rule_b"},
+					{Rule: "rule_a"},
+					{Rule: "rule_b"},
+				},
+			}
+		}
+		return schema.Verdict{
+			Status:   schema.StatusConfirmed,
+			ExitCode: schema.ExitConfirmed,
+			Violations: []schema.Violation{
+				{Rule: "rule_a"},
+				{Rule: "rule_b"},
+			},
+		}
+	}
+	dupRes, err := shrink.Minimize(context.Background(), dupOrig, dupEval, shrink.Options{MaxEvaluations: 32})
+	if err != nil {
+		t.Fatalf("Minimize duplicate/reordered rules: %v", err)
+	}
+	if len(dupRes.Cassette.Steps) != 1 || dupRes.Cassette.Steps[0].Op != "core" {
+		t.Fatalf("expected deduplicated/sorted rule set to shrink cleanly to [core], got %+v", dupRes.Cassette.Steps)
+	}
+}
