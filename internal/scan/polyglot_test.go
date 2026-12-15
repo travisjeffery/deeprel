@@ -219,7 +219,12 @@ func readAllClean(raw string) ([]string, error) {
 }
 
 func newClient() *http.Client {
-	return &http.Client{Timeout: 10 * time.Second}
+	return &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 func saveAtomic(path string, data []byte) error {
